@@ -3,6 +3,8 @@
 > DeepSeek Harness 的本机推理插件。让 AMD NPU 与 GPU 上的本地模型**随 DSH 起退**：想用时点火，用完熄火，退出不留进程；面板、模型、框架、端口全部在一个插件里。
 >
 > MIT · 无云、无遥测、无第三方窗口、无链式启动器。当前版本 **1.9.132**（「清晰界面」前端重设计；自检去重、Strata 思考透传、DSH PTC 原生 `<tool_call>` 桥接、模型库 / 运行时与宽屏卡片修复；完整记录见 [CHANGELOG.md](CHANGELOG.md)）。
+>
+> 🎬 产品介绍（100 秒，全中文配音）：[观看 / 下载 MP4](https://github.com/YarXVI/dsh-npu/releases/download/v1.9.132/dsh-npu-product-intro-100s_16x9.mp4) · [发布页与发布包](https://github.com/YarXVI/dsh-npu/releases/tag/v1.9.132) · [讲解脚本](https://github.com/YarXVI/dsh-npu/releases/download/v1.9.132/dsh-npu-product-intro-script.md)
 
 ## 发布包安装（1.9.132）
 
