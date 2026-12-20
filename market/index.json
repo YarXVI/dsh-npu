@@ -116,6 +116,15 @@
       },
       "versions": [
         {
+          "version": "1.9.132",
+          "publishTimestamp": 1797754897,
+          "source": {
+            "type": "git",
+            "url": "https://github.com/YarXVI/dsh-npu",
+            "commit": "a31fe00baf23a12a342d7cc8389b26f328f7c4a1"
+          }
+        },
+        {
           "version": "1.0.0",
           "publishTimestamp": 1793385349,
           "source": {
