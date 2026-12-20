@@ -1,1 +1,1 @@
-{ "meta": { "title": "Hearthcore · Local NPU Runtime", "description": "Run local models on AMD NPU / GPU on demand: chat, translation, embeddings. The fifth framework pairs NPU with GPU. Every process lives and dies with DSH — no leftovers." } }
+{ "meta": { "title": "Hearthcore · Local Inference", "description": "Run local models on AMD NPU and GPU on demand: chat, translation, image understanding and OCR, embeddings. AMD OGA pairs NPU with iGPU; Strata runs sparse MoE models such as Qwen4. Every engine starts and stops with DSH — no leftovers." } }

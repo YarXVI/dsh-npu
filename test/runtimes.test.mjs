@@ -10,7 +10,7 @@ import path from 'node:path'
 import os from 'node:os'
 import crypto from 'node:crypto'
 import { execFileSync } from 'node:child_process'
-import { ensureRuntime, installed, removeRuntime, RUNTIMES, urlOf, LLAMACPP_BUILD } from '../lib/runtimes.mjs'
+import { ensureRuntime, installed, removeRuntime, RUNTIMES, urlOf, LLAMACPP_BUILD, runtimeDirName, readRuntimeVersion, migrateRuntimeLayout } from '../lib/runtimes.mjs'
 
 function makeZip(dir, files) {
   const stage = fs.mkdtempSync(path.join(os.tmpdir(), 'zip-src-'))
@@ -72,7 +72,12 @@ test('下载 + 校验 + 解压 + 找到 exe（本地假源）', async () => {
 
     assert.equal(downloaded, true)
     assert.ok(fs.existsSync(exe), 'exe 应该被解压出来')
-    assert.ok(exe.includes(`llamacpp-vulkan-${LLAMACPP_BUILD}`), '应落在带版本号的目录里')
+    /**
+     * 1.9.79：目录改成**一个框架一个文件夹**（`runtimes/llama-vulkan/`），
+     * 版本写在里面的 `.version`，不再用 `llamacpp-vulkan-bXXXXX` 这种一版一目录。
+     */
+    assert.ok(exe.includes('llama-vulkan'), '应落在固定目录里：' + exe)
+    assert.equal(readRuntimeVersion(path.dirname(exe)), LLAMACPP_BUILD, '固定目录里要记下构建号')
     assert.ok(hits.length >= 1, '应该真的发了下载请求')
 
     // 第二次调用不应再下载
@@ -115,4 +120,36 @@ test('sha256 不匹配时抛错，且不留下半截文件', async () => {
     fs.rmSync(root, { recursive: true, force: true })
     fs.rmSync(stage, { recursive: true, force: true })
   }
+})
+
+test('1.9.79 固定目录名：一个框架一个文件夹', () => {
+  assert.equal(runtimeDirName('llamacpp-cuda'), 'llama-cuda')
+  assert.equal(runtimeDirName('llamacpp-rocm'), 'llama-rocm')
+  assert.equal(runtimeDirName('llamacpp-vulkan'), 'llama-vulkan')
+  assert.equal(runtimeDirName('strata'), 'strata', '未知 id 原样返回')
+})
+
+test('1.9.79 migrateRuntimeLayout：旧的一版一目录整理成固定目录，残留全部清掉', () => {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'rt-migrate-'))
+  try {
+    // 旧布局：两个 cuda 构建 + 一个失败残留；一个 rocm
+    for (const name of ['llamacpp-cuda-b11871', 'llamacpp-cuda-b12100', 'llamacpp-cuda-b12182.staging-1794']) {
+      fs.mkdirSync(path.join(root, name), { recursive: true })
+      fs.writeFileSync(path.join(root, name, 'llama-server.exe'), 'MZ')
+    }
+    fs.mkdirSync(path.join(root, 'llamacpp-rocm-b1367'), { recursive: true })
+    fs.writeFileSync(path.join(root, 'llamacpp-rocm-b1367', 'llama-server.exe'), 'MZ')
+
+    const res = migrateRuntimeLayout(root, {})
+    assert.ok(res.moved.some((x) => x.includes('llamacpp-cuda')), '应迁移 cuda：' + res.moved.join('、'))
+    assert.ok(fs.existsSync(path.join(root, 'llama-cuda', 'llama-server.exe')), '固定目录要有 exe')
+    assert.equal(readRuntimeVersion(path.join(root, 'llama-cuda')), 'b12100', '要取最新构建并记版本')
+    assert.ok(!fs.existsSync(path.join(root, 'llamacpp-cuda-b11871')), '旧构建要清掉')
+    assert.ok(!fs.existsSync(path.join(root, 'llamacpp-cuda-b12100')), '被迁移的源目录不应残留')
+    assert.ok(fs.existsSync(path.join(root, 'llama-rocm', 'llama-server.exe')), 'rocm 也要整理')
+    // 幂等：再跑一次什么都不做
+    const again = migrateRuntimeLayout(root, {})
+    assert.deepEqual(again.moved, [])
+    assert.deepEqual(again.failed, [])
+  } finally { fs.rmSync(root, { recursive: true, force: true }) }
 })

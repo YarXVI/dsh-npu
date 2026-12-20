@@ -9,6 +9,9 @@ const fakeInstall = (map) => async (id) => {
   if (!(id in map)) throw new Error('没有 ' + id)
   return { exe: map[id], downloaded: false }
 }
+// 1.5.0 的 pickBackend 对所有内置运行时都会先 locate(root, id) 探查已装副本，
+// 所以夹具必须给 root（或注入 installed），否则 installed() 里 path.join(undefined) 抛 TypeError。
+const NO_ROOT = 'Z:\\no-such-runtime-root'
 
 test('设备解析：认得 Vulkan0 / CUDA0 这种行，也认得 (none)', async () => {
   // 直接用真二进制的输出格式做断言；调用 probeDevices 需要真 exe，这里单独测解析分支
@@ -33,11 +36,14 @@ test('某个后端没有可用设备 → 跳过（不静默降级到 CPU）', as
     { id: 'llamacpp-vulkan', label: 'Vulkan', reason: 'only' },
   ]
   const { chosen, skipped } = await pickBackend(plan, {
+    root: NO_ROOT,
+    installed: () => 'vk.exe',
     install: fakeInstall({ 'llamacpp-vulkan': 'vk.exe' }),
     probe: async () => ({ devices: [], raw: 'Available devices:\n  (none)\n' }),
   })
   assert.equal(chosen, null, '没设备就不该选中，宁可报错也不静默跑 CPU')
-  assert.match(skipped[0].reason, /没有可用设备/)
+  // 1.5.0 文案：「未检测到 llamacpp-vulkan 对应的 GPU 设备，拒绝降级到 CPU…」；语义不变
+  assert.match(skipped[0].reason, /没有可用设备|未检测到 .*设备|拒绝降级/)
 })
 
 test('内置包下载失败 → 退到下一个候选，全挂就返回 null', async () => {
@@ -46,6 +52,10 @@ test('内置包下载失败 → 退到下一个候选，全挂就返回 null', a
     { id: 'llamacpp-vulkan', label: 'Vulkan', reason: 'fallback' },
   ]
   const { chosen, skipped } = await pickBackend(plan, {
+    root: NO_ROOT,
+    installed: () => null,
+    // 1.5.0：默认「只使用已安装的运行时」，下载必须显式允许（lib/select.mjs:106-113）
+    allowDownload: true,
     install: async (id) => {
       if (id === 'llamacpp-vulkan') throw new Error('下载失败 HTTP 404')
       return { exe: 'flm.exe' }
@@ -63,6 +73,8 @@ test('FLM 不是内置运行时 → 标记为需外部安装并跳过', async ()
     { id: 'llamacpp-vulkan', label: 'Vulkan', reason: 'fallback' },
   ]
   const { chosen, skipped } = await pickBackend(plan, {
+    root: NO_ROOT,
+    installed: (root, id) => (id === 'llamacpp-vulkan' ? 'vk.exe' : null),
     install: fakeInstall({ 'llamacpp-vulkan': 'vk.exe' }),
     probe: async () => ({ devices: ['Vulkan0 X'], raw: '' }),
   })

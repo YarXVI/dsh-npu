@@ -28,7 +28,9 @@ test("配了 apiToken 也不影响本机调用", async () => {
     const chat = await fetch(`${front}/chat/completions`, {
       method: "POST",
       headers: { "content-type": "application/json" },
-      body: JSON.stringify({ model: "qwen3.5:0.8b", messages: [] }),
+      // 1.9.103：空 messages 现在会被代理层挡成 400（空对话会让模型自行续写），
+      // 这个用例只验鉴权不影响本机调用，给一条真实消息即可。
+      body: JSON.stringify({ model: "qwen3.5:0.8b", messages: [{ role: "user", content: "hi" }] }),
     });
     assert.equal(chat.status, 200);
   } finally { sup.dispose() }
@@ -76,6 +78,11 @@ test("未知模型名不再静默落到第一个槽位", async () => {
       method: "POST", headers: { "content-type": "application/json" },
       body: JSON.stringify({ model: "llama3:70b", messages: [] }),
     });
-    assert.equal(r.status, 503);
+    // 1.5.0：未知模型按 OpenAI 语义回 404（1.4.0 是 503）；断言价值是「不得回落到第一个槽位」
+    assert.equal(r.status, 404);
+    const body = await r.json();
+    assert.match(String(body && body.error && body.error.message), /not enabled|unknown|not found/i);
+    // 而且确实没有因此拉起任何槽位
+    assert.equal(sup.status().slots[0].starts, 0);
   } finally { sup.dispose() }
 });

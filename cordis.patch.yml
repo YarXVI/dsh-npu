@@ -1,39 +1,26 @@
-# dsh-npu 的默认装配（v1.0.0 · schema v2）。
+# dsh-npu 的默认装配（schema v2）。
 # 机器相关的差异（flm 路径、端口、token）放到 profile 的 cordis.patch.yml 里覆盖。
 #
-# 这里只插入 npu-runtime 一行：LLM provider `npu-local` 由插件自己 registerAdapter。
+# 1.9.119：模板只保留 schema 与出厂示例槽位。provider / displayName / exePath /
+# dataRoot / mode / frontPort / lanAccess / bindHost / readyTimeoutSec / apiToken /
+# updateCheck 等默认值一律由 lib/config.mjs 的 DEFAULTS 提供，不再在这个模板里
+# 再抄一份（端口等曾出现两处默认，升版本/改默认值时容易只改一边）。
+# 原来这里的 hybrid.draftModel / verifyModel 也删掉了：config 归一化只保留
+# hybrid.{enabled,mode}，这两个字段从未被读取。
 #
 # 槽位（slots）按 backend 字段区分：
 #   backend: flm               → FastFlowLM / AMD XDNA2 NPU
 #   backend: llamacpp-vulkan   → llama.cpp GPU（也可 rocm/cuda；运行时按 detect 选）
-# 模型清单来自实测（见 README「模型怎么选」）：
+# 下面是首次安装的示例种子（configDrift 不把它们当强制值），模型示例：
 #   hy-mt2-flash:1.8b  专职翻译（数字/日期/代码保真最好）
 #   qwen3.5:0.8b       通用对话、整理（--embed 1 同进程顺带 embed-gemma:300m）
-#   qwen2.5-1.5b gguf  GPU 侧对话/代码（第五框架的第二引擎）
+#   qwen2.5-1.5b gguf  GPU 侧对话/代码
 
 - insert:
     - id: npu-runtime
       name: 'dsh-npu'
       config:
         schema: 2
-        provider: npu-local
-        displayName: '燧心 · 本地推理'
-        # 便携版 flm.exe 的路径；不在 PATH 上就必须改成绝对路径
-        exePath: flm
-        dataRoot: ''
-        mode: auto
-        frontPort: 52630
-        bindHost: 127.0.0.1
-        readyTimeoutSec: 180
-        # 给局域网其它软件用时设一个 Bearer token；留空表示不校验
-        apiToken: ''
-        updateCheck: true
-        # 第五框架：NPU 与 GPU 两个引擎协同（需同时有 flm 槽位与 llamacpp 槽位）
-        hybrid:
-          enabled: true
-          mode: auto
-          draftModel: 'qwen3.5:0.8b'
-          verifyModel: 'Qwen2.5-1.5B-Instruct-Q4_K_M.gguf'
         slots:
           # 通用对话 / 整理；--embed 1 让同一进程顺带服务 embed-gemma:300m
           - id: chat

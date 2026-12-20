@@ -1,1 +1,1 @@
-{ "meta": { "title": "燧心 · 本机 NPU 运行时", "description": "按需在 AMD NPU / GPU 上跑本地模型：对话、翻译、向量检索，第五框架让 NPU+GPU 协同；进程随 DSH 起退，不留后台残留。" } }
+{ "meta": { "title": "燧心 · 本地推理", "description": "在 AMD NPU 与 GPU 上按需运行本地模型：对话、翻译、看图与文字识别、向量检索；AMD OGA 混合让 NPU 与 iGPU 协同，Strata 跑 Qwen4 等稀疏 MoE；推理引擎随 DSH 起退，退出不留进程。" } }

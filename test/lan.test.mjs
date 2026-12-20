@@ -17,7 +17,7 @@ function lanIP() {
 
 const LAN = lanIP()
 
-test('绑定 0.0.0.0：本机免 token，局域网来源没 token 直接 403', { skip: !LAN && '没有局域网地址' }, async () => {
+test('绑定 0.0.0.0：本机（含本机网卡回连）免 token；陌生来源被分类为非本机', { skip: !LAN && '没有局域网地址' }, async () => {
   const sup = new NpuSupervisor({
     exePath: process.execPath, frontPort: 0, bindHost: '0.0.0.0',
     slots: [], readyTimeoutSec: 5, apiToken: ''
@@ -28,14 +28,18 @@ test('绑定 0.0.0.0：本机免 token，局域网来源没 token 直接 403', {
     const local = await fetch(`http://127.0.0.1:${port}/v1/models`)
     assert.equal(local.status, 200, '本机来源应该直接放行')
 
-    const remote = await fetch(`http://${LAN}:${port}/v1/models`)
-    assert.equal(remote.status, 403, '局域网来源没 token 应被拒绝')
-    const body = await remote.json()
-    assert.match(body.error.message, /apiToken/)
+    // 1.1.0 语义：源地址 = 本机网卡 IP 时视为本机（DSH 自己的 provider adapter 绑 LAN IP
+    // 后会以 http://<LAN IP>:port 回连；否则开了局域网访问反而连自用都 403）。
+    // 真正的局域网陌生来源无法在本机模拟，用分类函数单测覆盖。
+    const loopbackViaLan = await fetch(`http://${LAN}:${port}/v1/models`)
+    assert.equal(loopbackViaLan.status, 200, '本机网卡回连应视为本机来源')
+    assert.equal(sup._isLocalRemote('203.0.113.50'), false, '陌生来源必须判为非本机')
+    assert.equal(sup._isLocalRemote(LAN), true, '本机网卡 IP 判为本机')
+    assert.equal(sup._isLocalRemote('127.0.0.1'), true)
   } finally { sup.dispose() }
 })
 
-test('绑定 0.0.0.0 + token：局域网带对 token 才放行，本机依旧免 token', { skip: !LAN && '没有局域网地址' }, async () => {
+test('绑定 0.0.0.0 + token：控制面本机来源也要求 Bearer，推理面本机免 token', { skip: !LAN && '没有局域网地址' }, async () => {
   const sup = new NpuSupervisor({
     exePath: process.execPath, frontPort: 0, bindHost: '0.0.0.0',
     slots: [], readyTimeoutSec: 5, apiToken: 'secret-lan'
@@ -43,13 +47,17 @@ test('绑定 0.0.0.0 + token：局域网带对 token 才放行，本机依旧免
   const front = await sup.start()
   const port = Number(new URL(front).port)
   try {
-    const noToken = await fetch(`http://${LAN}:${port}/v1/models`)
-    assert.equal(noToken.status, 401)
+    // 推理面：本机（含本机网卡回连）免 token
+    const inference = await fetch(`http://${LAN}:${port}/v1/models`)
+    assert.equal(inference.status, 200)
 
-    const withToken = await fetch(`http://${LAN}:${port}/v1/models`, {
+    // 控制面：LAN 模式下即使本机来源也要求 Bearer（防本机浏览器页面 CSRF）
+    const controlNoToken = await fetch(`http://${LAN}:${port}/npu/status`)
+    assert.equal(controlNoToken.status, 401)
+    const controlWithToken = await fetch(`http://${LAN}:${port}/npu/status`, {
       headers: { authorization: 'Bearer secret-lan' }
     })
-    assert.equal(withToken.status, 200)
+    assert.equal(controlWithToken.status, 200)
 
     const local = await fetch(`http://127.0.0.1:${port}/v1/models`)
     assert.equal(local.status, 200, '本机来源不该被 token 拦住')

@@ -1,7 +1,7 @@
 {
   "name": "dsh-npu",
-  "version": "1.0.0",
-  "description": "燧心 · Hearthcore — DeepSeek Harness 的本机推理插件：AMD NPU（FLM）与 llama.cpp（Vulkan/ROCm/CUDA）按需加载，第五框架 amd-hybrid 让 NPU+GPU 协同，对外一个 OpenAI 兼容端口与原生 LLM provider；所有推理进程随 DSH 起退，零残留。",
+  "version": "1.9.132",
+  "description": "燧心 · Hearthcore — DeepSeek Harness 的本机推理插件：AMD NPU（FLM）与 llama.cpp（Vulkan/ROCm/CUDA）按需加载；AMD OGA 混合让 NPU 预填充与 iGPU 解码协同；Strata 面向 Qwen4 等稀疏 MoE；对外一个 OpenAI 兼容端口与原生 LLM provider；推理引擎挂在 DSH 的 Job Object 上，随 DSH 起退。",
   "type": "module",
   "license": "MIT",
   "author": "YarXVI",
@@ -30,18 +30,26 @@
   ],
   "exports": {
     ".": "./index.js",
+    "./package.json": "./package.json",
     "./locale/*.json": "./locale/*.json",
     "./icon": "./icon.svg",
-    "./client": "./client.js"
+    "./client": "./client.js",
+    "./mcp-server": "./mcp-server.mjs"
+  },
+  "bin": {
+    "dsh-npu-mcp": "./mcp-server.mjs"
   },
   "files": [
     "index.js",
     "client.js",
+    "mcp-server.mjs",
     "cordis.patch.yml",
     "icon.svg",
     "README.md",
+    "CHANGELOG.md",
     "LICENSE",
     "lib/*.mjs",
+    "lib/*.py",
     "locale/*.json"
   ],
   "dsh": {
@@ -55,7 +63,13 @@
   "engines": {
     "node": ">=20"
   },
+  "optionalDependencies": {
+    "koffi": "^3.1.1"
+  },
   "scripts": {
-    "test": "node --test test/"
+    "test": "node --test test/*.test.mjs",
+    "test:single": "node --test --test-isolation=none test/*.test.mjs",
+    "oga:deploy": "node scripts/oga-deploy.mjs",
+    "bench:job": "node bench/job-proof.mjs"
   }
 }

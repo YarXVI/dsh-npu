@@ -20,7 +20,8 @@ test('argsFor 返回的参数被用于 spawn（含 {ctx}/{port} 替换）', asyn
   try {
     const r = await fetch(`${front}/chat/completions`, {
       method: 'POST', headers: { 'content-type': 'application/json' },
-      body: JSON.stringify({ model: 'qwen3.5:0.8b', messages: [] }),
+      // 1.9.103：空 messages 会被代理层挡成 400，这里给一条真实消息（本用例验的是参数替换）
+      body: JSON.stringify({ model: 'qwen3.5:0.8b', messages: [{ role: 'user', content: 'ping' }] }),
     })
     assert.equal(r.status, 200)
     const j = await r.json()

@@ -96,7 +96,10 @@ test('cascade(stream): 短问题 NPU 首段合格 → 提交，之后即使截�
     text: '进程树挂在宿主下，宿主退出时整棵树被内核清零。',
     finish: 'length',
     chunkSize: 12,
-    chunkDelayMs: 5
+    // 1.9.79：这里原先是 chunkDelayMs: 5。全量并行跑时 CPU 争抢会把「5ms 一帧」
+    // 拉成不可控的间隔，peek 拿首段的时序随之抖动，偶发被判成「首段不合格」而升级 GPU。
+    // 这个用例要验的是「首段合格就提交」，不需要人为慢速，去掉延迟即可。
+    chunkDelayMs: 0
   }))
   const gpu = await startFakeEngine('gpu', () => ({ text: 'gpu 不该被叫' }))
   const h = buildHybrid({ npu, gpu, hybrid: { mode: 'cascade', peekChars: 12 } })

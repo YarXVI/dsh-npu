@@ -70,3 +70,15 @@ test("resolveModel / prepareCall 的元数据能过 normalizeModelInfo", async (
     assert.equal(typeof call.stream, "function");
   }
 });
+
+test('1.9.100：adapter 补齐宿主的图片计费契约（imageRequestPricing / imageRequestTarget）', () => {
+  const a = createAdapter({ baseURL: 'http://127.0.0.1:1/v1', models: MODELS })
+  assert.equal(typeof a.imageRequestPricing, 'function', '缺这个方法会让宿主切模型时抛 TypeError（MODEL_SWITCH_COMPACTION）')
+  assert.equal(a.imageRequestPricing('npu-local', MODELS[0].id), undefined, '纯文本路由不声明图片计费（契约允许 undefined）')
+  assert.equal(typeof a.imageRequestTarget, 'function')
+  // DSH 0.3.0-rc.3 的 ImageRequestTarget 是 maxImageBytes / imageTargetBytes（不是 maxBytes）。
+  assert.deepEqual(
+    a.imageRequestTarget('npu-local', MODELS[0].id, { width: 640, height: 480, bytes: 1234 }),
+    { width: 640, height: 480, maxImageBytes: 1234, imageTargetBytes: 1234 },
+  )
+})

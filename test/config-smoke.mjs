@@ -1,5 +1,6 @@
 import { NpuSupervisor } from "../lib/supervisor.mjs";
-const EXE = "E:\\Bonsai2-Lab\\fastflowlm\\flm.exe";
+// 1.9.81：不写死某台机器的路径；FLM_EXE 优先，其次交给 PATH
+const EXE = process.env.FLM_EXE || "flm.exe";
 
 const sup = new NpuSupervisor({
   exePath: EXE, frontPort: 52634, readyTimeoutSec: 300,
