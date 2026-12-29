@@ -83,8 +83,8 @@
         "zh": "燧心 · 本地推理"
       },
       "description": {
-        "en": "Run local LLMs on AMD NPU (FastFlowLM) and GPU (llama.cpp Vulkan) on demand: one OpenAI-compatible port, ignition on first token, idle sleep, zero orphan processes, and the amd-hybrid fifth framework that drives NPU and GPU as two fires under one request.",
-        "zh": "在本机 AMD NPU（FastFlowLM）与 GPU（llama.cpp Vulkan）上按需点火运行本地模型：对外只有一个 OpenAI 兼容端口，首问点火、空闲即熄、DSH 退出进程树清零；第五框架 amd-hybrid 让 NPU 与 GPU 双引擎协同服务同一个请求。"
+        "en": "Run local multimodal AI (NPU/GPU/CPU) inside DeepSeek Harness on demand: chat, vision, translation, embeddings, ONNX TTS/ASR, image & video studio, ModelScope/hf-mirror dual-source downloads with resume, PRTS industrial UI, and lifecycle management under one OpenAI-compatible port. License: MITNC.",
+        "zh": "DeepSeek Harness 本机全模态推理插件（燧心 4.0）：支持 NPU/GPU/CPU 统一分层调度，覆盖对话、视觉、翻译、向量、语音合成/识别与创作工坊；ModelScope / hf-mirror 双镜像与断点续传；PRTS 工业化 UI；单端口兼容与随主程序启退。协议：MITNC（非商业开源）。"
       },
       "icon": "icon.png",
       "author": "YarXVI",
@@ -115,6 +115,15 @@
         ]
       },
       "versions": [
+        {
+          "version": "0.1.0",
+          "publishTimestamp": 1798539869,
+          "source": {
+            "type": "git",
+            "url": "https://github.com/YarXVI/dsh-npu",
+            "commit": "be99b6c5f2526be206bd4cde8e1c7e404b806e66"
+          }
+        },
         {
           "version": "1.9.132",
           "publishTimestamp": 1797754897,
