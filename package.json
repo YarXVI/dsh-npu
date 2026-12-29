@@ -3,7 +3,7 @@
   "version": "0.1.0",
   "description": "燧心 · Hearthcore — DeepSeek Harness 的本机推理插件：AMD NPU（FLM）与 llama.cpp（Vulkan/ROCm/CUDA）按需加载；AMD OGA 混合让 NPU 预填充与 iGPU 解码协同；Strata 面向 Qwen4 等稀疏 MoE；对外一个 OpenAI 兼容端口与原生 LLM provider；推理引擎挂在 DSH 的 Job Object 上，随 DSH 起退。",
   "type": "module",
-  "license": "MITNC",
+  "license": "LicenseRef-MITNC-1.0",
   "author": "YarXVI",
   "homepage": "https://github.com/YarXVI/dsh-npu",
   "repository": {

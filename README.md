@@ -2,7 +2,7 @@
 
 > DeepSeek Harness 的本机推理插件。让 AMD NPU 与 GPU 上的本地模型**默认随 DSH 起退**：想用时点火，用完熄火，退出不留进程；面板、模型、框架、端口全部在一个插件里。也可以主动开启「开机自启动」——每次登录 Windows 按同一份配置文件启动推理后端和模型列表，生命周期不再依赖 DSH（默认关闭，需两次弹窗确认）。
 >
-> MITNC（非商业开源协议） · 无云、无遥测、无第三方窗口、无链式启动器。当前版本 **0.1.0**（燧心 4.0 正式发布版：PRTS 工业化主题、五大页签统一工作台、全模态工坊 TTS/ASR/生图/生视频、资源租约调度器、ModelScope/hf-mirror 双镜像与断点续传、开机自启动与全面安全审查修复；完整记录见 [CHANGELOG.md](CHANGELOG.md)）。
+> MITNC-1.0（MIT + No Claude 协议：除 Anthropic/Claude 外允许个人与商用） · 无云、无遥测、无第三方窗口、无链式启动器。当前版本 **0.1.0**（燧心 4.0 正式发布版：PRTS 工业化主题、五大页签统一工作台、全模态工坊 TTS/ASR/生图/生视频、资源租约调度器、ModelScope/hf-mirror 双镜像与断点续传、开机自启动与全面安全审查修复；完整记录见 [CHANGELOG.md](CHANGELOG.md)）。
 >
 > 🎬 产品介绍（5 分 14 秒，真实 `client.js` UI 渲染，全中文配音，v0.1.0）：[观看 / 下载带字幕 MP4](https://github.com/YarXVI/dsh-npu/releases/download/v0.1.0/dsh-npu-0.1.0-product-intro_16x9_subbed.mp4) · [v0.1.0 发布页](https://github.com/YarXVI/dsh-npu/releases/tag/v0.1.0) · [讲解脚本与分镜](https://github.com/YarXVI/dsh-npu/releases/download/v0.1.0/dsh-npu-0.1.0-product-intro-script.md)
 
@@ -578,5 +578,5 @@ CHANGELOG.md        变更记录
 
 ## 许可
 
-MITNC（MIT Non-Commercial，作者 YarXVI，仅限非商业用途；商业使用需事先联系作者获取书面授权）。不含任何模型权重；模型由用户自行下载/授权。本插件不做联网推理，
+MITNC-1.0（MIT + No Claude，`LicenseRef-MITNC-1.0`，作者 YarXVI；采用 `the-shop/mitnc` 原版条款：除 Excluded Party 即 Anthropic / Claude 及关联方外，任何个人与企业均可免费使用、修改、分发与商用，完整条款见 [LICENSE](LICENSE)）。不含任何模型权重；模型由用户自行下载/授权。本插件不做联网推理，
 除非用户显式配置云端 provider（与本插件无关）。
