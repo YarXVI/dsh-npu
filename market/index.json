@@ -83,8 +83,8 @@
         "zh": "燧心 · 本地推理"
       },
       "description": {
-        "en": "Run local multimodal AI (NPU/GPU/CPU) inside DeepSeek Harness on demand: chat, vision, translation, embeddings, ONNX TTS/ASR, image & video studio, ModelScope/hf-mirror dual-source downloads with resume, PRTS industrial UI, and lifecycle management under one OpenAI-compatible port. License: MITNC.",
-        "zh": "DeepSeek Harness 本机全模态推理插件（燧心 4.0）：支持 NPU/GPU/CPU 统一分层调度，覆盖对话、视觉、翻译、向量、语音合成/识别与创作工坊；ModelScope / hf-mirror 双镜像与断点续传；PRTS 工业化 UI；单端口兼容与随主程序启退。协议：MITNC（非商业开源）。"
+        "en": "Run local multimodal AI (NPU/GPU/CPU) inside DeepSeek Harness on demand: chat, vision, translation, embeddings, ONNX TTS/ASR, image & video studio, ModelScope/hf-mirror dual-source downloads with resume, PRTS industrial UI, and lifecycle management under one OpenAI-compatible port. License: MITNC-1.0 (MIT + No Claude).",
+        "zh": "DeepSeek Harness 本机全模态推理插件（燧心 4.0）：支持 NPU/GPU/CPU 统一分层调度，覆盖对话、视觉、翻译、向量、语音合成/识别与创作工坊；ModelScope / hf-mirror 双镜像与断点续传；PRTS 工业化 UI；单端口兼容与随主程序启退。协议：MITNC-1.0（MIT + No Claude）。"
       },
       "icon": "icon.png",
       "author": "YarXVI",
@@ -117,11 +117,11 @@
       "versions": [
         {
           "version": "0.1.0",
-          "publishTimestamp": 1798539869,
+          "publishTimestamp": 1798542603,
           "source": {
             "type": "git",
             "url": "https://github.com/YarXVI/dsh-npu",
-            "commit": "be99b6c5f2526be206bd4cde8e1c7e404b806e66"
+            "commit": "6b4bce2e4e6d3e3b3bb1773a7c5bf6838572f581"
           }
         },
         {
