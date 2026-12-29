@@ -31,7 +31,7 @@
   - 前端 UI 升级为明日方舟 / PRTS / 终末地工业化视觉主题（100% 派生自宿主 `--dsw-*` token 与 `color-mix()`，零裸色、原生跟随深浅色切换；新增 PRTS 遥测条、切角指挥舱、斜向警示条纹、编号 `01`–`05` 分段页签与分段 LED 进度条）。
   - 统一分层运行池按当前计算基底与已选硬件严格过滤显示，未选中或无对应环境硬件自动隐藏。
   - 修复魔搭（ModelScope）搜索模型后文件列表为空的 bug：按筛选类型自动补全量化关键词、`filter='all'` 并行补查 GGUF 并优先排序、`master` 分支 404 自动回退 `main`，并增加纯原始权重仓库说明与「搜索同名 GGUF 量化仓库」一键引导（`lib/model-hub.mjs`、`lib/mirrors.mjs`、`ui-src/*`）。
-  - 许可协议切换为 **MITNC-1.0（MIT + No Claude，`LicenseRef-MITNC-1.0`）**：采用 `the-shop/mitnc` 原版条款，普通个人与企业享有完整 MIT 权限（含商用），仅排除 Anthropic / Claude 及关联方（完整条款见 `LICENSE`）。
+  - 许可协议切换为 **MITDS-1.0（MIT + Deep Seeking，`LicenseRef-MITDS-1.0`）**：对合规用户比 MIT 更宽松（仅需保留署名，显式授予专利、商用、训练与蒸馏权限），按行为排除攻击开源与不对称封锁的主体并支持 30 天自动恢复（详见 `LICENSE` 与 `https://github.com/YarXVI/mitds`）。
 
 ## 1.9.135（2026-12-23）— 侧边栏区分 prefill（预填充）与 decode（生成）阶段
 
