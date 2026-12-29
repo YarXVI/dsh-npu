@@ -117,12 +117,19 @@ test('1.9.79 embed 槽位显式填的 mmproj 不能被归一化清空', () => {
   })
   const slot = n.config.slots[0]
   assert.equal(slot.mmproj, 'D:/m/mmproj-WeMM-F16.gguf', '显式投影文件必须保留')
-  // 没显式填时仍然不自动推断（1.9.75 的本意：别白占 640MB）
-  const n2 = normalizeConfig({
-    schema: 2, dataRoot: os.tmpdir(),
-    slots: [{ id: 'memory2', backend: 'llamacpp-cuda', model: 'D:/m/WeMM-Embedding.gguf', llm: false, embed: true }],
-  })
-  assert.equal(n2.config.slots[0].mmproj, '')
+  // 2026-12-23 新默认：embed 槽位同目录附带 mmproj 也自动挂载
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'dnp-embed-mmproj-'))
+  try {
+    const main = path.join(dir, 'WeMM-Embedding-2B.gguf')
+    const proj = path.join(dir, 'mmproj-WeMM-Embedding.gguf')
+    fs.writeFileSync(main, '')
+    fs.writeFileSync(proj, '')
+    const n2 = normalizeConfig({
+      schema: 2, dataRoot: os.tmpdir(),
+      slots: [{ id: 'memory2', backend: 'llamacpp-cuda', model: main, llm: false, embed: true }],
+    })
+    assert.equal(n2.config.slots[0].mmproj, proj, '同目录附带 mmproj 默认挂载（embed 槽位也一样）')
+  } finally { fs.rmSync(dir, { recursive: true, force: true }) }
 })
 
 test('1.9.79 mapInventory 必须透传集成显卡的共享显存标注', () => {
@@ -210,7 +217,7 @@ test('1.9.79 Job 自检要看 jobAssigns（建了 Job 不等于进过进程）',
 })
 
 test('1.9.79 preset / mmproj 必须进启动签名（改了参数才不会继续用旧的）', () => {
-  assert.match(SUP_SRC, /'reusePort', 'alias', 'preset', 'mmproj'\]/)
+  assert.match(SUP_SRC, /'reusePort', 'alias', 'preset', 'mmproj', 'mtp'\]/)
 })
 
 test('1.9.79 外部服务回收后要保留对外 model id（否则 /v1/models 给的 id 自己 404）', () => {
@@ -278,7 +285,7 @@ test('1.9.79 切到 strata：pinned 里的 Strata 模型优先于目录扫描', 
  * 于是「结构字段清空后 INI 里仍有 mmproj 行」「改结构字段不生效」。
  * ────────────────────────────────────────────────────────────────────────── */
 
-test('1.9.79 embedding 槽位自动修正时，args 里的 --mmproj 必须一起清掉', () => {
+test('2026-12-23 embedding 槽位自动修正时保留已挂的 mmproj/args（默认挂载新语义）', () => {
   const n = normalizeConfig({
     schema: 2, dataRoot: os.tmpdir(),
     slots: [{
@@ -291,10 +298,10 @@ test('1.9.79 embedding 槽位自动修正时，args 里的 --mmproj 必须一起
   const s = n.config.slots[0]
   assert.equal(s.llm, false, '应改为向量槽位')
   assert.equal(s.embed, true)
-  assert.equal(s.mmproj, '', '投影文件应被清空')
-  assert.ok(!(s.args || []).some((a) => String(a).includes('mmproj')),
-    'args 里不能残留 --mmproj：' + JSON.stringify(s.args))
-  assert.deepEqual(s.args, ['-m', '{model}', '-c', '4096'])
+  assert.equal(s.mmproj, 'D:/m/mmproj-WeMM.gguf', '附带 mmproj 按新默认挂载保留')
+  assert.ok((s.args || []).some((a) => String(a).includes('mmproj')),
+    'args 里的 --mmproj 必须保留：' + JSON.stringify(s.args))
+  assert.deepEqual(s.args, ['-m', '{model}', '--mmproj', 'D:/m/mmproj-WeMM.gguf', '-c', '4096'])
 })
 
 test('1.9.79 结构字段 mmproj 与 args 不一致时，以结构字段为准', () => {

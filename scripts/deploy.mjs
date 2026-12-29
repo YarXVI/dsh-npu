@@ -52,12 +52,17 @@ const EXCLUDE_DIRS = new Set(['node_modules', 'fastflowlm', '.git', 'docs', 'dev
 function parseArgs(argv) {
   // 1.9.81：目标目录不写死盘符。--target > DSH_NPU_DEPLOY_TARGET > ~/dsh-npu
   const out = { apply: false, json: false, target: String(process.env.DSH_NPU_DEPLOY_TARGET || '').trim() || path.join(os.homedir(), 'dsh-npu'), source: REPO }
+  const need = (i, name) => {
+    const v = argv[i + 1]
+    if (!v || v.startsWith('--')) throw new Error(`${name} 需要一个路径值`)
+    return String(v)
+  }
   for (let i = 0; i < argv.length; i++) {
     const a = argv[i]
     if (a === '--apply') out.apply = true
     else if (a === '--json') out.json = true
-    else if (a === '--target') out.target = String(argv[++i] || '')
-    else if (a === '--source') out.source = String(argv[++i] || '')
+    else if (a === '--target') { out.target = need(i, '--target'); i++ }
+    else if (a === '--source') { out.source = need(i, '--source'); i++ }
     else if (a === '--help' || a === '-h') { out.help = true }
     else throw new Error(`未知参数：${a}`)
   }

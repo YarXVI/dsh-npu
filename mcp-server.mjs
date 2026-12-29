@@ -40,13 +40,22 @@ function runtimePortFor(configFile) {
   } catch { return 0 }
 }
 
-/** 读配置：优先环境变量，其次 dsh-npu.json（与插件同源，不猜端口） */
-function resolveBaseURL() {
+function cleanToken(raw) {
+  const t = String(raw || '').trim()
+  if (!t || /^(null|false|undefined|true)$/i.test(t)) return ''
+  return t
+}
+
+/** 读配置：优先环境变量，其次 dsh-npu.json（与插件同源，不猜端口），同时解析 apiToken 与 IPv6 回环 */
+function resolveEndpoint() {
+  const envToken = cleanToken(process.env.DSH_NPU_API_TOKEN)
   const fromEnv = String(process.env.DSH_NPU_BASE_URL || '').trim()
-  if (fromEnv) return fromEnv.replace(/\/+$/, '')
+  const explicit = String(process.env.DSH_NPU_CONFIG || '').trim()
+  if (fromEnv && !explicit) {
+    return { baseURL: fromEnv.replace(/\/+$/, ''), apiToken: envToken }
+  }
   const candidates = []
   // 1.9.81：显式配置路径优先（与 lib/config.mjs 的 DEFAULT_CONFIG_FILE 同一规则）
-  const explicit = String(process.env.DSH_NPU_CONFIG || '').trim()
   if (explicit) candidates.push(path.resolve(explicit))
   const homeDir = os.homedir()
   if (homeDir) candidates.push(path.join(homeDir, '.dsh', 'dsh-npu.json'))
@@ -58,17 +67,40 @@ function resolveBaseURL() {
    */
   const dshHome = String(process.env.DSH_HOME || '').trim()
   if (dshHome) candidates.push(path.join(path.resolve(dshHome), 'dsh-npu.json'))
+
+  let cfgToken = ''
+  let cfgUrl = ''
   for (const file of candidates) {
     try {
       const raw = fs.readFileSync(file, 'utf8')
       const cfg = JSON.parse(raw)
-      const port = runtimePortFor(file) || Number(cfg.frontPort) || 0
-      if (!port) continue
-      // 一律用 loopback：燧心 1.9.77 起了双栈，写局域网 IP 会在断网时失效
-      return 'http://127.0.0.1:' + port + '/v1'
+      if (!cfgToken && typeof cfg.apiToken === 'string') {
+        cfgToken = cleanToken(cfg.apiToken)
+      }
+      if (!cfgUrl) {
+        const port = runtimePortFor(file) || Number(cfg.frontPort) || 0
+        if (port) {
+          const bh = String(cfg.bindHost || '').trim().replace(/^\[|\]$/g, '').toLowerCase()
+          const host = (bh === '::1' || bh === '0:0:0:0:0:0:0:1') ? '[::1]' : '127.0.0.1'
+          cfgUrl = `http://${host}:${port}/v1`
+        }
+      }
+      if (cfgUrl) break
     } catch { /* 下一个 */ }
   }
+  const apiToken = envToken || cfgToken
+  if (fromEnv) return { baseURL: fromEnv.replace(/\/+$/, ''), apiToken }
+  if (cfgUrl) return { baseURL: cfgUrl, apiToken }
   throw new Error('找不到燧心的 /v1 地址：请设置 DSH_NPU_BASE_URL，或确保 ' + candidates[0] + ' 存在且含 frontPort（运行中的插件会写出 dsh-npu.runtime.json）')
+}
+
+function makeAuthFetch(apiToken, baseFetch = fetch) {
+  if (!apiToken) return baseFetch
+  return (url, init = {}) => {
+    const headers = new Headers(init && init.headers ? init.headers : undefined)
+    if (!headers.has('authorization')) headers.set('authorization', 'Bearer ' + apiToken)
+    return baseFetch(url, { ...(init || {}), headers })
+  }
 }
 
 /**
@@ -78,8 +110,8 @@ function resolveBaseURL() {
  * MCP 侧没有 supervisor，所以自己按 /v1/models 的 dsh_npu 字段反推一个等价形状——
  * 这样 npu_run 的「按 role 挑槽位」逻辑才能原样复用。
  */
-async function buildStatus(baseURL) {
-  const res = await fetch(baseURL + '/models', { signal: AbortSignal.timeout(5000) })
+async function buildStatus(baseURL, fetchImpl = fetch) {
+  const res = await fetchImpl(baseURL + '/models', { signal: AbortSignal.timeout(5000) })
   if (!res.ok) throw new Error('GET /v1/models -> HTTP ' + res.status)
   const payload = await res.json()
   const data = Array.isArray(payload && payload.data) ? payload.data : []
@@ -136,7 +168,8 @@ function normalizeToolResult(raw) {
 }
 
 async function main() {
-  const baseURL = resolveBaseURL()
+  const { baseURL, apiToken } = resolveEndpoint()
+  const authFetch = makeAuthFetch(apiToken)
 
   /**
    * 装配工具。注入项与 index.js:2242 的装配保持一致——
@@ -154,6 +187,7 @@ async function main() {
     // 的方式：每次调用工具前先刷新一次（见下面的 refreshStatus）。
     getStatus: () => currentStatus,
     getFrontUrl: () => baseURL,
+    fetchImpl: authFetch,
     // MCP 侧不点火：ensure 传 null，工具会走「warming」提示而不是阻塞等待。
     // 这是有意的——MCP 客户端不该因为一次冷启动就超时。
     ensureSlot: null,
@@ -166,40 +200,65 @@ async function main() {
 
   let currentStatus = { slots: [] }
   let statusAt = 0
+  let refreshInflight = null
   const refreshStatus = async (force) => {
     const now = Date.now()
     if (!force && now - statusAt < 2000 && currentStatus.slots.length) return
-    try {
-      currentStatus = await buildStatus(baseURL)
-      statusAt = now
-    } catch (e) {
-      currentStatus = { slots: [] }
-      statusAt = now
-    }
+    if (refreshInflight) return refreshInflight
+    refreshInflight = (async () => {
+      try {
+        currentStatus = await buildStatus(baseURL, authFetch)
+        statusAt = Date.now()
+      } catch (e) {
+        currentStatus = { slots: [] }
+        statusAt = Date.now()
+      } finally {
+        refreshInflight = null
+      }
+    })()
+    return refreshInflight
   }
-  await refreshStatus(true)
-
   const tools = defs.map((def) => ({
     name: def.name,
     description: def.description,
     inputSchema: def.parameters,
   }))
 
+  const inFlight = new Set()
   const rl = createInterface({ input: process.stdin, crlfDelay: Infinity })
+  rl.on('close', () => {
+    if (!inFlight.size) { process.exit(0); return }
+    Promise.allSettled([...inFlight]).finally(() => { process.exit(0) })
+  })
   rl.on('line', (line) => {
     const text = String(line || '').trim()
     if (!text) return
     let msg = null
-    try { msg = JSON.parse(text) } catch { return }
-    void handle(msg)
+    try { msg = JSON.parse(text) } catch {
+      respondError(null, -32700, 'Parse error')
+      return
+    }
+    if (!msg || typeof msg !== 'object' || Array.isArray(msg) || typeof msg.method !== 'string' || !msg.method) {
+      if (msg && Object.hasOwn(msg, 'id') && msg.id !== undefined) respondError(msg.id, -32600, 'Invalid Request')
+      return
+    }
+    const p = handle(msg).catch((err) => {
+      try {
+        process.stderr.write(`[dsh-npu-mcp] handle error: ${(err && err.message) || err}\n`)
+      } catch { /* ignore */ }
+    }).finally(() => { inFlight.delete(p) })
+    inFlight.add(p)
   })
+  // 后台预热状态，不阻塞 stdin 握手（tools/call 内部会按需 await refreshStatus）
+  refreshStatus(true).catch(() => {})
 
   async function handle(msg) {
-    const id = msg && msg.id !== undefined ? msg.id : null
+    const isNotification = !Object.hasOwn(msg, 'id') || msg.id === undefined
+    const id = isNotification ? null : msg.id
     const method = String((msg && msg.method) || '')
     if (!method) return
     if (method === 'initialize') {
-      respond(id, {
+      if (!isNotification) respond(id, {
         protocolVersion: PROTOCOL_VERSION,
         capabilities: { tools: { listChanged: false } },
         serverInfo: { name: SERVER_NAME, version: SERVER_VERSION },
@@ -207,23 +266,23 @@ async function main() {
       return
     }
     if (method === 'notifications/initialized') return
-    if (method === 'ping') { respond(id, {}); return }
-    if (method === 'tools/list') { respond(id, { tools }); return }
+    if (method === 'ping') { if (!isNotification) respond(id, {}); return }
+    if (method === 'tools/list') { if (!isNotification) respond(id, { tools }); return }
     if (method === 'tools/call') {
       const name = String((msg.params && msg.params.name) || '')
       const args = (msg.params && msg.params.arguments) || {}
       const def = defs.find((d) => d.name === name)
-      if (!def) { respondError(id, -32602, 'unknown tool: ' + name); return }
+      if (!def) { if (!isNotification) respondError(id, -32602, 'unknown tool: ' + name); return }
       try {
         // 每次调用前刷新一次状态：模型可能刚被换掉，角色清单跟着变
         await refreshStatus(false)
         const value = await def.execute(args)
         const resultText = normalizeToolResult(value)
         // 第七轮 R7-CTL-04：工具返回「调用未成功：…」（含永久停止 503）按 MCP 约定标 isError
-        respond(id, { content: [{ type: 'text', text: resultText }], ...(/^调用未成功/.test(resultText) ? { isError: true } : {}) })
+        if (!isNotification) respond(id, { content: [{ type: 'text', text: resultText }], ...(/^调用未成功/.test(resultText) ? { isError: true } : {}) })
       } catch (e) {
         // MCP 约定：工具执行失败用 isError 表达，而不是 JSON-RPC error
-        respond(id, {
+        if (!isNotification) respond(id, {
           content: [{ type: 'text', text: '调用未成功：' + String((e && e.message) || e) }],
           isError: true,
         })
@@ -231,7 +290,7 @@ async function main() {
       return
     }
     // 未实现的方法：按 MCP 约定回 -32601，让客户端知道而不是挂住
-    if (id !== null) respondError(id, -32601, 'method not implemented: ' + method)
+    if (!isNotification) respondError(id, -32601, 'method not implemented: ' + method)
   }
 }
 

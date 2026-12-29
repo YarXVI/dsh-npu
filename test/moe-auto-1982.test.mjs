@@ -85,3 +85,23 @@ test('1.9.101 源码契约：router INI 生成前也做 MoE 自动分层（否�
   // 别的模型都会把 n-cpu-moe 重算得更保守 → INI 变 → router 重启 → 在场模型被卸载。
   assert.match(src, /sup\._applyMoeAuto\(slot, args, \{ stableBudget: true \}\)/, 'routerPresetFor 应对每个槽位调用 MoE 分层（且用稳定预算）')
 })
+
+test('2026-12-23：真实 GGUF 张量分布（排除 CPU 表 + 不重复扣 reserveMB）精确计算 Qwen4 分层', () => {
+  // 模拟 Tesla T10 16GB + Qwen4-35B-A3B（per_layer_token_embd=13428MB 留 CPU）+ 131K ctx + MTP 1229MB
+  const p = planMoeOffload({
+    modelMB: 34340,
+    blockCount: 40,
+    expertCount: 256,
+    freeMB: 16384 - 1536,
+    totalMB: 16384,
+    contextWindow: 131072,
+    extraMB: 1229,
+    marginIncluded: true,
+    expertMB: 18600,
+    denseMB: 2299,
+    cpuOnlyMB: 13428,
+  })
+  assert.equal(p.cpuMoe, false)
+  assert.equal(p.nCpuMoe, 22, '实测 b13361 nc22 留 ~1.5GB 空闲，不再过度保守到 30~32 层')
+  assert.match(p.reason, /CPU 表 13428MB 已排除/)
+})

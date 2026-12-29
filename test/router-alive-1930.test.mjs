@@ -53,9 +53,9 @@ test('源码：router 退出时会清掉槽位 ready（否则 ensure 永远短�
 
 test('源码：_clearRouterSlots 真的清 ready/port/starting', () => {
   const src = stripComments(read('lib/supervisor.mjs'))
-  const i = src.indexOf('_clearRouterSlots(key) {')
+  const i = src.indexOf("_clearRouterSlots(key, excludeSlotId = ''")
   assert.ok(i > 0, '要有 _clearRouterSlots 方法')
-  const body = src.slice(i, i + 500)
+  const body = src.slice(i, i + 750)
   assert.match(body, /s\.ready = false/, '要清 ready')
   assert.match(body, /s\.port = 0/, '要清 port')
   assert.match(body, /s\.starting = null/, '要清 starting（否则卡住的启动 Promise 会一直挂着）')

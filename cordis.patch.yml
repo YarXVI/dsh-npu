@@ -22,15 +22,13 @@
       config:
         schema: 2
         slots:
-          # 通用对话 / 整理；--embed 1 让同一进程顺带服务 embed-gemma:300m
+          # 通用对话 / 整理（默认示例槽位；embedding 建议独立建 llm: false, embed: true 槽位）
           - id: chat
             backend: flm
             model: 'qwen3.5:0.8b'
             name: Qwen3.5 0.8B (NPU)
             contextWindow: 8192
             think: false
-            embed: true
-            alsoServes: ['embed-gemma:300m']
             idleSec: 180
             args: ['serve', '{model}', '--port', '{port}', '--quiet']
           # 专职翻译：1k 上下文、单轮，只适合整段翻译

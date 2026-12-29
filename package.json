@@ -1,9 +1,9 @@
 {
   "name": "dsh-npu",
-  "version": "1.9.132",
+  "version": "0.1.0",
   "description": "燧心 · Hearthcore — DeepSeek Harness 的本机推理插件：AMD NPU（FLM）与 llama.cpp（Vulkan/ROCm/CUDA）按需加载；AMD OGA 混合让 NPU 预填充与 iGPU 解码协同；Strata 面向 Qwen4 等稀疏 MoE；对外一个 OpenAI 兼容端口与原生 LLM provider；推理引擎挂在 DSH 的 Job Object 上，随 DSH 起退。",
   "type": "module",
-  "license": "MIT",
+  "license": "MITNC",
   "author": "YarXVI",
   "homepage": "https://github.com/YarXVI/dsh-npu",
   "repository": {
@@ -50,7 +50,9 @@
     "LICENSE",
     "lib/*.mjs",
     "lib/*.py",
-    "locale/*.json"
+    "locale/*.json",
+    "scripts/auto-tune.mjs",
+    "scripts/auto-tune-strata.mjs"
   ],
   "dsh": {
     "bundle": {
@@ -67,7 +69,9 @@
     "koffi": "^3.1.1"
   },
   "scripts": {
+    "build:client": "node scripts/build-client.mjs",
     "test": "node --test test/*.test.mjs",
+    "test:v4": "node --test test/audit-batch5-final-scan-010.test.mjs test/audit-batch4b-services-010.test.mjs test/audit-batch4a-system-010.test.mjs test/audit-batch3-ui-010.test.mjs test/audit-batch2-runtime-010.test.mjs test/audit-batch1-security-010.test.mjs test/audit-wiring-updates-010.test.mjs test/release-readiness-010.test.mjs test/model-hub-modelscope.test.mjs test/download-resume-20261228.test.mjs test/slot-args-mmproj-mtp-20261228.test.mjs test/audit-fixes-20261228-r6.test.mjs test/audit-fixes-20261228-r7.test.mjs test/audit-fixes-20261228-r8.test.mjs test/audit-fixes-20261228-r9.test.mjs test/audit-fixes-20261228-r10.test.mjs test/audit-fixes-20261228-r11.test.mjs test/audit-fixes-20261228-r12.test.mjs test/audit-fixes-20261228-r13.test.mjs test/audit-fixes-20261228-r14.test.mjs test/audit-fixes-20261228-r15.test.mjs test/audit-fixes-20261228-r16.test.mjs test/audit-fixes-20261228-r17.test.mjs test/audit-fixes-20261226-r5.test.mjs test/audit-fixes-20261226-r4.test.mjs test/audit-fixes-20261225-r3.test.mjs test/audit-pass2-20261225.test.mjs test/client-v4.test.mjs test/bug-audit-20261224.test.mjs test/audit-fixes-20261225.test.mjs test/compute-base-advanced-20261225.test.mjs test/model-accuracy-20261225.test.mjs test/omni-autopilot-20261225.test.mjs test/omni-milestone-20261225.test.mjs test/mcp-server-1980.test.mjs test/agent-tools-service.test.mjs test/vram-watermark.test.mjs test/omni-runtime.test.mjs test/audit-fixes-019132.test.mjs test/audit-fixes-20261224.test.mjs test/workflow-scheduler-20261224.test.mjs test/release-cleanup-1119.test.mjs test/round5-fixes-part2.test.mjs test/download-safety.test.mjs test/idle-reap-1933.test.mjs test/router-alive-1930.test.mjs test/strata-1978.test.mjs test/oga-install.test.mjs test/boot-autostart-20261222.test.mjs",
     "test:single": "node --test --test-isolation=none test/*.test.mjs",
     "oga:deploy": "node scripts/oga-deploy.mjs",
     "bench:job": "node bench/job-proof.mjs"

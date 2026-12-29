@@ -117,7 +117,9 @@ async function main() {
       const backup = `${args.config}.bak-${new Date().toISOString().replace(/[-:T]/g, '').slice(0, 14)}`
       try { fs.copyFileSync(args.config, backup) } catch { /* 原文件不存在就没有备份 */ }
       fs.mkdirSync(path.dirname(args.config), { recursive: true })
-      fs.writeFileSync(args.config, JSON.stringify(next, null, 2) + '\n', 'utf8')
+      const tmp = `${args.config}.tmp-${process.pid}-${Date.now()}`
+      fs.writeFileSync(tmp, JSON.stringify(next, null, 2) + '\n', 'utf8')
+      fs.renameSync(tmp, args.config)
       console.log(`  配置已写回：${args.config}（备份 ${backup}）`)
       console.log('  提示：DSH 正在运行时以面板写入为准；写完建议在面板里刷新一次。')
       return { ok: true, configFile: args.config, backup }

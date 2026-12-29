@@ -384,13 +384,15 @@ test('config 层：散装目录（多主模型）仍不瞎配', () => {
  * 给它配视觉投影文件的后果：它走 /v1/embeddings，带不匹配的 mmproj
  * 会让 llama-server 直接加载失败。
  */
-test('embedding 模型即使有同名 mmproj 也不该被配上', () => {
+test('2026-12-23 新默认：文件夹布局的 embedding 模型同目录附带 mmproj 也要配上', () => {
   const root = tmpDir()
   try {
-    touch(root, 'WeMM-Embedding-2B-Q4_K_M.gguf')
-    touch(root, 'mmproj-WeMM-Embedding-2B-BF16.gguf')
+    const dir = path.join(root, 'WeMM-Embedding-2B-GGUF')
+    fs.mkdirSync(dir, { recursive: true })
+    touch(dir, 'WeMM-Embedding-2B-Q4_K_M.gguf')
+    const proj = touch(dir, 'mmproj-WeMM-Embedding-2B-BF16.gguf')
     const e = scanMods(root).find((m) => m.file === 'WeMM-Embedding-2B-Q4_K_M.gguf')
-    assert.equal(e.mmproj, '', 'embedding 模型不是多模态，不该配视觉投影')
+    assert.equal(e.mmproj, proj, '只要附带 mmproj 就默认挂载（embed 槽位也一样）')
   } finally { fs.rmSync(root, { recursive: true, force: true }) }
 })
 
@@ -414,20 +416,20 @@ test('findSiblingMmproj 会给出 embedding 模型的投影（拦截在 config �
   } finally { fs.rmSync(root, { recursive: true, force: true }) }
 })
 
-test('config 层也不给 embedding 模型配投影', () => {
+test('2026-12-23：config 层对 embedding 槽位也默认挂附带 mmproj', () => {
   const root = tmpDir()
   try {
     const main = touch(root, 'WeMM-Embedding-2B-Q4_K_M.gguf')
-    touch(root, 'mmproj-WeMM-Embedding-2B-BF16.gguf')
+    const proj = touch(root, 'mmproj-WeMM-Embedding-2B-BF16.gguf')
     const cfg = normalizeConfig({ slots: [{
       id: 'memory-llamacpp-cuda', backend: 'llamacpp-cuda',
       model: main, alias: 'memory', role: 'memory', llm: false, embed: true,
     }] }).config
-    assert.equal(cfg.slots[0].mmproj, '', 'embedding 槽位不该有 mmproj')
+    assert.equal(cfg.slots[0].mmproj, proj, 'embedding 槽位也按默认挂载附带 mmproj')
   } finally { fs.rmSync(root, { recursive: true, force: true }) }
 })
 
-test('端到端：模仿对端四个槽位的完整 INI，只有 vision 带 mmproj', () => {
+test('端到端：模仿对端四个槽位的完整 INI，vision 和 memory 带附带 mmproj', () => {
   /**
    * 这是对端真实布局的缩小复刻。修复前实测输出：
    *   [memory] 带 mmproj  ← 错
@@ -454,7 +456,7 @@ test('端到端：模仿对端四个槽位的完整 INI，只有 vision 带 mmpr
     ] }).config
 
     const byAlias = Object.fromEntries(cfg.slots.map((x) => [x.alias, x]))
-    assert.ok(!byAlias.memory.mmproj, 'memory（embedding）不该有 mmproj')
+    assert.ok(byAlias.memory.mmproj, 'memory 附带的 mmproj 也按新默认挂载')
     assert.ok(byAlias.vision.mmproj, 'vision 必须有 mmproj')
     assert.ok(!byAlias.translate.mmproj, 'translate 是纯文本，不该有')
     assert.equal(byAlias.chat.alias, 'chat', 'chat 的 alias 应被自愈成 role')
@@ -466,6 +468,6 @@ test('端到端：模仿对端四个槽位的完整 INI，只有 vision 带 mmpr
     const visionBlock = text.slice(text.indexOf('[vision]'), text.indexOf('[chat]'))
     const memoryBlock = text.slice(text.indexOf('[memory]'), text.indexOf('[vision]'))
     assert.match(visionBlock, /mmproj\s*=/, 'vision 段要有 mmproj')
-    assert.doesNotMatch(memoryBlock, /mmproj/, 'memory 段不该有 mmproj')
+    assert.match(memoryBlock, /mmproj\s*=/, 'memory 段现在也要有附带 mmproj')
   } finally { fs.rmSync(root, { recursive: true, force: true }) }
 })

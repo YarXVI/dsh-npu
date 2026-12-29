@@ -14,6 +14,8 @@ import crypto from 'node:crypto'
 import fs from 'node:fs'
 import os from 'node:os'
 import path from 'node:path'
+import http from 'node:http'
+import { fileURLToPath } from 'node:url'
 import { spawn } from 'node:child_process'
 import {
   ConfigStore, DEFAULT_CONFIG_FILE, publicConfig, resolveDataRoot,
@@ -31,18 +33,29 @@ import { createProbe, listFlmInstalled } from './lib/probe.mjs'
 import { createStrataService, summarizeStrataStartupArgs } from './lib/strata-service.mjs'
 import { probeStrata, resolveStrataLauncher, strataScanModel } from './lib/strata.mjs'
 import { installStrata, installStrataVariant, updateStrata, strataUpdateProgress, fetchStrataLatest, STRATA_VARIANT_BACKEND } from './lib/strata-install.mjs'
+import { probeSdCpp, fetchSdLatest, installSdCpp, removeSdCpp, SD_VARIANTS } from './lib/sd-install.mjs'
+import {
+  HUB_FRAMEWORKS,
+  getHubFrameworkSpec,
+  probeHubFramework,
+  probeAllHubFrameworks,
+  fetchHubLatest,
+  installHubFramework,
+  removeHubFramework,
+} from './lib/framework-hub.mjs'
 import { createLogger } from './lib/log.mjs'
-import { runtimesDir, frameworksDir, modsDir, strataComponentsDir, flmModelsDir } from './lib/paths.mjs'
+import { runtimesDir, frameworksDir, modsDir, strataComponentsDir, strataInstallRoot, flmModelsDir, ogaRoot } from './lib/paths.mjs'
 import { createMailbox } from './lib/mailbox.mjs'
-import { normalizePreset } from './lib/slot-params.mjs'
-import { createInferenceManager, activeSlots, selectedBackend, withEvidenceEnv, listStrataModels } from './lib/inference.mjs'
+import { normalizePreset, effectiveParamsOf, STRATA_EXTRA_PRESET_KEYS } from './lib/slot-params.mjs'
+import { createInferenceManager, activeSlots, selectedBackend, withEvidenceEnv, listStrataModels, strataModelDisplayName } from './lib/inference.mjs'
 import { createCached } from './lib/cache.mjs'
 import { createUpdateCenter, installedBuildOfBackend, buildOfExePath, compareVersions } from './lib/framework-update.mjs'
 import {
   ensureStartupArgsFile, readStartupArgs, summarizeStartupArgs, resetStartupArgsFile, startupArgsFile, argsForSlot,
 } from './lib/startup-args.mjs'
-import { installed as runtimeInstalled, migrateRuntimeLayout } from './lib/runtimes.mjs'
-import { tidyModsDir, migrateModsLayout, resolveMovedModsPath } from './lib/mods.mjs'
+import { installed as runtimeInstalled, migrateRuntimeLayout, assertInsideDir } from './lib/runtimes.mjs'
+import { tidyModsDir, migrateModsLayout, resolveMovedModsPath, findSiblingMmproj, findSiblingMtp } from './lib/mods.mjs'
+import { readGgufLimits, readGgufTensorBreakdown } from './lib/gguf-meta.mjs'
 import { searchModels, listRepoFiles } from './lib/model-hub.mjs'
 import { inspectOga } from './lib/oga.mjs'
 import { createOgaInstaller } from './lib/oga-install.mjs'
@@ -50,8 +63,19 @@ import { parseDeviceEvidence, bindingEnv } from './lib/devices.mjs'
 // 1.9.14：面板「重新探测」要能作废核显显存（dxdiag）的缓存
 import { invalidateDxdiagVram, warmDxdiagVram } from './lib/detect.mjs'
 import { createRequestPolicy, CSRF_HEADER, REV_HEADER } from './lib/request-policy.mjs'
+import { BOOT_DAEMON_PATH, BOOT_RUN_KEY, BOOT_VALUE_NAME, isBootAutostartSupported, resolveNodeExe, resolveBootKoffiPath, buildBootEntry, installBootEntry, getBootEntry, removeBootEntry } from './lib/boot-autostart.mjs'
 // 1.9.19：侧边栏实时负载（框架/推理压力）
 import { createLoadMonitor } from './lib/load-monitor.mjs'
+// 内置紧凑 ONNX/DirectML 语音合成与原声克隆服务
+import { createTtsService, fetchTtsLatest, scanTtsModels } from './lib/tts-service.mjs'
+// 统一资源租约调度器 & Omni Serving Runtime 内核 & 开放媒体后端 & 阶段批处理工作流
+import { createResourceLeaseManager } from './lib/resource-lease.mjs'
+import { createOmniRuntime } from './lib/omni-runtime.mjs'
+import { createOmniAutopilot } from './lib/omni-autopilot.mjs'
+import { createMediaTools } from './lib/media-tools.mjs'
+import { createImageService } from './lib/image-service.mjs'
+import { createVideoService } from './lib/video-service.mjs'
+import { createWorkflowEngine } from './lib/workflow-engine.mjs'
 // 1.9.20：llama.cpp router 模式（一个进程管多模型，按需加载 + LRU）
 import { routerArgs, writePreset as writeRouterPreset, DEFAULT_ROUTER_MEMORY_MARGIN_MB } from './lib/router-agent.mjs'
 /**
@@ -89,7 +113,11 @@ const LEGACY_ALLOW = new Set([
   'updates', 'diagnostics',
 ])
 
-const isFile = (p) => { try { return fs.statSync(String(p)).isFile() } catch { return false } }
+const isFile = (p) => {
+  const s = String(p || '').trim()
+  if (!s || /^(?:\\\\|\/\/)/.test(s)) return false
+  try { return fs.statSync(s).isFile() } catch { return false }
+}
 
 /**
  * router INI 的**槽位投影（白名单映射）**。
@@ -126,8 +154,14 @@ export function routerSlotProjection(s) {
     extraArgs: isHybrid ? [] : (slot.extraArgs || []),
     /** 1.9.39：多模态投影文件。不传下去，多模态模型会加载失败（vision 的 500 就是这个）。 */
     mmproj: slot.mmproj || '',
+    /** 2026-12-23：同目录附带的 MTP 草稿（默认挂载）。白名单漏掉它 MTP 就不会进 router INI。 */
+    mtp: slot.mtp || '',
     /** 1.9.44 修 D-2：embedding 标志（漏了 → INI 里没有 embeddings=true → 恒 501） */
     embed: slot.embed === true,
+    /** 2026-12-23：双框架模式下工具模型强制纯 CPU（0 MB 显存，不与 Strata 抢 T10） */
+    cpuOnly: slot.cpuOnly === true,
+    /** 特殊表（如 Qwen4 NGM/PLE）放置位置：vram / ram / disk */
+    tablePlacement: slot.tablePlacement || '',
   }
 }
 
@@ -178,6 +212,8 @@ export function filterRouterGlobalArgs(extra) {
 
 export function apply(ctx, config = {}) {
   const patch = { ...(config || {}) }
+  /** boot-daemon 通过这个内部 patch 标记自己；不落盘，DSH 正常启动不传。 */
+  const bootHost = patch.bootHost === true
   const configFile = String(patch.configFile || DEFAULT_CONFIG_FILE)
   /**
    * 1.9.119：运行态实际监听端口（与 configFile 同目录）。
@@ -196,6 +232,7 @@ export function apply(ctx, config = {}) {
       const urls = sup.frontURLs || {}
       fs.mkdirSync(path.dirname(runtimeFile), { recursive: true })
       fs.writeFileSync(runtimeFile, JSON.stringify({
+        pid: process.pid,
         port,
         front: raw,
         loopback: String((urls && urls.loopback) || ''),
@@ -205,7 +242,18 @@ export function apply(ctx, config = {}) {
     } catch { /* 运行时端点文件写失败不影响代理服务 */ }
   }
   function clearRuntimeFile() {
-    try { fs.rmSync(runtimeFile, { force: true }) } catch { /* ignore */ }
+    try {
+      if (fs.existsSync(runtimeFile)) {
+        try {
+          const existing = JSON.parse(fs.readFileSync(runtimeFile, 'utf8'))
+          const ownerPid = Number(existing && existing.pid)
+          if (Number.isInteger(ownerPid) && ownerPid > 0 && ownerPid !== process.pid) {
+            return
+          }
+        } catch { /* 无法解析旧文件时按原逻辑清理 */ }
+      }
+      fs.rmSync(runtimeFile, { force: true })
+    } catch { /* ignore */ }
   }
   const version = PLUGIN_VERSION
   const timers = new Set()
@@ -239,6 +287,19 @@ export function apply(ctx, config = {}) {
   let strataLatestCache = { at: 0, value: null }
   let strataLatestInflight = null
   const STRATA_UPDATE_CHECK_TTL_MS = 5 * 60 * 1000
+  /** stable-diffusion.cpp 托管运行时单飞安装/更新状态（与 Strata 同逻辑） */
+  let sdUpdating = null
+  let sdUpdateInfo = null
+  let sdLatestCache = { at: 0, value: null }
+  let ttsLatestCache = { at: 0, value: null }
+  let ttsLatestInflight = null
+  let sdLatestInflight = null
+  const SD_UPDATE_CHECK_TTL_MS = 5 * 60 * 1000
+  /** 统一 AI 运行框架中心（Hub）单飞安装/更新任务与版本检查缓存 */
+  const hubRunning = new Map()
+  const hubJobs = new Map()
+  const hubLatestCache = new Map()
+  const HUB_UPDATE_CHECK_TTL_MS = 5 * 60 * 1000
   let sup = null
   let probe = null
   let providerMgr = null
@@ -265,6 +326,18 @@ export function apply(ctx, config = {}) {
    */
   let npuService = null
   let stopped = false
+  let stopPromise = null
+  /** DSH 启动时检测到正在运行的开机自启服务 → 仅代理面板/Provider，不另起一份引擎。 */
+  let bootExternal = false
+  let bootArmState = null
+  /** DSH 在 bootExternal 时代理面板/Provider；缓存 boot 服务的 state，供 agent 工具与 npu 服务句柄复用。 */
+  let bootRemoteState = null
+  let bootRemoteTimer = null
+  let autoUpdateTimer = null
+  const runtimeStatusNow = () => {
+    if (bootExternal && bootRemoteState && bootRemoteState.runtime) return bootRemoteState.runtime
+    return sup && typeof sup.status === 'function' ? sup.status() : {}
+  }
   // 注（1.6.0 死代码清理）：请求级混合（第五框架）已在 1.5.0 退役，
   // 原来的 `tryHybridHandler` 占位钩子恒返回 false，已删除；`lib/hybrid.mjs` 仍保留给
   // 旧测试/诊断使用，等 2.0 再移除。
@@ -288,26 +361,26 @@ export function apply(ctx, config = {}) {
    */
   const npuServiceSnapshot = () => ({
     /** 本机 /v1 基址（同机插件/脚本永远用这个） */
-    baseURL: (() => {
+    get baseURL() {
       try {
         const urls = sup && sup.frontURLs
         return String((urls && urls.loopback) || (sup && sup.frontURL) || '')
       } catch { return '' }
-    })(),
+    },
     /** 局域网 /v1 基址（给别的机器用；只绑 loopback 时等于 baseURL） */
-    lanBaseURL: (() => {
+    get lanBaseURL() {
       try {
         const urls = sup && sup.frontURLs
         return String((urls && urls.lan) || (sup && sup.frontURL) || '')
       } catch { return '' }
-    })(),
+    },
     /** 当前实际监听端口（两条监听共用这一个） */
-    port: (() => {
-      try { return Number(sup && sup.status && sup.status().fronts && sup.status().fronts.port) || 0 } catch { return 0 }
-    })(),
+    get port() {
+      try { return Number(runtimeStatusNow().fronts && runtimeStatusNow().fronts.port) || 0 } catch { return 0 }
+    },
     /** 用途角色 + 能力（与 npu_roles 工具同源） */
     roles() {
-      try { return capabilitySnapshot(cfg(), sup ? sup.status() : null).roles } catch { return [] }
+      try { return capabilitySnapshot(cfg(), runtimeStatusNow()).roles } catch { return [] }
     },
     /** 某个 role 是否已加载 */
     ready(role) {
@@ -322,16 +395,17 @@ export function apply(ctx, config = {}) {
       try {
         const want = String(role || '')
         if (!want || !sup) return false
-        const picked = resolveRoleSlot(cfg(), sup.status(), want)
+        const picked = resolveRoleSlot(cfg(), runtimeStatusNow(), want)
         if (!picked || !picked.ok) return false
         // 审计 R2-07：warm=true 会对未加载的 router 槽位发一条真实轻量请求触发按需加载。
+        if (bootExternal) { Promise.resolve(ensureBootServiceSlot(picked.slot.id)).catch(() => {}); return true }
         Promise.resolve(sup.ensure(picked.slot.id, { warm: true })).catch(() => {})
         return true
       } catch { return false }
     },
     /** 整体能力快照（面板/诊断用） */
     capabilities() {
-      try { return capabilitySnapshot(cfg(), sup ? sup.status() : null) } catch { return { roles: [], backend: '', total: 0 } }
+      try { return capabilitySnapshot(cfg(), runtimeStatusNow()) } catch { return { roles: [], backend: '', total: 0 } }
     },
     /** 双栈是否真的起来了（诊断用：false 说明副监听降级了） */
     dualStack() {
@@ -396,13 +470,25 @@ export function apply(ctx, config = {}) {
    * 面板页面写 /npu/* 时 Origin 就是它，漏了会让面板的写操作被 403。
    * 拿不到端口（webServer 尚未绑定时）就不加——宁可面板暂不可用，也不放宽到通配。
    */
+  const isLoopbackBindHost = (h) => {
+    const bare = String(h || '').trim().toLowerCase().replace(/^\[|\]$/g, '')
+    return !bare || bare === '127.0.0.1' || bare === 'localhost' || bare === '::1' || bare === '0:0:0:0:0:0:0:1' || /^127(?:\.\d{1,3}){3}$/.test(bare)
+  }
+
+  const bootTargetHost = (c = cfg()) => {
+    const raw = String((c && c.bindHost) || '127.0.0.1').trim()
+    const bare = raw.replace(/^\[|\]$/g, '').toLowerCase()
+    if (bare === '::1' || bare === '0:0:0:0:0:0:0:1') return { reqHost: '::1', urlHost: '[::1]' }
+    return { reqHost: '127.0.0.1', urlHost: '127.0.0.1' }
+  }
+
   const frontOrigins = () => {
     let port = null
     try { port = Number(new URL(sup && sup.frontURL).port) } catch { port = null }
     const out = []
     if (port) {
       const hosts = ['127.0.0.1', 'localhost', '[::1]']
-      if (String(cfg().bindHost || '127.0.0.1') !== '127.0.0.1') hosts.push(...lanAddresses())
+      if (!isLoopbackBindHost(cfg().bindHost)) hosts.push(...lanAddresses())
       for (const h of hosts) out.push(`http://${h}:${port}`)
     }
     const panel = panelOrigin()
@@ -414,16 +500,17 @@ export function apply(ctx, config = {}) {
   const securitySnapshot = () => {
     const c = cfg()
     const pub = publicConfig(c, {})
+    const lanOpen = !isLoopbackBindHost(c.bindHost)
     return {
       exposure: pub.exposure || {
         bindHost: c.bindHost || '127.0.0.1',
-        lanOpen: String(c.bindHost || '127.0.0.1') !== '127.0.0.1',
+        lanOpen,
         lanAccess: c.lanAccess === true,
         lanAddress: c.lanAccess === true ? (c.bindHost || '') : '',
         lanNoAuth: c.lanNoAuth === true,
         hasToken: !!c.apiToken,
         tokenWeak: !!c.apiToken && String(c.apiToken).length < 16,
-        plaintextRisk: String(c.bindHost || '127.0.0.1') !== '127.0.0.1',
+        plaintextRisk: lanOpen,
       },
       tokenHint: pub.tokenHint || '',
       jobObject: !!(sup && sup.status && sup.status().jobObject),
@@ -434,7 +521,13 @@ export function apply(ctx, config = {}) {
   }
 
   const later = (fn, ms) => {
-    const t = setTimeout(() => { timers.delete(t); try { fn() } catch (e) { log(`定时任务失败：${e && e.message}`) } }, ms)
+    const t = setTimeout(() => {
+      timers.delete(t)
+      if (stopped) return
+      try {
+        Promise.resolve(fn()).catch((e) => { log(`定时任务失败：${e && e.message}`) })
+      } catch (e) { log(`定时任务失败：${e && e.message}`) }
+    }, ms)
     t.unref?.()
     timers.add(t)
     return t
@@ -542,7 +635,7 @@ export function apply(ctx, config = {}) {
    * 往里塞大段逻辑会把真正的查重行挤出窗口（1.9.60 的测试就是这么坏的）。
    */
   async function assertStrataModel(modelPath) {
-    const launcher = resolveStrataLauncher(cfg().strataExe || '')
+    const launcher = resolveStrataLauncher(cfg().strataExe || '', process.env, { dataRoot: cfg().dataRoot || '' })
     if (!launcher) {
       throw new ApiError(422, '没有找到 Strata：请在「推理运行时」卡片里点「安装最新版」，或手工安装 Strata Terminal')
     }
@@ -580,7 +673,27 @@ export function apply(ctx, config = {}) {
     }
     const movedTo = moveToTrash(dataRoot, target)
     log('Strata 模型已移到回收站：' + hit.name + ' → ' + movedTo)
-    return { ok: true, movedTo, removed: hit.name }
+    return { ok: true, movedTo, removed: hit.name, path: hit.path, folder: hit.path }
+  }
+
+  function deleteTtsModel(body) {
+    const c = cfg()
+    const wantedPath = String((body && (body.path || body.model)) || '').trim()
+    const wantedName = String((body && body.name) || '').trim()
+    const norm = (p) => path.resolve(String(p || '')).toLowerCase()
+    const rows = scanTtsModels(c.dataRoot)
+    const hit = (wantedPath && rows.find((r) => r.id === wantedPath || r.name === wantedPath || norm(r.path) === norm(wantedPath)))
+      || rows.find((r) => wantedName && (r.name === wantedName || r.id === wantedName || norm(r.path) === norm(wantedName)))
+    if (!hit) throw new ApiError(404, '没有找到 TTS 模型：' + (wantedName || wantedPath))
+    const dataRoot = String(c.dataRoot || '').trim()
+    const root = path.resolve(dataRoot || '')
+    const target = path.resolve(hit.path)
+    if (!dataRoot || !root || !(target.toLowerCase().startsWith(root.toLowerCase() + path.sep))) {
+      throw new ApiError(422, '该 TTS 模型不在数据根内，请在文件资源管理器里手动清理：' + hit.path)
+    }
+    const movedTo = moveToTrash(dataRoot, target)
+    log('TTS 模型已移到回收站：' + hit.name + ' → ' + movedTo)
+    return { ok: true, movedTo, removed: hit.name, path: hit.path, folder: hit.path }
   }
 
   async function strataProbe(force = false) {
@@ -594,14 +707,223 @@ export function apply(ctx, config = {}) {
   }
 
   /** 当前 Strata 更新进度快照（给 /state 与 /strata/update 回执；浅拷贝防止外部改动内部对象） */
+  let autoTuneProc = null
+  let autoTuneJob = { state: 'idle', slotId: '', backend: '', script: '', startedAt: 0, finishedAt: 0, line: '', lines: [], error: '' }
+  const autoTuneSnapshot = () => ({ ...autoTuneJob, lines: autoTuneJob.lines.slice(-12) })
   function strataUpdateSnapshot() {
     return strataUpdateInfo ? { ...strataUpdateInfo } : null
+  }
+  function sdUpdateSnapshot() {
+    return sdUpdateInfo ? { ...sdUpdateInfo } : null
+  }
+  let sdProbeCache = { at: 0, key: '', value: null }
+  let hubFrameworksCache = { at: 0, key: '', value: null }
+  let startupArgsCache = { mtimeMs: -1, root: '', read: null }
+  function invalidatePollingCaches() {
+    sdProbeCache = { at: 0, key: '', value: null }
+    hubFrameworksCache = { at: 0, key: '', value: null }
+  }
+  function sdProbeSnapshot() {
+    const c = cfg()
+    const manual = String((c.media && c.media.image && c.media.image.exePath) || (c.media && c.media.video && c.media.video.exePath) || '').trim()
+    const key = `${c.dataRoot || ''}|${manual}`
+    const now = Date.now()
+    if (sdProbeCache.value && sdProbeCache.key === key && now - sdProbeCache.at < 30000) {
+      return sdProbeCache.value
+    }
+    const val = probeSdCpp(c.dataRoot, manual)
+    sdProbeCache = { at: now, key, value: val }
+    return val
+  }
+  function hubFrameworksSnapshot() {
+    const root = String(cfg().dataRoot || '')
+    const now = Date.now()
+    if (hubFrameworksCache.value && hubFrameworksCache.key === root && now - hubFrameworksCache.at < 30000) {
+      return hubFrameworksCache.value
+    }
+    const val = probeAllHubFrameworks(root)
+    hubFrameworksCache = { at: now, key: root, value: val }
+    return val
+  }
+  function sdLatestSnapshot() {
+    const value = sdLatestCache.value
+    return value ? { ...value } : { installed: false, variant: '', current: '', latest: '', available: false, checked: false, checkedAt: 0, error: '' }
+  }
+  function isNewerRuntimeVersion(latest, current) {
+    const l = String(latest || '').trim()
+    const c = String(current || '').trim()
+    if (!l || !c || l === c) return false
+    const lb = /^b(\d+)$/i.exec(l)
+    const cb = /^b(\d+)$/i.exec(c)
+    if (lb && cb) return Number(lb[1]) > Number(cb[1])
+    const ls = l.replace(/^v/i, '')
+    const cs = c.replace(/^v/i, '')
+    if (/^\d+\.\d+/.test(ls) && /^\d+\.\d+/.test(cs)) {
+      return compareVersions(ls, cs) > 0
+    }
+    return l !== c
+  }
+
+  async function sdUpdateAvailability(force = false) {
+    const now = Date.now()
+    if (!force && sdLatestCache.value && now - sdLatestCache.at < SD_UPDATE_CHECK_TTL_MS) return sdLatestCache.value
+    if (sdLatestInflight) return sdLatestInflight
+    sdLatestInflight = (async () => {
+      const p = sdProbeSnapshot()
+      if (!(p && p.available && p.source === 'managed')) {
+        const value = {
+          installed: false,
+          variant: (p && p.variant) || '',
+          current: String((p && p.version) || ''),
+          latest: '',
+          available: false,
+          checked: false,
+          checkedAt: Date.now(),
+          error: '',
+        }
+        sdLatestCache = { at: Date.now(), value }
+        return value
+      }
+      const remote = await fetchSdLatest({ fetchImpl: fetch, timeoutMs: 15000, mirror: cfg().updateMirror || '' }).catch((e) => ({
+        ok: false, latest: '', tag: '', assets: {}, checkedAt: Date.now(), error: String((e && e.message) || e),
+      }))
+      const current = String(p.version || '')
+      const latest = remote && remote.ok ? String(remote.latest || '') : ''
+      const value = {
+        installed: true,
+        variant: p.variant || '',
+        current,
+        latest,
+        available: Boolean(latest && current && isNewerRuntimeVersion(latest, current)),
+        checked: Boolean(remote && remote.ok),
+        checkedAt: Number(remote && remote.checkedAt) || Date.now(),
+        error: remote && remote.ok ? '' : String((remote && remote.error) || '无法检查最新版本'),
+      }
+      sdLatestCache = { at: Date.now(), value }
+      return value
+    })().finally(() => { sdLatestInflight = null })
+    return sdLatestInflight
+  }
+  function ttsLatestSnapshot() {
+    const value = ttsLatestCache.value
+    return value ? { ...value } : { installed: false, current: '', latest: '', available: false, checked: false, checkedAt: 0, error: '' }
+  }
+  async function ttsUpdateAvailability(force = false) {
+    const now = Date.now()
+    if (!force && ttsLatestCache.value && now - ttsLatestCache.at < SD_UPDATE_CHECK_TTL_MS) return ttsLatestCache.value
+    if (ttsLatestInflight) return ttsLatestInflight
+    ttsLatestInflight = (async () => {
+      const st = ttsService.status()
+      const installed = !!(st && st.runtime && st.runtime.available)
+      if (!installed) {
+        const value = {
+          installed: false,
+          current: '',
+          latest: '',
+          available: false,
+          checked: false,
+          checkedAt: Date.now(),
+          error: '',
+        }
+        ttsLatestCache = { at: Date.now(), value }
+        return value
+      }
+      const remote = await fetchTtsLatest({ dataRoot: cfg().dataRoot, fetchImpl: fetch, timeoutMs: 15000, mirror: cfg().updateMirror || '' }).catch((e) => ({
+        ok: false, current: '', latest: '', checkedAt: Date.now(), error: String((e && e.message) || e),
+      }))
+      const current = String((remote && remote.current) || (st && st.runtime && st.runtime.version) || '')
+      const latest = remote && remote.ok ? String(remote.latest || '') : ''
+      const value = {
+        installed: true,
+        current,
+        latest,
+        available: Boolean(latest && current && isNewerRuntimeVersion(latest, current)),
+        checked: Boolean(remote && remote.ok),
+        checkedAt: Number(remote && remote.checkedAt) || Date.now(),
+        error: remote && remote.ok ? '' : String((remote && remote.error) || '无法检查最新版本'),
+      }
+      ttsLatestCache = { at: Date.now(), value }
+      return value
+    })().finally(() => { ttsLatestInflight = null })
+    return ttsLatestInflight
+  }
+  function startSdInstall(variant) {
+    const v = SD_VARIANTS.includes(String(variant || '').trim()) ? String(variant).trim() : (sdProbeSnapshot().variant && SD_VARIANTS.includes(sdProbeSnapshot().variant) ? sdProbeSnapshot().variant : 'sd-cpp-vulkan')
+    if (sdUpdating) return sdUpdating
+    const startedAt = Date.now()
+    sdUpdateInfo = {
+      state: 'running', variant: v, phase: 'starting', phaseLabel: `正在准备安装 ${v}…`, percent: null, line: '',
+      startedAt, updatedAt: startedAt, finishedAt: null, version: '', error: '', reason: '',
+    }
+    const task = installSdCpp(v, {
+      dataRoot: cfg().dataRoot,
+      mirror: cfg().updateMirror || '',
+      log,
+      onProgress: (prog) => {
+        const prev = sdUpdateInfo || {}
+        sdUpdateInfo = {
+          ...prev,
+          state: 'running',
+          phase: prog.phase || prev.phase,
+          phaseLabel: prog.phaseLabel || prev.phaseLabel,
+          percent: prog.percent != null ? prog.percent : prev.percent,
+          got: prog.got != null ? Number(prog.got) : (prev.got || 0),
+          total: prog.total != null ? Number(prog.total) : (prev.total || 0),
+          speed: prog.speed != null ? Number(prog.speed) : (prev.speed || 0),
+          line: prog.line != null ? String(prog.line) : prev.line,
+          updatedAt: Date.now(),
+        }
+      },
+    }).then((r) => {
+      const now = Date.now()
+      sdUpdateInfo = {
+        ...(sdUpdateInfo || {}),
+        state: 'done',
+        phase: 'done',
+        phaseLabel: `stable-diffusion.cpp (${v}) 已就绪：${r.version || ''}`,
+        percent: 100,
+        updatedAt: now,
+        finishedAt: now,
+        version: r.version || '',
+        error: '',
+        reason: '',
+      }
+      sdProbeCache = { at: 0, key: '', value: null }
+      sdLatestCache = { at: 0, value: null }
+      sdUpdateAvailability(true).catch(() => {})
+      return r
+    }).catch((e) => {
+      const now = Date.now()
+      const reason = 'stable-diffusion.cpp 安装失败：' + String((e && e.message) || e)
+      sdUpdateInfo = {
+        ...(sdUpdateInfo || {}),
+        state: 'error',
+        phase: 'error',
+        phaseLabel: 'stable-diffusion.cpp 安装失败',
+        percent: null,
+        updatedAt: now,
+        finishedAt: now,
+        error: reason,
+        reason,
+      }
+      log(reason)
+      return { ok: false, variant: v, reason }
+    }).finally(() => {
+      if (sdUpdating === task) sdUpdating = null
+    })
+    sdUpdating = task
+    return task
   }
 
   /** 未检查时的安全占位（前端据此隐藏更新按钮，不把「未知」当成「有更新」）。 */
   function strataLatestSnapshot() {
     const value = strataLatestCache.value
-    return value ? { ...value } : { installed: false, current: '', latest: '', available: false, checked: false, checkedAt: 0, error: '' }
+    if (value) return { ...value }
+    const p = strataProbeCache && strataProbeCache.value
+    if (p && p.available) {
+      return { installed: true, current: String(p.version || ''), latest: '', available: false, checked: false, checkedAt: 0, error: '' }
+    }
+    return { installed: false, current: '', latest: '', available: false, checked: false, checkedAt: 0, error: '' }
   }
 
   /**
@@ -647,6 +969,76 @@ export function apply(ctx, config = {}) {
    * 数分钟），期间前端只有一条通用/误导的 pending 文案，刷新后状态丢失，用户不知道
    * 是否在更新、到了哪一步，也看不到更新进程输出的真实阶段。
    */
+  function startStrataInstallTask(variant, { isVariantOnly = false, activate = false } = {}) {
+    if (strataUpdating) return strataUpdating
+    const startedAt = Date.now()
+    const label = variant || 'Strata'
+    strataUpdateInfo = {
+      state: 'running', phase: 'starting', phaseLabel: `正在准备安装 ${label}…`, percent: null, line: '',
+      startedAt, updatedAt: startedAt, finishedAt: null, version: '', error: '', reason: '', exitCode: null, timedOut: false,
+    }
+    const onLine = (line) => {
+      const prev = strataUpdateInfo || {}
+      strataUpdateInfo = { ...prev, ...strataUpdateProgress(prev, line), state: 'running', updatedAt: Date.now() }
+      log((isVariantOnly ? 'Strata 变体安装：' : 'Strata 安装：') + line)
+    }
+    const run = isVariantOnly
+      ? installStrataVariant(variant, {
+        dataRoot: cfg().dataRoot,
+        strataExe: cfg().strataExe || '',
+        mirror: cfg().updateMirror || '',
+        log,
+        onLine,
+      })
+      : installStrata({
+        dataRoot: cfg().dataRoot,
+        mirror: cfg().updateMirror || '',
+        log,
+        onLine,
+      })
+    const task = run.then((r) => {
+      const now = Date.now()
+      const prev = strataUpdateInfo || {}
+      if (r && r.ok) {
+        if (variant) {
+          const c = cfg()
+          const installed = [...new Set([...(Array.isArray(c.strataInstalledBackends) ? c.strataInstalledBackends : []), variant])]
+          const patch = { strataInstalledBackends: installed }
+          if (!isVariantOnly && activate) patch.backendPref = variant
+          saveConfig(patch)
+        }
+        strataUpdateInfo = {
+          ...prev, state: 'done', phase: 'done',
+          phaseLabel: `${label} 安装完成`,
+          percent: 100, updatedAt: now, finishedAt: now, version: (r && r.version) || '',
+          error: '', reason: '', exitCode: 0, timedOut: false,
+        }
+      } else {
+        const reason = (r && r.reason) || `安装 ${label} 失败`
+        strataUpdateInfo = {
+          ...prev, state: 'error', phase: 'error', phaseLabel: `${label} 安装失败`, percent: null,
+          updatedAt: now, finishedAt: now, error: reason, reason,
+        }
+      }
+      strataProbeCache = { at: 0, value: null }
+      strataLatestCache = { at: 0, value: null }
+      invalidateRuntimeCache()
+      return r
+    }).catch((e) => {
+      const now = Date.now()
+      const reason = String((e && e.message) || e)
+      strataUpdateInfo = {
+        ...(strataUpdateInfo || {}), state: 'error', phase: 'error', phaseLabel: `${label} 安装失败`, percent: null,
+        updatedAt: now, finishedAt: now, error: reason, reason,
+      }
+      log(`${label} 安装失败：${reason}`)
+      return { ok: false, reason }
+    }).finally(() => {
+      if (strataUpdating === task) strataUpdating = null
+    })
+    strataUpdating = task
+    return task
+  }
   function startStrataUpdate() {
     if (strataUpdating) return strataUpdating
     const startedAt = Date.now()
@@ -724,12 +1116,12 @@ export function apply(ctx, config = {}) {
     return found
   }
 
-  /** 给探测结果挂上后端变体清单（供运行时安装/「安装其他版本」弹窗显示） */
+  /** 给探测结果挂上后端变体清单（仅在配置记录为空时用磁盘目录兜底，避免旧版残留误报） */
   function strataVariantsView(probe) {
     if (!probe || typeof probe !== 'object') return probe
     const c = cfg()
-    const installed = new Set(Array.isArray(c.strataInstalledBackends) ? c.strataInstalledBackends : [])
-    for (const id of detectStrataBackendsOnDisk()) installed.add(id)
+    const cfgList = Array.isArray(c.strataInstalledBackends) ? c.strataInstalledBackends.filter(Boolean) : []
+    const installed = new Set(cfgList.length ? cfgList : Array.from(detectStrataBackendsOnDisk()))
     return {
       ...probe,
       variants: STRATA_BACKEND_IDS.map((id) => ({
@@ -808,10 +1200,11 @@ export function apply(ctx, config = {}) {
       // 已迁走才改到新布局。
       const model = resolveMovedModsPath(s.model, c0.dataRoot)
       const mmproj = resolveMovedModsPath(s.mmproj, c0.dataRoot)
+      const mtp = resolveMovedModsPath(s.mtp, c0.dataRoot)
       const args = Array.isArray(s.args) ? s.args.map((a) => resolveMovedModsPath(a, c0.dataRoot)) : s.args
-      const changed = model !== s.model || mmproj !== s.mmproj
+      const changed = model !== s.model || mmproj !== s.mmproj || mtp !== s.mtp
         || (Array.isArray(args) && args.some((a, i) => a !== s.args[i]))
-      return changed ? { ...s, model, mmproj, args } : s
+      return changed ? { ...s, model, mmproj, mtp, args } : s
     })
     const nextPinned = Object.fromEntries(
       Object.entries(c0.pinned || {}).map(([k, v]) => [k, resolveMovedModsPath(v, c0.dataRoot)]),
@@ -883,7 +1276,14 @@ export function apply(ctx, config = {}) {
     try {
       const list = os.cpus() || []
       const logical = list.length
-      if (!logical) return { logical: 0, physical: 0 }
+      if (!logical) return { logical: 0, physical: 0, model: '' }
+      const rawModel = String((list[0] && list[0].model) || '').replace(/\s+/g, ' ').trim()
+      const model = rawModel
+        .replace(/\(R\)|\(TM\)|\(C\)/gi, '')
+        .replace(/\s+\d+-Core Processor$/i, '')
+        .replace(/\s+CPU\s*@.*$/i, '')
+        .replace(/\s+/g, ' ')
+        .trim() || rawModel
       /**
        * 1.9.73 修 P1-6：**不要再从 os.cpus() 猜「每核线程数」**。
        *
@@ -904,15 +1304,15 @@ export function apply(ctx, config = {}) {
        * 只是会超订，不该由插件替用户封锁）。
        */
       const physical = logical
-      return { logical, physical }
+      return { logical, physical, model }
     } catch {
-      return { logical: 0, physical: 0 }
+      return { logical: 0, physical: 0, model: '' }
     }
   }
   const MODELS_CACHE_MS = 30000
   const modelsCache = createCached(async () => {
     const flm = await listFlmInstalled({ flmExe: cfg().flmExe || cfg().exePath, backend: svc }).catch(() => [])
-    return { flm, gguf: svc.listModels(), strata: listStrataModels(cfg()) }
+    return { flm, gguf: svc.listModels(), strata: listStrataModels(cfg()), tts: scanTtsModels(cfg().dataRoot) }
   }, { ttlMs: MODELS_CACHE_MS, label: 'models' })
   /** 模型快照（带缓存）；`modelsSnapshot({ force: true })` 强制重扫 */
   const modelsSnapshot = (opts) => modelsCache.get(opts || {})
@@ -954,7 +1354,7 @@ export function apply(ctx, config = {}) {
 
   const loadSlowState = async () => {
     const [models, health, backends] = await Promise.all([
-      modelsSnapshot().catch(() => ({ flm: [], gguf: [], strata: [] })),
+      modelsSnapshot().catch(() => ({ flm: [], gguf: [], strata: [], tts: [] })),
       probe.health().catch(() => ({ ok: false, items: [] })),
       svc.inspect().catch(() => null),
     ])
@@ -999,9 +1399,14 @@ export function apply(ctx, config = {}) {
    *   ③ 同一时刻只跑一个（`inflight` 守卫），重复调用是空操作。
    */
   const warmStateInBackground = () => {
-    setTimeout(() => {
+    if (stopped) return
+    const t = setTimeout(() => {
+      timers.delete(t)
+      if (stopped) return
       try { refreshSlowStateInBackground() } catch { /* ignore */ }
     }, 0)
+    t.unref?.()
+    timers.add(t)
   }
 
   /**
@@ -1012,8 +1417,22 @@ export function apply(ctx, config = {}) {
    * 而不是等他下一次手点刷新。这也是「刚下载/刚删除模型后 state 必须反映」这条
    * 契约的实现方式——用**后台提前算**换掉**前台阻塞**。
    */
+  /** 统一注入设置里的下载默认项（threads / maxSpeedMBps / retries / mirror / keepPartialOnError） */
+  const withDownloadDefaults = (body) => {
+    const b = body || {}
+    const dlCfg = (cfg() && cfg().download) || {}
+    return {
+      ...b,
+      ...(b.threads == null && Number(dlCfg.threads) > 0 ? { threads: Number(dlCfg.threads) } : {}),
+      ...(b.maxSpeedMBps == null && Number(dlCfg.maxSpeedMBps) > 0 ? { maxSpeedMBps: Number(dlCfg.maxSpeedMBps) } : {}),
+      ...(b.retries == null && dlCfg.retries != null ? { retries: Number(dlCfg.retries) } : {}),
+      ...(b.mirror == null && dlCfg.mirror ? { mirror: String(dlCfg.mirror) } : {}),
+      ...(b.keepPartialOnError == null ? { keepPartialOnError: dlCfg.keepPartialOnError !== false } : {}),
+    }
+  }
   const invalidateRuntimeCache = () => {
     try { modelsCache.invalidate() } catch { /* ignore */ }
+    try { invalidatePollingCaches() } catch { /* ignore */ }
     try { svc && svc.invalidateHardware && svc.invalidateHardware() } catch { /* ignore */ }
     try { probe && probe.invalidate && probe.invalidate() } catch { /* ignore */ }
     try {
@@ -1065,13 +1484,13 @@ export function apply(ctx, config = {}) {
           const args = Array.isArray(slot.args) ? slot.args.slice() : []
           // 1.9.103：router 模式用稳定预算（总量 - 预留），否则每来一个别的模型
           // 都会把 n-cpu-moe 重算得更保守 → INI 变 → router 重启 → 卸载在场模型。
-          sup._applyMoeAuto(slot, args, { stableBudget: true })
-          return args.length === (slot.args || []).length ? slot : { ...slot, args }
+          const modified = sup._applyMoeAuto(slot, args, { stableBudget: true }) === true
+          return modified ? { ...slot, args } : slot
         } catch { return slot }
       })
       : slots
     // 投影逻辑见模块级 routerSlotProjection()（抽出来是为了能被测试穿过）
-    const built = writeRouterPreset(cfg().dataRoot, prepared.map(routerSlotProjection))
+    const built = writeRouterPreset(cfg().dataRoot, prepared.map(routerSlotProjection), backend)
     /**
      * signature 用于判断「router 是否必须重启」。
      *
@@ -1103,7 +1522,12 @@ export function apply(ctx, config = {}) {
   const refreshRouterPreset = () => {
     const c = typeof cfg === 'function' ? cfg() : null
     if (!c) return null
-    const backend = String(c.backendPref || '')
+    const rawBackend = String(c.backendPref || '')
+    const backend = rawBackend.startsWith('llamacpp')
+      ? rawBackend
+      : (c.dualEngine && c.dualEngine.enabled === true && isStrataBackend(rawBackend)
+        ? String(c.dualEngine.utilityBackend || 'llamacpp-cuda')
+        : '')
     if (!backend.startsWith('llamacpp')) return null
     /**
      * 1.9.73 修（与 P1-2 同源的第二处口径不一致）：**这里不能过滤 `llm === false`**。
@@ -1176,6 +1600,29 @@ export function apply(ctx, config = {}) {
     if (p === '/npu/status' || !p.startsWith('/npu/')) return false
     const method = String((req && req.method) || 'GET').toUpperCase()
     const raw = p.slice('/npu/'.length).replace(/\/+$/, '')
+    // 开机自启服务身份/端口查询（DSH 插件启动检测用；不暴露任何秘密）。
+    if (p === '/npu/boot/info') {
+      let actualPort = 0
+      try { actualPort = Number(new URL(sup.frontURL).port) || 0 } catch { /* ignore */ }
+      sendJson(res, 200, { ok: true, bootHost, pid: process.pid, version, configFile, port: actualPort, url: sup.frontURL })
+      return true
+    }
+    // 只有 boot-daemon 才开放面板 API 的 /npu/panel/*；DSH 面板代理把请求转发到这里。
+    // 正常 DSH 实例不开放这个前缀，避免把完整管理 API 扩大暴露到推理端口。
+    if (bootHost && p.startsWith('/npu/panel/')) {
+      const peerRaw = String((req && req.socket && req.socket.remoteAddress) || '').trim()
+      const peerIp = peerRaw.replace(/^\[|\]$/g, '').replace(/^::ffff:/i, '').toLowerCase()
+      const isLoopbackPeer = peerIp === '::1' || peerIp === '0:0:0:0:0:0:0:1' || /^127\.\d{1,3}\.\d{1,3}\.\d{1,3}$/.test(peerIp)
+      if (!isLoopbackPeer) {
+        sendJson(res, 403, { ok: false, error: { message: 'panel API only accepts loopback connections' } })
+        return true
+      }
+      const qs = String((req && req.url) || '').slice(p.length)
+      const suffix = p === '/npu/panel' ? '' : p.slice('/npu/panel'.length)
+      req.url = PANEL_PREFIX + suffix + qs
+      Promise.resolve(panel.handler(req, res)).catch((e) => sendJson(res, 500, { ok: false, error: { message: String((e && e.message) || e) } }))
+      return true
+    }
     if (!LEGACY_ALLOW.has(raw)) {
       sendJson(res, 404, { ok: false, error: { message: `unknown legacy endpoint: /npu/${raw}` } })
       return true
@@ -1207,12 +1654,30 @@ export function apply(ctx, config = {}) {
     return true
   }
 
+  let omniRuntime = null
+
   sup = new NpuSupervisor({
     exePath: cfg().exePath,
     koffiPath: patch.koffiPath,
     slots: activeSlots(cfg()),
     runtimeEnabled: cfg().runtimeEnabled !== false,
     beforeEnsure: (slot) => inference.beforeEnsure(slot),
+    getPoolBudget: (slot) => {
+      try {
+        if (!omniRuntime) return null
+        const snap = omniRuntime.snapshot()
+        const targetGid = (slot && slot.backend === 'llamacpp-cuda')
+          ? findNvidiaGpuId(0)
+          : primaryLlmGpuId()
+        const g = (snap.gpus || []).find((x) => x.id === targetGid) || (snap.gpus || [])[0]
+        return {
+          gpuId: g ? g.id : targetGid,
+          hotTotalMB: g ? (g.vramTotalMB || 0) : 0,
+          hotEffectiveMB: g ? (g.effectiveBudgetMB || g.vramBudgetMB || 0) : 0,
+          warmEffectiveMB: snap.pool ? (snap.pool.warmEffectiveMB || 0) : 0,
+        }
+      } catch { return null }
+    },
     /**
      * 1.9.44 修 C-3：llama.cpp 槽位额外注入 `LLAMA_ARG_LOG_VERBOSITY=4`。
      *
@@ -1314,7 +1779,7 @@ export function apply(ctx, config = {}) {
        * 不加这个分支的话会落到最后一行（返回 flm.exe），面板就会把一个
        * 正在跑 Qwen4 的 Strata 槽位显示成 flm —— 排障时的错误线索比没有更糟。
        */
-      if (isStrataBackend(s.backend)) return resolveStrataLauncher(c.strataExe || '')?.python || ''
+      if (isStrataBackend(s.backend)) return resolveStrataLauncher(c.strataExe || '', process.env, { dataRoot: c.dataRoot || '' })?.python || ''
       /**
        * 1.9.44 修 R-1：与 `lib/inference.mjs` 的 `executable()` 保持**同一套优先级**。
        *
@@ -1412,6 +1877,864 @@ export function apply(ctx, config = {}) {
         for (const a of filterRouterGlobalArgs(extra)) args.push(a)
       } catch { /* 参数文件坏了不影响 router 起来 */ }
       return args
+    },
+    handleAudioSpeech: (body, opts) => omniRuntime.runWithLease(
+      'tts-gpu',
+      ({ placement }) => ttsService.handleSpeech(body, { placement, signal: opts && opts.signal }),
+      { priority: 'interactive', reason: 'audio/speech', signal: opts && opts.signal },
+    ),
+    handleAudioSpeechStream: (body, res, opts) => omniRuntime.runWithLease(
+      'tts-gpu',
+      ({ placement }) => ttsService.handleSpeechStream(body, res, { placement, signal: opts && opts.signal }),
+      { priority: 'interactive', reason: 'audio/speech:stream', signal: opts && opts.signal },
+    ),
+    handleAudioTranscription: (body, opts) => omniRuntime.runWithLease(
+      'asr-cpu',
+      () => ttsService.handleTranscription(body, { signal: opts && opts.signal }),
+      { priority: 'interactive', reason: 'audio/transcriptions', signal: opts && opts.signal },
+    ),
+    hasAsr: () => !!(ttsService.status().asrAvailable),
+    handleImageGenerate: (body, opts) => {
+      const safeBody = body && typeof body === 'object' ? { ...body, outputPath: undefined } : body
+      return omniRuntime.runWithBreaker('image-gen', () => imageService.generate(safeBody, opts))
+    },
+    handleVideoGenerate: (body, opts) => {
+      const safeBody = body && typeof body === 'object'
+        ? { ...body, outputPath: undefined, imagePath: undefined, model: undefined, vae: undefined }
+        : body
+      if (safeBody && safeBody.async === true) {
+        return videoService.createJob(safeBody, {
+          priority: opts && opts.priority,
+          restrictPaths: true,
+          wrap: (fn) => omniRuntime.runWithBreaker('video-gen', fn),
+        })
+      }
+      return omniRuntime.runWithBreaker(
+        'video-gen',
+        () => videoService.generate(safeBody, { ...(opts || {}), restrictPaths: true }),
+      )
+    },
+    handleVideoJob: (id) => videoService.getJob(id),
+    handleSchedulerStatus: () => omniRuntime.snapshot(),
+    handleWorkflow: async (method, pathname, body) => {
+      const decodeId = (raw) => {
+        try { return decodeURIComponent(raw) } catch {
+          const e = new Error('invalid workflow id encoding'); e.status = 400; throw e
+        }
+      }
+      if (pathname === '/v1/workflows' && method === 'GET') {
+        return { ok: true, workflows: workflowEngine.list() }
+      }
+      if (pathname === '/v1/workflows/run' && method === 'POST') {
+        return { _status: 202, ...workflowEngine.start(body || {}) }
+      }
+      const mCancel = pathname.match(/^\/v1\/workflows\/([^/]+)\/cancel$/)
+      if (mCancel && method === 'POST') return workflowEngine.cancel(decodeId(mCancel[1]))
+      const mResume = pathname.match(/^\/v1\/workflows\/([^/]+)\/resume$/)
+      if (mResume && method === 'POST') return workflowEngine.resume(decodeId(mResume[1]))
+      const mGet = pathname.match(/^\/v1\/workflows\/([^/]+)$/)
+      if (mGet && method === 'GET') {
+        const proj = workflowEngine.get(decodeId(mGet[1]))
+        if (!proj) { const e = new Error('workflow not found'); e.status = 404; throw e }
+        return { ok: true, project: proj }
+      }
+      const e = new Error('not found: ' + pathname); e.status = 404; throw e
+    },
+  })
+
+  const ttsService = createTtsService({
+    getConfig: cfg,
+    getHardware: () => (svc && svc.hw) || null,
+    getMediaTools: () => mediaTools,
+    onInstallComplete: () => {
+      ttsLatestCache = { at: 0, value: null }
+      ttsUpdateAvailability(true).catch(() => {})
+    },
+    log,
+  })
+
+  const mediaTools = createMediaTools({ getConfig: cfg })
+  const physicalGpus = () => ((svc && svc.hw && Array.isArray(svc.hw.gpus))
+    ? svc.hw.gpus.filter((g) => g && !g.virtual)
+    : [])
+  const gpuIdOfHw = (g, fallbackIdx) => {
+    const idx = (g && g.index != null && Number.isInteger(Number(g.index))) ? Number(g.index) : fallbackIdx
+    return 'gpu-' + Math.max(0, idx)
+  }
+  const findNvidiaGpuId = (cudaOrdinal = 0) => {
+    const gpus = physicalGpus()
+    const nvList = []
+    gpus.forEach((g, i) => {
+      if (String(g.vendor || '').toLowerCase() === 'nvidia') nvList.push(gpuIdOfHw(g, i))
+    })
+    if (!nvList.length) return 'gpu-0'
+    const ord = Math.max(0, Number.isInteger(Number(cudaOrdinal)) ? Number(cudaOrdinal) : 0)
+    return nvList[ord] || nvList[0]
+  }
+  const activeMainBackend = () => {
+    try { return String(selectedBackend(cfg()) || cfg().backendPref || '') } catch { return String(cfg().backendPref || '') }
+  }
+  const primaryLlmGpuId = () => {
+    const c = cfg()
+    const bp = activeMainBackend()
+    if (bp === 'flm') return 'npu'
+    if (isStrataBackend(bp)) {
+      const sDev = String((c.deviceBinding && c.deviceBinding.strata) || '').trim()
+      if (/^\d+$/.test(sDev)) {
+        return bp === 'strata-cuda' ? findNvidiaGpuId(Number(sDev)) : ('gpu-' + sDev)
+      }
+    }
+    if (bp === 'llamacpp-cuda') {
+      const bind = String((c.deviceBinding && c.deviceBinding['llamacpp-cuda']) || '').trim()
+      if (/^\d+$/.test(bind)) return findNvidiaGpuId(Number(bind))
+    }
+    const pref = c.preferredGpu != null ? String(c.preferredGpu).trim() : ''
+    if (/^\d+$/.test(pref)) return 'gpu-' + pref
+    if (bp === 'llamacpp-cuda' || bp === 'strata-cuda') return findNvidiaGpuId(0)
+    return 'gpu-0'
+  }
+  const estimateLoadedVramMB = (slotFilter, fallbackMB) => {
+    try {
+      const c = cfg()
+      const cfgSlots = Array.isArray(c.slots) ? c.slots : []
+      const loaded = sup.status().slots.filter((s) => s && s.ready && slotFilter(s, c))
+      if (!loaded.length) return fallbackMB
+      let totalBytes = 0
+      for (const s of loaded) {
+        const cs = cfgSlots.find((x) => x && x.id === s.id) || s
+        for (const p of [cs.model, cs.mmproj, cs.mtp]) {
+          const sp = String(p || '').trim()
+          if (!sp || /^(?:\\\\|\/\/)/.test(sp)) continue
+          try {
+            const st = fs.statSync(sp)
+            if (st.isFile() && st.size > 0) totalBytes += st.size
+          } catch { /* ignore */ }
+        }
+      }
+      if (totalBytes <= 0) return fallbackMB
+      return Math.max(512, Math.min(65536, Math.round((totalBytes / (1024 * 1024)) * 1.15)))
+    } catch {
+      return fallbackMB
+    }
+  }
+  const isUtilitySlot = (s, c = cfg(), bp = activeMainBackend()) => {
+    if (!s || !s.ready || s.cpuOnly === true || s.backend === 'onnx-tts') return false
+    const de = c && c.dualEngine
+    if (!de || de.enabled !== true) return false
+    if (isStrataBackend(bp)) return !isStrataBackend(s.backend)
+    if (de.utilityCpuOnly) return false
+    const utilBackend = String(de.utilityBackend || 'llamacpp-cuda')
+    if (s.backend !== utilBackend) return false
+    const utilGpu = utilBackend === 'llamacpp-cuda' ? findNvidiaGpuId(0) : 'gpu-0'
+    return utilGpu !== primaryLlmGpuId()
+  }
+  const leaseMgr = createResourceLeaseManager({
+    getConfig: cfg,
+    getLoad: () => (loadMonitor && typeof loadMonitor.latest === 'function' ? loadMonitor.latest() : null),
+    sampleGpuLoad: async (o = {}) => {
+      if (!loadMonitor || typeof loadMonitor.sampleGpus !== 'function') return null
+      return loadMonitor.sampleGpus({ gpus: physicalGpus(), force: !!o.force, maxAgeMs: o.maxAgeMs })
+    },
+    getHardware: () => (svc && svc.hw) || null,
+    log,
+  })
+  omniRuntime = createOmniRuntime({ leaseMgr, log })
+  const imageService = createImageService({ getConfig: cfg, leaseMgr, mediaTools, log })
+  const videoService = createVideoService({ getConfig: cfg, leaseMgr, mediaTools, log })
+
+  omniRuntime.registerDriver('llm-gpu', {
+    label: () => {
+      const bp = activeMainBackend()
+      if (bp === 'flm') return '主对话 FLM（纯 NPU）'
+      if (bp === 'amd-hybrid') return '主对话 OGA（NPU+iGPU 混合）'
+      return isStrataBackend(bp) ? '主对话 Strata' : 'LLM（主 GPU）'
+    },
+    backendName: activeMainBackend,
+    modalities: ['chat', 'vision', 'translate', 'embed'],
+    capability: 'llm',
+    device: () => (activeMainBackend() === 'flm' ? 'npu' : 'gpu'),
+    gpuId: primaryLlmGpuId,
+    vramMB: () => {
+      const bp = activeMainBackend()
+      if (bp === 'flm') return 0
+      const fallback = bp === 'amd-hybrid' ? 4096 : 8192
+      return estimateLoadedVramMB((s, c) => (
+        s.cpuOnly !== true && s.backend !== 'onnx-tts'
+        && (isStrataBackend(bp) ? isStrataBackend(s.backend) : !isUtilitySlot(s, c, bp))
+      ), fallback)
+    },
+    ramMB: 6144,
+    exclusive: false,
+    canSpillToRam: () => activeMainBackend() !== 'flm',
+    canDemoteToCpu: false,
+    isLoaded: () => {
+      try {
+        const c = cfg()
+        const bp = activeMainBackend()
+        if (bp === 'flm') return sup.status().slots.some((s) => s.ready && s.backend === 'flm')
+        return sup.status().slots.some((s) => s.ready && s.cpuOnly !== true && s.backend !== 'onnx-tts' && (isStrataBackend(bp) ? isStrataBackend(s.backend) : !isUtilitySlot(s, c, bp)))
+      } catch { return false }
+    },
+    isBusy: () => {
+      try {
+        const c = cfg()
+        const bp = activeMainBackend()
+        if (bp === 'flm') return sup.status().slots.some((s) => s.ready && s.backend === 'flm' && Number(s.busy) > 0)
+        return sup.status().slots.some((s) => s.ready && s.cpuOnly !== true && s.backend !== 'onnx-tts' && (isStrataBackend(bp) ? isStrataBackend(s.backend) : !isUtilitySlot(s, c, bp)) && Number(s.busy) > 0)
+      } catch { return false }
+    },
+    modalityState: (mod) => {
+      try {
+        const c = cfg()
+        const bp = activeMainBackend()
+        const cfgSlots = Array.isArray(c.slots) ? c.slots : []
+        const matchSlot = (s) => {
+          if (!s || !s.ready) return false
+          if (bp === 'flm') { if (s.backend !== 'flm') return false } else {
+            if (s.cpuOnly === true || s.backend === 'onnx-tts') return false
+            if (isStrataBackend(bp) ? !isStrataBackend(s.backend) : isUtilitySlot(s, c, bp)) return false
+          }
+          const cs = cfgSlots.find((x) => x && x.id === s.id)
+          const role = String((cs && cs.role) || s.role || '').toLowerCase()
+          const tasks = Array.isArray(cs && cs.tasks) ? cs.tasks.map((t) => String(t).toLowerCase()) : []
+          if (mod === 'translate') return role === 'translate' || (!role && tasks.includes('translate'))
+          if (mod === 'vision') return role === 'vision' || (!role && !!s.mmproj)
+          if (mod === 'embed' || mod === 'memory') return s.embed === true || role === 'memory' || role === 'embed'
+          if (mod === 'chat') return role === 'chat' || role === 'organize' || (!role && s.embed !== true && !s.mmproj)
+          return false
+        }
+        const matched = sup.status().slots.filter(matchSlot)
+        return { loaded: matched.length > 0, busy: matched.some((s) => Number(s.busy) > 0) }
+      } catch { return { loaded: false, busy: false } }
+    },
+    evict: async () => {
+      const bp = activeMainBackend()
+      if (bp === 'flm') return
+      if (isStrataBackend(bp)) {
+        try { if (strataSvc && typeof strataSvc.stopAll === 'function') await strataSvc.stopAll() } catch { /* ignore */ }
+        try {
+          for (const s of sup.slots.values()) {
+            if (s && isStrataBackend(s.backend)) sup._kill(s)
+          }
+        } catch { /* ignore */ }
+      } else {
+        try {
+          const c = cfg()
+          for (const s of sup.slots.values()) {
+            if (!s || !s.ready || s.cpuOnly === true || s.backend === 'onnx-tts') continue
+            // 双卡场景下不误杀落在另一张卡上的辅助引擎槽位
+            if (isUtilitySlot(s, c, bp)) continue
+            sup._kill(s)
+          }
+        } catch { /* ignore */ }
+      }
+    },
+  })
+  omniRuntime.registerDriver('utility-gpu', {
+    label: '辅助引擎 llama.cpp（VLM/翻译/记忆）',
+    backendName: () => String((cfg().dualEngine && cfg().dualEngine.utilityBackend) || 'llamacpp-cuda'),
+    modalities: ['vision', 'translate', 'memory'],
+    capability: 'vlm',
+    device: () => (cfg().dualEngine && cfg().dualEngine.enabled && cfg().dualEngine.utilityCpuOnly ? 'cpu' : 'gpu'),
+    gpuId: () => {
+      const c = cfg()
+      if (c.dualEngine && c.dualEngine.enabled && c.dualEngine.utilityCpuOnly) return 'cpu'
+      const ub = String((c.dualEngine && c.dualEngine.utilityBackend) || 'llamacpp-cuda')
+      return ub === 'llamacpp-cuda' ? findNvidiaGpuId(0) : 'gpu-0'
+    },
+    vramMB: () => {
+      const c = cfg()
+      if (c.dualEngine && c.dualEngine.enabled && c.dualEngine.utilityCpuOnly) return 0
+      const bp = activeMainBackend()
+      return estimateLoadedVramMB((s, cc) => isUtilitySlot(s, cc, bp), 4096)
+    },
+    ramMB: 2048,
+    exclusive: false,
+    canSpillToRam: true,
+    canDemoteToCpu: true,
+    isLoaded: () => {
+      try {
+        const c = cfg()
+        const bp = activeMainBackend()
+        return sup.status().slots.some((s) => isUtilitySlot(s, c, bp))
+      } catch { return false }
+    },
+    isBusy: () => {
+      try {
+        const c = cfg()
+        const bp = activeMainBackend()
+        return sup.status().slots.some((s) => isUtilitySlot(s, c, bp) && Number(s.busy) > 0)
+      } catch { return false }
+    },
+    modalityState: (mod) => {
+      try {
+        const c = cfg()
+        const bp = activeMainBackend()
+        const cfgSlots = Array.isArray(c.slots) ? c.slots : []
+        const matched = sup.status().slots.filter((s) => {
+          if (!isUtilitySlot(s, c, bp)) return false
+          const cs = cfgSlots.find((x) => x && x.id === s.id)
+          const role = String((cs && cs.role) || s.role || '').toLowerCase()
+          if (mod === 'translate') return role === 'translate'
+          if (mod === 'vision') return role === 'vision' || (!role && !!s.mmproj)
+          if (mod === 'embed' || mod === 'memory') return s.embed === true || role === 'memory' || role === 'embed'
+          return false
+        })
+        return { loaded: matched.length > 0, busy: matched.some((s) => Number(s.busy) > 0) }
+      } catch { return { loaded: false, busy: false } }
+    },
+    evict: async () => {
+      try {
+        const c = cfg()
+        const bp = activeMainBackend()
+        for (const s of sup.slots.values()) {
+          if (isUtilitySlot(s, c, bp)) sup._kill(s)
+        }
+      } catch { /* ignore */ }
+    },
+  })
+  omniRuntime.registerDriver('tts-gpu', {
+    label: 'ONNX TTS 语音合成',
+    backendName: 'onnx-tts',
+    modalities: ['tts'],
+    capability: 'tts',
+    device: () => {
+      const st = ttsService.status()
+      return st && st.resolvedDevice && st.resolvedDevice.provider === 'cpu' ? 'cpu' : 'gpu'
+    },
+    gpuId: () => {
+      const st = ttsService.status()
+      if (!st || !st.resolvedDevice || st.resolvedDevice.provider === 'cpu') return 'cpu'
+      const did = st.resolvedDevice.deviceId
+      if (st.resolvedDevice.provider === 'cuda') {
+        return findNvidiaGpuId(did != null && did !== '' ? Number(did) : 0)
+      }
+      return (did != null && did !== '') ? ('gpu-' + did) : findNvidiaGpuId(0)
+    },
+    vramMB: () => {
+      const st = ttsService.status()
+      return st && st.resolvedDevice && st.resolvedDevice.provider === 'cpu' ? 0 : 2457
+    },
+    ramMB: 1024,
+    exclusive: false,
+    canSpillToRam: false,
+    canDemoteToCpu: true,
+    isLoaded: () => !!(ttsService.status().running),
+    isBusy: () => !!(ttsService.status().busy),
+    evict: async () => { await ttsService.stop() },
+    invoke: (req, { placement }) => ttsService.handleSpeech(req, { placement }),
+  })
+  omniRuntime.registerDriver('asr-cpu', {
+    label: 'SenseVoice ASR（CPU 常驻）',
+    backendName: 'sensevoice-asr',
+    modalities: ['asr'],
+    capability: 'asr',
+    device: 'cpu',
+    gpuId: 'cpu',
+    vramMB: 0,
+    ramMB: 1024,
+    exclusive: false,
+    isLoaded: () => !!(ttsService.status().asrRunning),
+    isBusy: () => !!(ttsService.status().asrBusy),
+    evict: async () => {},
+    stop: async () => { await ttsService.stopAsr() },
+    invoke: (req) => ttsService.handleTranscription(req),
+  })
+  omniRuntime.registerDriver('image-gen', {
+    label: '生图引擎（Image）',
+    backendName: () => imageService.status().resolvedBackend,
+    modalities: ['image'],
+    capability: 'image',
+    device: () => {
+      const rb = imageService.status().resolvedBackend
+      const did = String((cfg().media && cfg().media.image && cfg().media.image.deviceId) || '')
+      if (rb === 'openai-compat') return 'external'
+      if (rb === 'svg-card' || did === 'cpu') return 'cpu'
+      return 'gpu'
+    },
+    gpuId: () => {
+      const rb = imageService.status().resolvedBackend
+      const c = cfg()
+      const did = String((c.media && c.media.image && c.media.image.deviceId) || '')
+      if (rb === 'openai-compat') return 'external'
+      if (rb === 'svg-card' || did === 'cpu') return 'cpu'
+      const variant = String((sdProbeSnapshot() && sdProbeSnapshot().variant) || '')
+      if (/^\d+$/.test(did)) return variant.includes('cuda') ? findNvidiaGpuId(Number(did)) : ('gpu-' + did)
+      if (rb === 'sd-cpp' && variant.includes('cuda')) return findNvidiaGpuId(0)
+      const pref = c.preferredGpu != null ? String(c.preferredGpu).trim() : ''
+      if (/^\d+$/.test(pref)) return 'gpu-' + pref
+      return 'gpu-0'
+    },
+    vramMB: () => imageService.status().vramMB,
+    ramMB: () => imageService.status().ramMB,
+    exclusive: () => imageService.status().resolvedBackend === 'sd-cpp',
+    isLoaded: () => !!imageService.status().busy,
+    isBusy: () => !!imageService.status().busy,
+    evict: async () => {},
+    invoke: (req, opts) => imageService.generate(req, opts),
+  })
+  omniRuntime.registerDriver('video-gen', {
+    label: '生视频引擎（Video）',
+    backendName: () => videoService.statusSync().resolvedBackend,
+    modalities: ['video'],
+    capability: 'video',
+    device: () => {
+      const rb = videoService.statusSync().resolvedBackend
+      const did = String((cfg().media && cfg().media.video && cfg().media.video.deviceId) || '')
+      if (rb === 'ffmpeg-kenburns' || did === 'cpu') return 'cpu'
+      if (rb === 'openai-compat') return 'external'
+      return 'gpu'
+    },
+    gpuId: () => {
+      const rb = videoService.statusSync().resolvedBackend
+      const c = cfg()
+      const did = String((c.media && c.media.video && c.media.video.deviceId) || '')
+      if (rb === 'ffmpeg-kenburns' || did === 'cpu') return 'cpu'
+      if (rb === 'openai-compat') return 'external'
+      const variant = String((sdProbeSnapshot() && sdProbeSnapshot().variant) || '')
+      if (/^\d+$/.test(did)) return variant.includes('cuda') ? findNvidiaGpuId(Number(did)) : ('gpu-' + did)
+      if (rb === 'sd-cpp' && variant.includes('cuda')) return findNvidiaGpuId(0)
+      const pref = c.preferredGpu != null ? String(c.preferredGpu).trim() : ''
+      if (/^\d+$/.test(pref)) return 'gpu-' + pref
+      return 'gpu-0'
+    },
+    vramMB: () => videoService.statusSync().vramMB,
+    ramMB: () => videoService.statusSync().ramMB,
+    exclusive: () => videoService.statusSync().resolvedBackend === 'sd-cpp',
+    isLoaded: () => !!videoService.statusSync().busy,
+    isBusy: () => !!videoService.statusSync().busy,
+    evict: async () => {},
+    invoke: (req, opts) => videoService.generate(req, opts),
+  })
+
+  const omniAutopilot = createOmniAutopilot({
+    log,
+    getComputeBase: () => String(cfg().computeBase || ''),
+    getHardware: async () => {
+      const hw = (svc && svc.hw) || null
+      if (hw && Array.isArray(hw.gpus)) return hw
+      return { gpus: [], npu: { present: false } }
+    },
+    getInstalled: async () => {
+      const c = cfg()
+      const llamaBackends = []
+      const rtDir = runtimesDir(c.dataRoot || '')
+      for (const b of ['llamacpp-cuda', 'llamacpp-vulkan', 'llamacpp-rocm']) {
+        try {
+          const explicit = c.runtimePaths && c.runtimePaths[b]
+          if ((explicit && isFile(explicit)) || !!runtimeInstalled(rtDir, b)) llamaBackends.push(b)
+        } catch { /* ignore */ }
+      }
+      const sp = await strataProbe().catch(() => null)
+      const sdP = sdProbeSnapshot()
+      const ttsSt = ttsService.status()
+      return {
+        llamaBackends,
+        strataInstalled: !!(sp && sp.available),
+        sdAvailable: !!(sdP && sdP.available),
+        ttsAvailable: !!(ttsSt && ttsSt.runtime && ttsSt.runtime.available),
+        config: c,
+      }
+    },
+    getMemoryBudget: async ({ hardware, req }) => {
+      const c = cfg()
+      const snap = omniRuntime.snapshot()
+      const reqDev = req && req.device && req.device !== '__cpu__' ? String(req.device).trim() : ''
+      const prefStr = c.preferredGpu != null ? String(c.preferredGpu).trim() : ''
+      const wantIdx = /^\d+$/.test(reqDev) ? Number(reqDev) : (/^\d+$/.test(prefStr) ? Number(prefStr) : -1)
+      const snapGpus = snap && Array.isArray(snap.gpus) ? snap.gpus : []
+      const g0 = (wantIdx >= 0 && snapGpus.find((g) => g && (String(g.id || '') === `gpu-${wantIdx}` || Number(g.index) === wantIdx)))
+        || snapGpus[wantIdx >= 0 ? wantIdx : 0]
+        || snapGpus[0]
+        || null
+      const hwGpus = hardware && Array.isArray(hardware.gpus) ? hardware.gpus.filter((g) => g && !g.virtual) : []
+      const hwGpu = (wantIdx >= 0 && hwGpus.find((g, i) => Number(g.index ?? i) === wantIdx))
+        || hwGpus[0]
+        || null
+      const totalVramMB = Number((g0 && g0.vramTotalMB) || (hwGpu && hwGpu.vramMB) || 0)
+      const realUsed = g0 && g0.realVramUsedMB != null ? Number(g0.realVramUsedMB) : null
+      const freeVramMB = (totalVramMB > 0 && realUsed != null) ? Math.max(0, totalVramMB - realUsed) : totalVramMB
+      return {
+        totalVramMB,
+        freeVramMB,
+        freeRamMB: Number((snap && snap.budgets && snap.budgets.freeRamMB) || 0),
+      }
+    },
+    readModelMeta: async ({ model, backend }) => {
+      const b = String(backend || '').toLowerCase()
+      if (b === 'onnx-tts' || b === 'sd-image' || b === 'sd-video') return null
+      try {
+        const hit = svc && typeof svc.find === 'function' ? svc.find(model) : null
+        const absPath = (hit && hit.path) || (model && path.isAbsolute(model) && fs.existsSync(model) ? model : '')
+        if (!absPath) return null
+        let sizeMB = Number(hit && hit.sizeMB) || 0
+        if (!sizeMB && fs.existsSync(absPath)) {
+          const base = path.basename(absPath)
+          const sm = /^(.*)-\d{5}-of-\d{5}\.gguf$/i.exec(base)
+          if (sm) {
+            const prefix = sm[1].toLowerCase()
+            const dir = path.dirname(absPath)
+            let total = 0
+            try {
+              for (const n of fs.readdirSync(dir)) {
+                const m = /^(.*)-\d{5}-of-\d{5}\.gguf$/i.exec(n)
+                if (m && m[1].toLowerCase() === prefix) {
+                  try { total += fs.statSync(path.join(dir, n)).size } catch { /* ignore */ }
+                }
+              }
+            } catch { /* ignore */ }
+            sizeMB = Math.round(total / 1048576)
+          } else {
+            sizeMB = Math.round(fs.statSync(absPath).size / 1048576)
+          }
+        }
+        const ggufMeta = /\.gguf$/i.test(absPath) ? readGgufLimits(absPath) : null
+        const breakdown = /\.gguf$/i.test(absPath) ? readGgufTensorBreakdown(absPath) : null
+        const siblingMmproj = /\.gguf$/i.test(absPath) ? findSiblingMmproj(absPath) : ''
+        const siblingMtp = /\.gguf$/i.test(absPath) ? findSiblingMtp(absPath) : ''
+        const statMB = (f) => { try { return f && fs.existsSync(f) ? Math.round(fs.statSync(f).size / 1048576) : 0 } catch { return 0 } }
+        return {
+          absPath,
+          sizeMB,
+          ggufMeta,
+          breakdown,
+          siblingMmproj,
+          siblingMtp,
+          mmprojSizeMB: statMB(siblingMmproj),
+          mtpSizeMB: statMB(siblingMtp),
+        }
+      } catch {
+        return null
+      }
+    },
+    installFramework: async (plan, onProgress) => {
+      const c = cfg()
+      if (plan.installer === 'llamacpp') {
+        try {
+          await svc.downloadRuntime(plan.backend, (got, total) => {
+            const percent = total > 0 ? Math.min(100, Math.round((got / total) * 100)) : null
+            svc.download = { runtime: plan.backend, file: plan.backend, got, total, state: 'running' }
+            if (onProgress) onProgress({ percent, phaseLabel: `正在下载 ${plan.label}…` })
+          }, { allowMissingSha: true, mirror: c.updateMirror || '' })
+          svc.download = { runtime: plan.backend, file: plan.backend, got: 1, total: 1, state: 'done' }
+          invalidateRuntimeCache()
+          return { ok: true }
+        } catch (e) {
+          svc.download = { runtime: plan.backend, file: plan.backend, got: 0, total: 0, state: 'error', error: String((e && e.message) || e) }
+          throw e
+        }
+      }
+      if (plan.installer === 'strata') {
+        const r = await installStrata({
+          dataRoot: c.dataRoot,
+          mirror: c.updateMirror || '',
+          log,
+          onLine: (line) => { if (onProgress) onProgress({ phaseLabel: `安装 Strata：${String(line).slice(0, 60)}` }) },
+        })
+        if (r && r.ok) {
+          const installed = [...new Set([...(Array.isArray(c.strataInstalledBackends) ? c.strataInstalledBackends : []), plan.backend])]
+          saveConfig({ strataInstalledBackends: installed })
+          invalidateRuntimeCache()
+        }
+        return r
+      }
+      if (plan.installer === 'sd') {
+        const r = await installSdCpp(plan.variant, {
+          dataRoot: c.dataRoot,
+          mirror: c.updateMirror || '',
+          log,
+          onProgress: (p) => { if (onProgress) onProgress(p) },
+        })
+        invalidateRuntimeCache()
+        return r
+      }
+      if (plan.installer === 'tts') {
+        ttsService.installRuntime()
+        const deadline = Date.now() + 180000
+        while (Date.now() < deadline) {
+          const st = ttsService.status()
+          if (st && st.install && st.install.state === 'done') return { ok: true }
+          if (st && st.install && st.install.state === 'error') throw new Error(st.install.line || 'TTS 运行时安装失败')
+          if (st && st.runtime && st.runtime.available) return { ok: true }
+          if (onProgress && st && st.install && st.install.line) {
+            onProgress({ phaseLabel: `安装 TTS：${String(st.install.line).slice(0, 60)}` })
+          }
+          await new Promise((r) => setTimeout(r, 800))
+        }
+        throw new Error('ONNX TTS 运行时安装超时')
+      }
+      return { ok: true }
+    },
+    applyModelConfig: async ({ req, modality, plan, params, meta }) => {
+      const c = structuredClone(cfg())
+      const rawModel = String(req.model || '').trim()
+      const resolvedModel = (meta && meta.absPath) || rawModel
+      if (modality === 'tts') {
+        const srRaw = req.extraParams && Number(req.extraParams.sampleRate)
+        const ttsPatch = {
+          ...(c.tts || {}),
+          enabled: true,
+          model: rawModel,
+          ...(params.speed ? { speed: Number(params.speed) } : {}),
+          ...(Number.isFinite(srRaw) && srRaw > 0 ? { sampleRate: Math.max(8000, Math.min(96000, Math.round(srRaw))) } : {}),
+          ...(req.device === '__cpu__' ? { deviceId: 'cpu' } : (req.device ? { deviceId: String(req.device) } : {})),
+        }
+        saveConfig({ tts: ttsPatch })
+        return { modality: 'tts', model: rawModel }
+      }
+      if (modality === 'image') {
+        const ep = req.extraParams && typeof req.extraParams === 'object' ? req.extraParams : {}
+        const cfgScaleNum = ep.cfg_scale != null && ep.cfg_scale !== '' ? Number(ep.cfg_scale) : NaN
+        const imgPatch = {
+          ...((c.media && c.media.image) || {}),
+          backend: 'sd-cpp',
+          model: rawModel,
+          steps: Number(params.steps) || 20,
+          size: String(params.size || '1024x1024'),
+          ...(Number.isFinite(cfgScaleNum) ? { cfgScale: Math.max(0, Math.min(30, cfgScaleNum)) } : {}),
+          ...(ep.negative_prompt != null ? { negativePrompt: String(ep.negative_prompt).trim().slice(0, 2000) } : {}),
+          ...(req.device === '__cpu__' ? { deviceId: 'cpu' } : (req.device ? { deviceId: String(req.device) } : {})),
+        }
+        saveConfig({ media: { ...(c.media || {}), image: imgPatch } })
+        return { modality: 'image', model: rawModel, steps: imgPatch.steps, size: imgPatch.size }
+      }
+      if (modality === 'video') {
+        const ep = req.extraParams && typeof req.extraParams === 'object' ? req.extraParams : {}
+        const cfgScaleNum = ep.cfg_scale != null && ep.cfg_scale !== '' ? Number(ep.cfg_scale) : NaN
+        const vidPatch = {
+          ...((c.media && c.media.video) || {}),
+          backend: 'sd-cpp',
+          model: rawModel,
+          steps: Number(params.steps) || 12,
+          ...(Number.isFinite(cfgScaleNum) ? { cfgScale: Math.max(0, Math.min(30, cfgScaleNum)) } : {}),
+          ...(ep.negative_prompt != null ? { negativePrompt: String(ep.negative_prompt).trim().slice(0, 2000) } : {}),
+          ...(req.device === '__cpu__' ? { deviceId: 'cpu' } : (req.device ? { deviceId: String(req.device) } : {})),
+        }
+        saveConfig({ media: { ...(c.media || {}), video: vidPatch } })
+        return { modality: 'video', model: rawModel, steps: vidPatch.steps }
+      }
+      // LLM / Vision：解析真实绝对路径，确保 mmproj / mtp 自动配对可靠
+      const targetBackend = plan.backend
+      const modelHit = (!path.isAbsolute(resolvedModel) && svc && typeof svc.find === 'function') ? svc.find(resolvedModel) : null
+      const model = (modelHit && modelHit.path) || resolvedModel
+      const role = String(req.role || (modality === 'vision' ? 'vision' : 'chat')).trim() || 'chat'
+      const slots = Array.isArray(c.slots) ? c.slots.slice() : []
+      const single = !supportsMultiModel(targetBackend)
+      let hit = single
+        ? slots.find((s) => s && (isStrataBackend(targetBackend) ? isStrataBackend(s.backend) : s.backend === targetBackend))
+        : slots.find((s) => s && (s.model === model && (s.backend === targetBackend || (String(s.backend || '').startsWith('llamacpp') && targetBackend.startsWith('llamacpp')))))
+      const prevPreset = hit && hit.preset && typeof hit.preset === 'object' ? { ...hit.preset } : {}
+      for (const mk of ['n-gpu-layers', 'n-cpu-moe', 'cpu-moe', 'mmap', 'mlock', 'think', 'hybridMode']) delete prevPreset[mk]
+      const rawExtraParams = req.extraParams && typeof req.extraParams === 'object' ? { ...req.extraParams } : {}
+      let reqThink = undefined
+      if (targetBackend === 'flm' && (rawExtraParams.think === 'true' || rawExtraParams.think === 'false' || typeof rawExtraParams.think === 'boolean')) {
+        reqThink = rawExtraParams.think === true || rawExtraParams.think === 'true'
+      }
+      delete rawExtraParams.think
+      delete rawExtraParams.hybridMode
+      delete rawExtraParams.mmap
+      delete rawExtraParams.mlock
+      const rawPreset = {
+        ...prevPreset,
+        ...(params.preset && typeof params.preset === 'object' ? params.preset : {}),
+        ...rawExtraParams,
+      }
+      const splitShellArgs = (str) => {
+        const out = []
+        const re = /"([^"]*)"|'([^']*)'|(\S+)/g
+        let m
+        while ((m = re.exec(String(str || ''))) !== null) {
+          out.push(m[1] !== undefined ? m[1] : (m[2] !== undefined ? m[2] : m[3]))
+        }
+        return out.filter(Boolean)
+      }
+      const reqExtraArgs = Array.isArray(req.extraArgs)
+        ? req.extraArgs.map((x) => String(x || '').trim()).filter(Boolean)
+        : (typeof req.extraArgs === 'string' && req.extraArgs.trim() ? splitShellArgs(req.extraArgs.trim()) : null)
+      if (req.device === '__cpu__' && targetBackend.startsWith('llamacpp')) {
+        rawPreset['n-gpu-layers'] = '0'
+      }
+      const tablePlacement = /^(vram|ram|disk)$/.test(String(req.tablePlacement || '').trim().toLowerCase())
+        ? String(req.tablePlacement).trim().toLowerCase()
+        : ''
+      if (tablePlacement === 'disk') {
+        rawPreset['load-mode'] = 'mmap'
+      }
+      const { preset: mergedPreset } = normalizePreset(
+        rawPreset,
+        isStrataBackend(targetBackend) ? STRATA_EXTRA_PRESET_KEYS : [],
+        targetBackend === 'flm' ? { maxCtx: 131072 } : {},
+      )
+      const disableMmproj = req.enableMmproj === false
+      const disableMtp = req.enableMtp === false
+      const mmprojPath = disableMmproj ? '' : ((meta && meta.siblingMmproj) || findSiblingMmproj(model))
+      const mtpPath = disableMtp ? '' : ((meta && meta.siblingMtp) || findSiblingMtp(model))
+      const nextCtx = Number(params.contextWindow) || 8192
+      const fam = slotFamilyOfBackend(targetBackend)
+      const storedBackend = isStrataBackend(targetBackend) ? targetBackend : (fam === 'gguf' ? 'llamacpp' : (fam === 'onnx' ? 'amd-hybrid' : targetBackend))
+      if (hit) {
+        hit.model = model
+        hit.role = hit.role || role
+        hit.backend = storedBackend
+        hit.contextWindow = nextCtx
+        hit.enabled = true
+        hit.disableMmproj = disableMmproj
+        hit.disableMtp = disableMtp
+        hit.mmproj = mmprojPath
+        hit.mtp = mtpPath
+        if (reqThink !== undefined) hit.think = reqThink
+        if (tablePlacement) hit.tablePlacement = tablePlacement
+        if (Object.keys(mergedPreset).length) hit.preset = mergedPreset
+        else delete hit.preset
+        if (reqExtraArgs) hit.extraArgs = reqExtraArgs
+      } else {
+        const slotId = `${role}-${targetBackend.replace(/[^a-z0-9]+/gi, '-')}`
+        let uniqueId = slotId
+        let seq = 2
+        while (slots.some((s) => s && s.id === uniqueId)) uniqueId = `${slotId}-${seq++}`
+        hit = {
+          id: uniqueId,
+          role,
+          backend: storedBackend,
+          model,
+          name: req.modelLabel || path.basename(model, path.extname(model)),
+          contextWindow: nextCtx,
+          enabled: true,
+          disableMmproj,
+          disableMtp,
+          mmproj: mmprojPath,
+          mtp: mtpPath,
+          ...(reqThink !== undefined ? { think: reqThink } : {}),
+          ...(tablePlacement ? { tablePlacement } : {}),
+          ...(Object.keys(mergedPreset).length ? { preset: mergedPreset } : {}),
+          ...(reqExtraArgs ? { extraArgs: reqExtraArgs } : {}),
+        }
+        slots.push(hit)
+      }
+      const patch = { slots }
+      if (selectedBackend(c) !== targetBackend) {
+        patch.backendPref = targetBackend
+        patch.mode = targetBackend === 'flm' ? 'npu' : (targetBackend === 'amd-hybrid' ? 'hybrid' : 'gpu')
+      }
+      if (req.device && req.device !== '__cpu__' && (isStrataBackend(targetBackend) || targetBackend.startsWith('llamacpp'))) {
+        const bindKey = isStrataBackend(targetBackend) ? 'strata' : targetBackend
+        patch.deviceBinding = { ...(c.deviceBinding || {}), [bindKey]: String(req.device) }
+      }
+      saveConfig(patch)
+      invalidateRuntimeCache()
+      return {
+        modality,
+        slotId: hit.id,
+        backend: targetBackend,
+        contextWindow: hit.contextWindow,
+        tablePlacement: hit.tablePlacement || '',
+        mmproj: hit.mmproj || '',
+        mtp: hit.mtp || '',
+        preset: hit.preset || {},
+      }
+    },
+    startModel: async ({ modality, applied }) => {
+      if ((modality === 'llm' || modality === 'vision') && applied && applied.slotId) {
+        if (cfg().runtimeEnabled === false) saveConfig({ runtimeEnabled: true })
+        if (sup && typeof sup.ensure === 'function') {
+          // 后台非阻塞预热，不卡住 HTTP 响应
+          Promise.resolve(sup.ensure(applied.slotId, { warm: true })).catch((e) => {
+            log(`[autopilot] 后台预热 ${applied.slotId} 提示：${(e && e.message) || e}`)
+          })
+        }
+      }
+      return { ok: true }
+    },
+  })
+
+  const workflowEngine = createWorkflowEngine({
+    getConfig: cfg,
+    leaseMgr,
+    ttsService,
+    imageService,
+    videoService,
+    mediaTools,
+    log,
+    callChat: async ({ slotId, system, prompt, maxTokens = 1200, temperature = 0.4, signal }) => {
+      const c = cfg()
+      const slots = activeSlots(c).filter((s) => s.embed !== true && s.enabled !== false)
+      const slot = (slotId ? slots.find((s) => s.id === slotId || s.alias === slotId) : null)
+        || slots.find((s) => s.role === 'chat')
+        || slots[0]
+      if (!slot) throw new Error('无可用 LLM 槽位')
+      if (bootExternal) {
+        await ensureBootServiceSlot(slot.id)
+      } else if (sup && typeof sup.ensure === 'function') {
+        await sup.ensure(slot.id, { warm: false })
+      }
+      const model = slot.alias || slot.routerModel || slot.name || slot.id
+      const base = sup.frontURLs && sup.frontURLs.loopback ? sup.frontURLs.loopback : (sup.frontURL.replace(/\/+$/, '') + '/v1')
+      const headers = { 'content-type': 'application/json' }
+      if (c.apiToken) headers.authorization = 'Bearer ' + c.apiToken
+      const chatTimeoutMs = Math.max(180000, (Number(c.readyTimeoutSec) || 180) * 1000)
+      const cw = Number(slot.contextWindow) || 0
+      const maxAllowed = cw > 0 ? Math.max(256, Math.floor(cw * 0.75)) : 4096
+      const reqMaxTokens = Math.min(maxAllowed, Math.max(128, Number(maxTokens) || 1200))
+      const fetchSig = signal ? AbortSignal.any([signal, AbortSignal.timeout(chatTimeoutMs)]) : AbortSignal.timeout(chatTimeoutMs)
+      const r = await fetch(`${base}/chat/completions`, {
+        method: 'POST',
+        headers,
+        body: JSON.stringify({
+          model,
+          messages: [
+            ...(system ? [{ role: 'system', content: system }] : []),
+            { role: 'user', content: prompt },
+          ],
+          max_tokens: reqMaxTokens,
+          temperature,
+          stream: false,
+          chat_template_kwargs: { enable_thinking: false },
+        }),
+        signal: fetchSig,
+      })
+      if (!r.ok) throw new Error(`LLM HTTP ${r.status}`)
+      const data = await r.json()
+      return { text: String(data?.choices?.[0]?.message?.content || ''), model, slotId: slot.id }
+    },
+    callVision: async ({ slotId, imagePath, prompt, signal }) => {
+      const c = cfg()
+      const slots = activeSlots(c).filter((s) => s.embed !== true && s.enabled !== false)
+      const slot = (slotId ? slots.find((s) => s.id === slotId || s.alias === slotId) : null)
+        || slots.find((s) => s.role === 'vision' || !!s.mmproj)
+        || null
+      if (!slot) throw new Error('未找到可用的 vision 多模态槽位')
+      const img = readImageAsDataUrl(imagePath)
+      if (bootExternal) {
+        await ensureBootServiceSlot(slot.id)
+      } else if (sup && typeof sup.ensure === 'function') {
+        await sup.ensure(slot.id, { warm: false })
+      }
+      const model = slot.alias || slot.routerModel || slot.name || slot.id
+      const base = sup.frontURLs && sup.frontURLs.loopback ? sup.frontURLs.loopback : (sup.frontURL.replace(/\/+$/, '') + '/v1')
+      const headers = { 'content-type': 'application/json' }
+      if (c.apiToken) headers.authorization = 'Bearer ' + c.apiToken
+      const fetchSig = signal ? AbortSignal.any([signal, AbortSignal.timeout(90000)]) : AbortSignal.timeout(90000)
+      const r = await fetch(`${base}/chat/completions`, {
+        method: 'POST',
+        headers,
+        body: JSON.stringify({
+          model,
+          messages: [{
+            role: 'user',
+            content: [
+              { type: 'text', text: String(prompt || '请检查图片质量。') },
+              { type: 'image_url', image_url: { url: img.dataUrl } },
+            ],
+          }],
+          max_tokens: 256,
+          temperature: 0.1,
+          stream: false,
+        }),
+        signal: fetchSig,
+      })
+      if (!r.ok) throw new Error(`VLM HTTP ${r.status}`)
+      const data = await r.json()
+      return { text: String(data?.choices?.[0]?.message?.content || ''), model, slotId: slot.id }
     },
   })
 
@@ -1517,8 +2840,8 @@ export function apply(ctx, config = {}) {
     },
     onInstalled: ({ exe, variant, version }) => {
       try {
-        const before = variant ? cfg().llamaExe : (cfg().flmExe || cfg().exePath)
-        if (variant) saveConfig({ llamaExe: exe, backendPref: variant })
+        const before = variant ? ((cfg().runtimePaths && cfg().runtimePaths[variant]) || cfg().llamaExe) : (cfg().flmExe || cfg().exePath)
+        if (variant) saveConfig({ llamaExe: exe, backendPref: variant, runtimePaths: { [variant]: exe } })
         else saveConfig({ flmExe: exe, exePath: exe })
         sup.killAll()
         invalidateRuntimeCache()
@@ -1532,8 +2855,11 @@ export function apply(ctx, config = {}) {
 
   const apiUrlOf = () => {
     const port = (() => { try { return Number(new URL(sup.frontURL).port) } catch { return null } })()
-    const host = cfg().bindHost === '0.0.0.0' ? (lanAddresses()[0] || '127.0.0.1') : (cfg().bindHost || '127.0.0.1')
-    return port ? `http://${host}:${port}/v1` : ''
+    const rawBind = String(cfg().bindHost || '127.0.0.1').trim()
+    const bare = rawBind.replace(/^\[|\]$/g, '')
+    const host = (bare === '0.0.0.0' || bare === '::') ? (lanAddresses()[0] || '127.0.0.1') : bare
+    const authority = host.includes(':') ? `[${host}]` : host
+    return port ? `http://${authority}:${port}/v1` : ''
   }
 
   inference = createInferenceManager({ store, service: svc, supervisor: sup, apply: applyRuntimeConfig, models: modelsSnapshot, log, getHardware: () => (svc && typeof svc.hardware === 'function' ? svc.hardware() : null) })
@@ -1575,6 +2901,189 @@ export function apply(ctx, config = {}) {
     return mailboxInstance
   }
 
+  /* ---------------------------------------------- 开机自启动（两步确认） */
+
+  const bootStateSnapshot = () => ({
+    supported: isBootAutostartSupported(),
+    enabled: cfg().bootAutostart === true,
+    active: bootExternal || bootHost,
+    bootHost,
+    configFile,
+    port: Number(cfg().frontPort) || 0,
+    nodeFound: !!resolveNodeExe(),
+    entryName: BOOT_VALUE_NAME,
+    entryKey: BOOT_RUN_KEY,
+  })
+
+  /** 第 1 步确认：只生成一次性短时 token，不写任何持久状态。 */
+  const armBootAutostart = () => {
+    if (!isBootAutostartSupported()) throw new ApiError(400, '开机自启动仅支持 Windows')
+    if (cfg().bootAutostart === true) throw new ApiError(409, '开机自启动已经开启')
+    const port = Number(cfg().frontPort)
+    if (!Number.isInteger(port) || port < 1 || port > 65535) throw new ApiError(400, '开机自启动需要固定端口：请先把「服务端口」设为 1–65535 并保存（0 = 自动分配不适用）')
+    const nodePath = resolveNodeExe()
+    if (!nodePath) throw new ApiError(400, '没有找到可用的 node.exe：请先安装 Node.js ≥ 20（或设置 DSH_NPU_NODE）')
+    if (!fs.existsSync(BOOT_DAEMON_PATH)) throw new ApiError(500, '找不到 boot-daemon.mjs，插件文件不完整')
+    const token = crypto.randomBytes(16).toString('hex')
+    bootArmState = { token, expiresAt: Date.now() + 2 * 60 * 1000 }
+    return { ok: true, token, expiresAt: bootArmState.expiresAt, summary: { ...bootStateSnapshot(), nodePath, configFile, frontPort: port } }
+  }
+
+  /** 第 2 步确认：校验 arm token + confirm===true 后才写 Run 项与配置；失败回滚。 */
+  const enableBootAutostart = (body) => {
+    if (!body || body.confirm !== true) throw new ApiError(428, '开启开机自启动需要完成第二次确认（confirm:true）')
+    const arm = bootArmState
+    if (!arm || Date.now() > arm.expiresAt || String(body.token || '') !== arm.token) throw new ApiError(428, '开机自启动的第一次确认已过期或未完成，请重新开始两次确认')
+    if (!isBootAutostartSupported()) throw new ApiError(400, '开机自启动仅支持 Windows')
+    if (cfg().bootAutostart === true) throw new ApiError(409, '开机自启动已经开启')
+    const port = Number(cfg().frontPort)
+    if (!Number.isInteger(port) || port < 1 || port > 65535) throw new ApiError(400, '开机自启动需要固定端口（1–65535）')
+    let entry
+    try { entry = buildBootEntry({ configFile, koffiPath: patch.koffiPath || resolveBootKoffiPath(), nodePath: resolveNodeExe() }) } catch (e) { throw new ApiError(400, (e && e.message) || String(e)) }
+    let installed
+    try { installed = installBootEntry(entry) } catch (e) { throw new ApiError(500, (e && e.message) || String(e)) }
+    try {
+      saveConfig({ bootAutostart: true })
+    } catch (e) {
+      try { removeBootEntry({ configFile }) } catch { /* ignore */ }
+      throw new ApiError(500, '写入登录启动项后配置保存失败，已回滚：' + ((e && e.message) || e))
+    }
+    bootArmState = null
+    log('开机自启动已开启（两次确认）：' + (installed.installed ? 'HKCU Run 已写入' : '注册表状态未确认') + '；下次登录 Windows 时 boot-daemon 会按配置启动')
+    return { ok: true, ...bootStateSnapshot(), entry: installed, note: bootHost || bootExternal ? '当前由开机服务托管；重启/注销后依然按此配置启动。' : '已开启：当前 DSH 仍用本地服务；DSH 退出后会交给 boot-daemon 常驻，之后每次登录也会自动启动。' }
+  }
+
+  const disableBootAutostart = (body) => {
+    if (!body || body.confirm !== true) throw new ApiError(428, '关闭开机自启动需要显式确认（confirm:true）')
+    const removed = removeBootEntry({ configFile })
+    if (!removed.ok) throw new ApiError(500, removed.error || '删除登录启动项失败')
+    saveConfig({ bootAutostart: false })
+    bootArmState = null
+    log('开机自启动已关闭：HKCU Run 登录项已删除；下次登录不再自动启动')
+    return { ok: true, ...bootStateSnapshot(), removed, note: bootHost ? '已关闭下次登录启动；当前 boot-daemon 进程继续服务到注销/重启。' : '已关闭开机自启动。' }
+  }
+  /** 从 boot 服务拉一份面板 state 缓存（只供本地工具/同进程句柄读取；失败静默，不阻塞）。 */
+  /** 把 boot-daemon 写盘的配置重新载入本地 store，并刷新 provider / npu 句柄用到的 URL。 */
+  function syncBootRemoteConfig(reason = '') {
+    try {
+      store.load()
+      const next = cfg()
+      if (sup) {
+        sup.opts.frontPort = Number(next.frontPort) || 0
+        sup.opts.bindHost = next.bindHost || '127.0.0.1'
+      }
+      applyRuntimeConfig()
+      log('已同步开机自启服务的配置变更并刷新模型 Provider' + (reason ? '（' + reason + '）' : ''))
+      return true
+    } catch (e) {
+      log('同步开机自启服务配置失败：' + ((e && e.message) || e))
+      return false
+    }
+  }
+
+  function bootAuthHeaders() {
+    const token = String((cfg() && cfg().apiToken) || '')
+    return token ? { authorization: 'Bearer ' + token } : {}
+  }
+
+  async function refreshBootRemoteState() {
+    const port = Number(cfg().frontPort) || 0
+    if (!port) return
+    const { urlHost } = bootTargetHost(cfg())
+    try {
+      const resp = await fetch(`http://${urlHost}:${port}/npu/panel/state`, {
+        headers: bootAuthHeaders(),
+        signal: AbortSignal.timeout(1500),
+      })
+      if (resp.ok) {
+        const data = await resp.json()
+        if (data && data.ok) {
+          bootRemoteState = data
+          // bootExternal 下面板写请求都被代理到了 boot-daemon；它改完配置后这里必须把本地 store /
+          // provider / npu 句柄同步过来。否则 DSH 的模型选择器、agent 工具和代理端口仍用旧配置。
+          if (bootExternal && data.rev) {
+            let localRev = ''
+            try { localRev = typeof store.revision === 'function' ? store.revision() : '' } catch { /* ignore */ }
+            if (String(data.rev) !== String(localRev)) syncBootRemoteConfig('rev')
+          }
+        }
+      }
+    } catch {
+      // 若 boot 服务改了 frontPort，旧端口已经关掉，只靠轮询旧端口永远学不到新端口。
+      // 此时读盘上的配置发现新端口：载入它后下一轮就会打新端口（同时刷新 provider 的 URL）。
+      if (bootExternal) {
+        try {
+          const disk = JSON.parse(fs.readFileSync(configFile, 'utf8'))
+          const diskPort = Number(disk && disk.frontPort) || 0
+          if (diskPort > 0 && diskPort !== Number(cfg().frontPort)) syncBootRemoteConfig('frontPort')
+        } catch { /* 配置文件暂不可读：保持当前状态 */ }
+      }
+    }
+  }
+
+  /** bootExternal 下的点火：POST boot 面板的 slot/warm（无 Origin 的本机控制面请求）。 */
+  function ensureBootServiceSlot(slotId) {
+    const port = Number(cfg().frontPort) || 0
+    if (!port) return Promise.reject(new Error('开机自启服务端口未设置'))
+    const { reqHost } = bootTargetHost(cfg())
+    return new Promise((resolve, reject) => {
+      const data = JSON.stringify({ id: slotId })
+      const req = http.request({ host: reqHost, port, path: '/npu/panel/slot/warm', method: 'POST', headers: { 'content-type': 'application/json', 'content-length': Buffer.byteLength(data), ...bootAuthHeaders() } }, (res) => {
+        let body = ''
+        res.on('data', (d) => { body += d })
+        res.on('end', () => {
+          let parsed = null; try { parsed = JSON.parse(body) } catch { /* ignore */ }
+          if (res.statusCode >= 200 && res.statusCode < 300) { refreshBootRemoteState().finally(() => resolve(parsed || {})) }
+          else reject(new Error((parsed && parsed.error && parsed.error.message) || body || ('HTTP ' + res.statusCode)))
+        })
+      })
+      req.on('error', reject)
+      req.end(data)
+    })
+  }
+  /** bootExternal 时把 DSH 同源面板请求转发给 boot-daemon 的 /npu/panel/*；先在本机校验来源策略再转发。 */
+  function proxyBootPanel(req, res) {
+    const port = Number(cfg().frontPort) || 0
+    if (!port) { res.writeHead(502, { 'content-type': 'application/json; charset=utf-8' }); res.end(JSON.stringify({ ok: false, error: { message: '开机自启服务端口未设置' } })); return }
+    const rawUrl = String((req && req.url) || '')
+    const qi = rawUrl.indexOf('?')
+    const pathname = qi >= 0 ? rawUrl.slice(0, qi) : rawUrl
+    const search = qi >= 0 ? rawUrl.slice(qi) : ''
+    const suffix = pathname.startsWith(PANEL_PREFIX) ? pathname.slice(PANEL_PREFIX.length) : pathname
+    // 先校验 Host / Origin / Sec-Fetch-Site / Content-Type（CSRF token 由 boot-daemon 签发，这里保留 x-dsh-npu-csrf 头）。
+    const pcheck = policy.check(req, { suffix, method: (req && req.method) || 'GET', isPanel: false })
+    if (!pcheck.ok) {
+      policy.applyHeaders(res)
+      res.writeHead(pcheck.status || 403, { 'content-type': 'application/json; charset=utf-8' })
+      res.end(JSON.stringify({ ok: false, error: { code: pcheck.rule, message: pcheck.message } }))
+      return
+    }
+    const targetPath = '/npu/panel' + (suffix.startsWith('/') ? suffix : '/' + suffix) + search
+    const headers = { ...(req && req.headers ? req.headers : {}) }
+    const hadBrowserSignal = !!(headers.origin || headers['sec-fetch-site'] || headers['sec-fetch-mode'])
+    for (const k of ['host', 'origin', 'referer', 'sec-fetch-site', 'sec-fetch-mode', 'sec-fetch-dest', 'connection']) delete headers[k]
+    const { reqHost, urlHost } = bootTargetHost(cfg())
+    headers.host = urlHost + ':' + port
+    if (hadBrowserSignal) headers['sec-fetch-site'] = 'same-origin'
+    const auth = bootAuthHeaders()
+    if (auth.authorization && !headers.authorization) headers.authorization = auth.authorization
+    const upstream = http.request({ host: reqHost, port, method: (req && req.method) || 'GET', path: targetPath, headers }, (up) => {
+      try { res.writeHead(up.statusCode || 502, up.headers) } catch { /* ignore */ }
+      up.on('error', () => { try { if (!res.destroyed) res.destroy() } catch { /* ignore */ } })
+      up.pipe(res)
+    })
+    upstream.on('error', (e) => {
+      if (res.headersSent) {
+        try { if (!res.destroyed) res.destroy() } catch { /* ignore */ }
+        return
+      }
+      res.writeHead(502, { 'content-type': 'application/json; charset=utf-8' })
+      try { res.end(JSON.stringify({ ok: false, error: { message: '开机自启服务面板代理失败：' + ((e && e.message) || e) } })) } catch { /* ignore */ }
+    })
+    req.on('error', () => { try { if (!upstream.destroyed) upstream.destroy() } catch { /* ignore */ } })
+    res.on('close', () => { try { if (!res.writableFinished && !upstream.destroyed) upstream.destroy() } catch { /* ignore */ } })
+    req.pipe(upstream)
+  }
   const handlers = {
     state: async () => {
       /**
@@ -1601,7 +3110,31 @@ export function apply(ctx, config = {}) {
        * 1.9.103：后端清单只算一次。它要扫模型目录（listModels），而 state 每 3 秒
        * 轮询一次 —— 下面 chosen 的兜底分支也要用它，不合并就等于每轮多扫一遍盘。
        */
-      const backendList = backends ? svc.backendStates() : []
+      const backendList = backends ? svc.backendStates({ models: models.gguf }) : []
+      /**
+       * 1.9.133（2026-12-23）：弹窗回显「当前生效参数」用的全局 llama.cpp 参数。
+       *
+       * 取启动参数文件的 llamacpp 模板 + KV 默认值（-ctk/-ctv q8_0、-fa on、--cache-ram 等），
+       * 每个槽位再用 effectiveParamsOf 叠上自己的 args / contextWindow / preset / extraArgs。
+       * 读不到文件时返回 undefined（弹窗退回只显示槽位字段，不报错）。
+       */
+      const effectiveForSlot = (() => {
+        try {
+          const root = String(cfg().dataRoot || '')
+          const saFile = startupArgsFile(root)
+          let mtimeMs = 0
+          try { mtimeMs = saFile && fs.existsSync(saFile) ? fs.statSync(saFile).mtimeMs : 0 } catch { mtimeMs = 0 }
+          let read = null
+          if (startupArgsCache.root === root && startupArgsCache.mtimeMs === mtimeMs && mtimeMs > 0) {
+            read = startupArgsCache.read
+          } else {
+            read = argsForSlot(root)({ backend: 'llamacpp', model: '', name: '', contextWindow: 0, port: 1 })
+            startupArgsCache = { root, mtimeMs, read: Array.isArray(read) ? read : null }
+          }
+          if (!Array.isArray(read)) return undefined
+          return (slot) => effectiveParamsOf(slot, read)
+        } catch { return undefined }
+      })()
       return {
         ok: true,
         version,
@@ -1611,6 +3144,7 @@ export function apply(ctx, config = {}) {
           apiUrl: apiUrlOf(),
           lan: lanAddresses(),
           startupArgsFile: startupArgsFile(cfg().dataRoot),
+          effectiveForSlot,
           providerModels: providerMgr.models(),
           version,
         }),
@@ -1624,6 +3158,7 @@ export function apply(ctx, config = {}) {
           ...models.flm.map((m) => ({ ...m, backend: 'flm' })),
           ...models.gguf.map((m) => ({ ...m, backend: 'llamacpp' })),
           ...((models.strata || []).map((m) => ({ ...m, backend: 'strata' }))),
+          ...((models.tts || []).map((m) => ({ ...m, backend: 'onnx-tts', installed: true }))),
           ...(cfg().oga?.modelDir ? [{ backend: 'amd-hybrid', id: path.basename(cfg().oga.modelDir), path: cfg().oga.modelDir, name: path.basename(cfg().oga.modelDir) }] : []),
         ],
         /**
@@ -1690,22 +3225,52 @@ export function apply(ctx, config = {}) {
         hybrid: hybrid.status(),
         // 1.7.0：一键部署状态（status/steps/nextActions），面板红框按钮与进度条都读这里。
         ogaSetup: ogaSetup.state(),
-        updates: { ...updater.state(), strata: strataLatestSnapshot() },
-        // Strata 更新后台进度：前端轮询 state 即可显示阶段/百分比；刷新页面也不会丢
+        updates: { ...updater.state(), strata: strataLatestSnapshot(), sd: sdLatestSnapshot(), tts: ttsLatestSnapshot() },
+        // Strata / stable-diffusion.cpp 更新后台进度：前端轮询 state 即可显示阶段/百分比
         strataUpdate: strataUpdateSnapshot(),
+        sdUpdate: sdUpdateSnapshot(),
+        sd: sdProbeSnapshot(),
+        hub: {
+          frameworks: hubFrameworksSnapshot(),
+          jobs: Object.fromEntries(hubJobs.entries()),
+          latest: Object.fromEntries(hubLatestCache.entries()),
+        },
+        autoTune: autoTuneSnapshot(),
+        tts: ttsService.status(),
+        scheduler: omniRuntime.snapshot(),
+        autopilot: omniAutopilot.status(),
+        media: {
+          ffmpeg: await mediaTools.detectFfmpeg(),
+          image: imageService.status(),
+          video: await videoService.status(),
+        },
+        workflows: workflowEngine.list(),
         startupArgs: startupArgsSummary(),
         // 面板安全握手：CSRF token + 乐观并发 revision + 安全快照 + 配置漂移
         csrfToken: policy.csrfToken,
         rev: typeof store.revision === 'function' ? store.revision() : '',
         security: securitySnapshot(),
+        bootAutostart: bootStateSnapshot(),
         configDrift: typeof store.drift === 'function' ? store.drift() : (store.drift || []),
       }
     },
     config: async () => ({ ok: true, config: publicConfig(cfg(), { configFile, providerModels: providerMgr.models(), version }) }),
+    bootStatus: async () => ({ ok: true, ...bootStateSnapshot(), entry: getBootEntry() }),
+    bootArm: async () => armBootAutostart(),
+    bootEnable: async (body) => enableBootAutostart(body),
+    bootDisable: async (body) => disableBootAutostart(body),
     saveConfig: async (body, req) => {
       const p = body && typeof body.patch === 'object' && body.patch ? body.patch : body
       if (!p || typeof p !== 'object' || Array.isArray(p) || p.__invalid) {
         throw new ApiError(400, '配置补丁为空或不是 JSON 对象')
+      }
+      // 开机自启动依赖固定端口（boot-daemon 的 frontURL 与 DSH 的检测端口都用它）；
+      // 开启后把端口改回 0 会让下次登录自启直接失败。
+      if (cfg().bootAutostart === true && Object.prototype.hasOwnProperty.call(p, 'frontPort')) {
+        const fp = Number(p.frontPort)
+        if (!Number.isInteger(fp) || fp < 1 || fp > 65535) {
+          throw new ApiError(400, '开机自启动已开启：服务端口必须是固定端口（1–65535）。请先关闭开机自启动，再改为 0（自动分配）。')
+        }
       }
       // 审计 R-07 衍生：乐观并发，防止旧面板快照把刚写入的 exePath 覆盖回去
       const baseRev = String((req && req.headers && req.headers[REV_HEADER]) || (body && body.baseRev) || '')
@@ -1758,8 +3323,9 @@ export function apply(ctx, config = {}) {
       const wanted = String((body && (body.name || body.model)) || '').trim()
       if (!wanted) throw new ApiError(400, '缺模型名')
       const slots = (cfg().slots || []).slice()
+      const fam = slotFamilyOfBackend(backend)
       const target = (body && body.slotId) ? slots.find((s) => s.id === body.slotId)
-        : slots.find((s) => (s.backend || 'flm') === backend && s.llm !== false)
+        : slots.find((s) => slotFamilyOfBackend(s.backend || 'flm') === fam && s.llm !== false)
       if (!target) throw new ApiError(400, '没有可用的槽位')
       if (backend === 'flm') {
         const catalog = await listFlmInstalled({ flmExe: cfg().flmExe || cfg().exePath, backend: svc }).catch(() => [])
@@ -1772,20 +3338,41 @@ export function apply(ctx, config = {}) {
         }
         if (!next.embed) next.embed = false
         slots[slots.indexOf(target)] = next
+      } else if (isStrataBackend(backend)) {
+        const modelPath = resolveStrataModelPath(wanted)
+        if (!modelPath) throw new ApiError(422, '无法解析 Strata 模型路径：' + wanted)
+        await assertStrataModel(modelPath)
+        const built = svc.slotFor('llamacpp-vulkan', modelPath) || {}
+        slots[slots.indexOf(target)] = {
+          ...built,
+          ...target,
+          id: target.id,
+          model: modelPath,
+          backend: target.backend || backend,
+          role: target.role || built.role || 'chat',
+          alias: target.alias || built.alias || '',
+          mmproj: built.mmproj || '',
+          mtp: built.mtp || '',
+          args: [],
+        }
       } else {
         const file = svc.find(wanted)
         if (!file) throw new ApiError(400, '模型文件不在 mods 目录：' + wanted)
-        /**
-         * 1.9.78：strata 不是 llamacpp 前缀，slotFor() 只认 llamacpp*，
-         * 直接传 'strata' 会返回 null → 槽位被 spread 成空对象。
-         * 这里借用 llamacpp 的推断（name/alias/mmproj），再把 backend 改回来。
-         */
-        const built = isStrataBackend(backend)
-          ? { ...(svc.slotFor('llamacpp-vulkan', file.path) || {}), backend, args: [] }
-          : svc.slotFor(backend, file.path)
-        slots[slots.indexOf(target)] = { ...target, ...built, id: target.id }
+        const built = svc.slotFor(backend, file.path) || {}
+        slots[slots.indexOf(target)] = {
+          ...built,
+          ...target,
+          id: target.id,
+          model: file.path,
+          backend: target.backend || built.backend || backend,
+          role: target.role || built.role || 'chat',
+          alias: target.alias || built.alias || '',
+          mmproj: built.mmproj || '',
+          mtp: built.mtp || '',
+        }
       }
       saveConfig({ slots })
+      invalidateRuntimeCache()
       return { ok: true, slot: publicConfig(cfg(), {}).slots.find((s) => s.id === target.id) }
     },
     backends: async () => {
@@ -1820,69 +3407,110 @@ export function apply(ctx, config = {}) {
     startRuntime: async (body, req) => inference.start({ baseRev: requestRevision(body, req) }),
     downloadRuntime: async (body) => {
       const id = String((body && (body.id || body.backend)) || 'llamacpp-vulkan')
-      // 1.9.0：安装即最新版。审计 R-06 的 sha256 闸门仍然是最新版的硬条件：
-      // Release 没给 digest 时 installLatest 会把它当失败并回退到内置锁定版本（allowMissingSha 只作用于回退分支）。
-      // 进度对象必须带 `runtime` 字段：面板按 download.runtime === id 判断该显示哪个后端的进度条，
-      // 以前只写了 `file`，导致「下载中」状态面板永远看不到（进度条不出现）。
-      const r = await svc.downloadRuntime(id, (got, total) => { svc.download = { runtime: id, file: id, got, total, state: 'running' } }, {
-        allowMissingSha: true,
-        mirror: cfg().updateMirror || '',
-      })
-      svc.download = { runtime: id, file: id, got: 1, total: 1, state: 'done' }
-      invalidateRuntimeCache()
-      // 装完必须把配置指向刚装好的那份，否则「装了最新版但还跑旧的」（审计 R-07/DEP-04 同一类坑）。
-      // 注意：只回写执行文件路径，不切换当前推理框架 —— 装另一个后端不该把正在用的引擎换掉。
-      try {
-        if (id === 'flm' && r && r.exe) saveConfig({ flmExe: r.exe, exePath: r.exe })
-        else if (r && r.exe) await inference.configure({ runtimePaths: { [id]: r.exe } })
-      } catch (e) {
-        log(`安装后回写配置失败（本次安装仍然有效）：${(e && e.message) || e}`)
+      if (svc.download && svc.download.state === 'running' && svc.download.runtime && svc.download.runtime !== id) {
+        throw new ApiError(409, `已有运行时正在下载：${svc.download.runtime}`)
       }
+      const runDownload = async () => {
+        const startedAt = Date.now()
+        let lastSpeedTs = startedAt
+        let lastSpeedGot = 0
+        let speed = 0
+        svc.download = { runtime: id, file: id, got: 0, total: 0, speed: 0, percent: null, phaseLabel: `正在下载 ${id}…`, state: 'running', error: '' }
+        try {
+          const r = await svc.downloadRuntime(id, (got, total) => {
+            const now = Date.now()
+            const dt = (now - lastSpeedTs) / 1000
+            if (dt >= 0.4) {
+              speed = Math.max(0, Math.round((got - lastSpeedGot) / dt))
+              lastSpeedTs = now
+              lastSpeedGot = got
+            }
+            const percent = total > 0 ? Math.min(100, Math.round((got / total) * 100)) : null
+            svc.download = {
+              runtime: id, file: id, got, total, speed, percent,
+              phaseLabel: percent != null ? `正在下载 ${id}（${percent}%）` : `正在下载 ${id}…`,
+              state: 'running', error: '',
+            }
+          }, {
+            allowMissingSha: true,
+            mirror: cfg().updateMirror || '',
+          })
+          svc.download = { runtime: id, file: id, got: 1, total: 1, speed: 0, percent: 100, phaseLabel: `${id} 安装完成`, state: 'done', error: '' }
+          invalidateRuntimeCache()
+          try {
+            if (id === 'flm' && r && r.exe) saveConfig({ flmExe: r.exe, exePath: r.exe })
+            else if (r && r.exe) await inference.configure({ runtimePaths: { [id]: r.exe } })
+          } catch (e) {
+            log(`安装后回写配置失败（本次安装仍然有效）：${(e && e.message) || e}`)
+          }
+          return r
+        } catch (e) {
+          if (e && (e.code === 'INSTALL_IN_PROGRESS' || e.code === 'DOWNLOAD_IN_PROGRESS')) throw e
+          const msg = String((e && e.message) || e)
+          svc.download = { runtime: id, file: id, got: 0, total: 0, speed: 0, percent: null, phaseLabel: `${id} 安装失败`, state: 'error', error: msg }
+          throw e
+        }
+      }
+      if (body && body.async === true) {
+        if (svc.download && svc.download.state === 'running' && svc.download.runtime === id) {
+          return { ok: true, started: true, alreadyRunning: true, id }
+        }
+        runDownload().catch((e) => log(`异步安装 ${id} 失败：${(e && e.message) || e}`))
+        return { ok: true, started: true, id }
+      }
+      const r = await runDownload()
       return { ok: true, id, ...(r || {}) }
     },
     downloadModel: async (body) => {
       const b = body || {}
-      /**
-       * 1.9.87：进度快照要带 repo / 文件列表 / 第几片。
-       * 面板重新打开时只靠 state.download 就能知道「在下载什么、到哪了」，
-       * 不再依赖组件内的临时状态。
-       */
+      if (svc._dlActive || (svc.download && svc.download.state === 'running' && !svc.download.runtime)) {
+        throw new ApiError(409, '已有模型下载正在进行中，请等待完成或先暂停/取消')
+      }
+      const dlReq = withDownloadDefaults(b)
+      const files = Array.isArray(dlReq.files) ? dlReq.files.slice(0, 32) : (dlReq.file ? [String(dlReq.file)] : [])
+      const repo = String(dlReq.repo || '')
       svc.download = {
         state: 'running',
-        repo: String(b.repo || ''),
-        files: Array.isArray(b.files) ? b.files.slice(0, 32) : (b.file ? [String(b.file)] : []),
+        repo,
+        files,
+        filePath: String(dlReq.file || files[0] || ''),
         index: 0,
         file: '',
         got: 0,
         total: 0,
+        maxSpeedMBps: Number(dlReq.maxSpeedMBps) || 0,
         at: Date.now(),
       }
-      try {
-        const r = await svc.downloadModel(b, (got, total) => {
-          svc.download = { ...(svc.download || {}), got, total, state: 'running', at: Date.now() }
-        })
-        svc.download = { ...(svc.download || {}), state: 'done', file: (r && r.file) || svc.download.file, at: Date.now() }
-        invalidateRuntimeCache()
-        /**
-         * 1.9.96：**等模型清单重算完再返回**。
-         * 原来 invalidate 只是标脏 + 后台重算，面板拿到响应后立刻刷新时可能仍是旧清单，
-         * 用户看到的就是「下载完成但模型没出现」。等一次重算（通常 1~2 秒）代价可接受。
-         */
-        try { await refreshSlowStateInBackground() } catch { /* 失败不影响下载结果 */ }
-        return { ok: true, ...(r || {}) }
-      } catch (e) {
-        const msg = String((e && e.message) || e)
-        // 1.9.95：暂停/取消是用户主动操作，不能覆盖成 error（状态由 downloadModel 内部设置）
-        if (!/已暂停|已取消/.test(msg)) {
-          svc.download = {
-            ...(svc.download || {}),
-            state: 'error',
-            error: msg,
-            at: Date.now(),
+      const runJob = async () => {
+        try {
+          const r = await svc.downloadModel(dlReq, (got, total) => {
+            svc.download = { ...(svc.download || {}), got, total, state: 'running', at: Date.now() }
+          })
+          svc.download = { ...(svc.download || {}), state: 'done', file: (r && r.file) || svc.download.file, at: Date.now() }
+          invalidateRuntimeCache()
+          try { await refreshSlowStateInBackground() } catch { /* 失败不影响下载结果 */ }
+          return r
+        } catch (e) {
+          if (e && e.code === 'DOWNLOAD_IN_PROGRESS') throw e
+          const msg = String((e && e.message) || e)
+          log(`模型下载失败（${repo || files[0] || ''}）：${msg}`)
+          if (!/已暂停|已取消/.test(msg)) {
+            svc.download = {
+              ...(svc.download || {}),
+              state: 'error',
+              error: msg,
+              at: Date.now(),
+            }
           }
+          throw e
         }
-        throw e
       }
+      if (b.async === true) {
+        runJob().catch(() => {})
+        return { ok: true, started: true, repo, files }
+      }
+      const r = await runJob()
+      return { ok: true, ...(r || {}) }
     },
     /** 1.9.95：取消（删 .part）或暂停（保留 .part，可续传）当前下载 */
     cancelDownload: async (body) => {
@@ -1891,32 +3519,125 @@ export function apply(ctx, config = {}) {
     },
     /**
      * 1.9.84：模型搜索（用户要求「搜索 → 选择 → 下载 → 刷新 → 启动」）。
-     * 只走 hf-mirror 镜像的 HF 兼容 API；直连 huggingface.co 不用。
+     * 按配置 download.mirror 路由到 hf-mirror 或 ModelScope；直连 huggingface.co 不用。
      */
     searchModels: async (body) => {
       const q = String((body && body.q) || '').trim()
       const limit = Number((body && body.limit) || 20)
-      return { ok: true, ...(await searchModels(q, { limit })) }
+      const filter = String((body && body.filter) || '').trim().toLowerCase()
+      const dlCfg = (cfg() && cfg().download) || {}
+      const retries = dlCfg.retries != null ? Math.min(4, Math.max(0, Number(dlCfg.retries) || 0)) : undefined
+      const mirror = String((body && body.mirror) || dlCfg.mirror || 'hf-mirror').trim().toLowerCase()
+      return { ok: true, ...(await searchModels(q, { limit, filter, mirror, ...(retries != null ? { retries } : {}) })) }
     },
-    /** 列出仓库里的 GGUF 文件（下载前让用户选量化/体积） */
+    /** 列出仓库里的 GGUF 文件（下载前让用户选量化/体积）；附带本地已下载/断点进度并在远端不可达时回退本地可续传文件 */
     listModelFiles: async (body) => {
       const repo = String((body && body.repo) || '').trim()
       // 1.9.85：默认只列 GGUF；显式传 formats:['gguf','onnx'] 时连 ONNX 一起列
       const formats = body && Array.isArray(body.formats)
         ? body.formats.filter((f) => typeof f === 'string').slice(0, 4)
         : undefined
-      return { ok: true, ...(await listRepoFiles(repo, { formats })) }
+      const dlCfg = (cfg() && cfg().download) || {}
+      const retries = dlCfg.retries != null ? Math.min(4, Math.max(0, Number(dlCfg.retries) || 0)) : undefined
+      const mirror = String((body && body.mirror) || dlCfg.mirror || 'hf-mirror').trim().toLowerCase()
+      try {
+        const res = await listRepoFiles(repo, { formats, mirror, ...(retries != null ? { retries } : {}) })
+        const files = typeof svc.annotateRepoFiles === 'function'
+          ? svc.annotateRepoFiles(repo, res.files)
+          : res.files
+        return { ok: true, ...res, files }
+      } catch (e) {
+        const localFiles = typeof svc.localResumableFilesForRepo === 'function'
+          ? svc.localResumableFilesForRepo(repo)
+          : []
+        if (localFiles.length > 0) {
+          return {
+            ok: true,
+            repo,
+            files: localFiles,
+            offlineFallback: true,
+            remoteError: String((e && e.message) || e),
+          }
+        }
+        throw e
+      }
     },
     deleteModel: async (body) => {
       const backend = String((body && body.backend) || 'llamacpp')
-      if (isStrataBackend(backend)) {
-        const r = deleteStrataModel(body)
-        invalidateRuntimeCache()
-        return { ok: true, ...(r || {}) }
+      const reqName = String((body && (body.name || body.model)) || '').trim()
+      if (backend === 'onnx-tts' && ttsService && typeof ttsService.stop === 'function') {
+        try { await ttsService.stop() } catch { /* ignore */ }
       }
-      const r = await svc.deleteModel(backend, String((body && (body.name || body.model)) || ''))
+      const r = isStrataBackend(backend)
+        ? deleteStrataModel(body)
+        : (backend === 'onnx-tts'
+          ? deleteTtsModel(body)
+          : await svc.deleteModel(backend, reqName))
+
+      // 同步清理工作台槽位与媒体/TTS 配置中的已删模型残留，避免前端出现幽灵卡片
+      const norm = (v) => String(v || '').trim().replace(/\\/g, '/').replace(/\/+$/, '').toLowerCase()
+      const baseOf = (v) => { const n = norm(v); return n ? n.slice(n.lastIndexOf('/') + 1) : '' }
+      const stemOf = (v) => baseOf(v).replace(/\.(gguf|onnx|ort|strata|flm|safetensors|ckpt|bin)$/i, '')
+      const fullTokens = new Set()
+      const nameTokens = new Set()
+      for (const raw of [reqName, body && body.model, body && body.name, r && r.path, r && r.deleted, r && r.file, r && r.folder]) {
+        const n = norm(raw)
+        if (!n) continue
+        fullTokens.add(n)
+        const b = baseOf(n)
+        if (b) nameTokens.add(b)
+        const st = stemOf(n)
+        if (st && st.length >= 2) nameTokens.add(st)
+      }
+      const deletedDir = (r && r.folder) ? norm(r.folder) : ((r && r.path && !/\.[a-z0-9]{1,12}$/i.test(String(r.path))) ? norm(r.path) : '')
+      const matchesDeleted = (slotModel) => {
+        const m = norm(slotModel)
+        if (!m) return false
+        if (fullTokens.has(m)) return true
+        if (deletedDir && (m === deletedDir || m.startsWith(deletedDir + '/'))) return true
+        const b = baseOf(m)
+        const st = stemOf(m)
+        return (!!b && nameTokens.has(b)) || (!!st && nameTokens.has(st))
+      }
+
+      try {
+        for (const s of sup.slots.values()) {
+          if (s && matchesDeleted(s.model)) sup._kill(s)
+        }
+      } catch { /* ignore */ }
+      if (isStrataBackend(backend) && strataSvc && typeof strataSvc.stopAll === 'function') {
+        try { await strataSvc.stopAll() } catch { /* ignore */ }
+      }
+
+      const c = structuredClone(cfg())
+      let configDirty = false
+      let removedSlots = 0
+      if (Array.isArray(c.slots) && c.slots.length) {
+        const nextSlots = c.slots.filter((s) => {
+          if (s && matchesDeleted(s.model)) { removedSlots += 1; return false }
+          return true
+        })
+        if (nextSlots.length !== c.slots.length) {
+          c.slots = nextSlots
+          configDirty = true
+        }
+      }
+      if (c.tts && c.tts.model && matchesDeleted(c.tts.model)) {
+        c.tts.model = ''
+        configDirty = true
+      }
+      if (c.media && c.media.image && c.media.image.model && matchesDeleted(c.media.image.model)) {
+        c.media.image.model = ''
+        configDirty = true
+      }
+      if (c.media && c.media.video && c.media.video.model && matchesDeleted(c.media.video.model)) {
+        c.media.video.model = ''
+        configDirty = true
+      }
+      if (configDirty) saveConfig(c, { replace: true })
+
       invalidateRuntimeCache()
-      return { ok: true, ...(r || {}) }
+      return { ok: true, ...(r || {}), removedSlots }
     },
     /**
      * 1.9.79：整理模型目录（用户要求「模型目录也整理一下」）。
@@ -1936,22 +3657,14 @@ export function apply(ctx, config = {}) {
      */
     strataInstall: async (body) => {
       const variant = cleanStrataVariant(body && body.variant)
-      const r = await installStrata({
-        dataRoot: cfg().dataRoot,
-        mirror: cfg().updateMirror || '',
-        log,
-        onLine: (line) => log('Strata 安装：' + line),
-      })
-      if (variant && r && r.ok) {
-        const c = cfg()
-        const installed = [...new Set([...(Array.isArray(c.strataInstalledBackends) ? c.strataInstalledBackends : []), variant])]
-        const patch = { strataInstalledBackends: installed }
-        if (!body || body.activate !== false) patch.backendPref = variant
-        saveConfig(patch)
+      const activate = !body || body.activate !== false
+      const alreadyRunning = !!strataUpdating
+      const task = startStrataInstallTask(variant, { isVariantOnly: false, activate })
+      if (body && body.async === true) {
+        return { ok: true, started: true, alreadyRunning, state: strataUpdateSnapshot(), ...(variant ? { variant } : {}) }
       }
-      strataProbeCache = { at: 0, value: null }
-      invalidateRuntimeCache()
-      return { ok: true, ...r, ...(variant ? { variant } : {}) }
+      const r = await task
+      return { ok: true, ...(r || {}), ...(variant ? { variant } : {}) }
     },
     /**
      * 1.9.120：安装/更新另一个 Strata 后端变体（「安装其他版本」按钮）。
@@ -1963,19 +3676,13 @@ export function apply(ctx, config = {}) {
       if (!probe || !probe.available) {
         throw new ApiError(409, 'Strata Terminal 还没有安装：先点「安装运行时」并选择版本')
       }
-      const r = await installStrataVariant(variant, {
-        dataRoot: cfg().dataRoot,
-        strataExe: cfg().strataExe || '',
-        mirror: cfg().updateMirror || '',
-        log,
-        onLine: (line) => log('Strata 变体安装：' + line),
-      })
+      const alreadyRunning = !!strataUpdating
+      const task = startStrataInstallTask(variant, { isVariantOnly: true, activate: false })
+      if (body && body.async === true) {
+        return { ok: true, started: true, alreadyRunning, state: strataUpdateSnapshot(), variant }
+      }
+      const r = await task
       if (!r || !r.ok) throw new ApiError(502, (r && r.reason) || '安装 Strata 变体失败')
-      const c = cfg()
-      const installed = [...new Set([...(Array.isArray(c.strataInstalledBackends) ? c.strataInstalledBackends : []), variant])]
-      saveConfig({ strataInstalledBackends: installed })
-      strataProbeCache = { at: 0, value: null }
-      invalidateRuntimeCache()
       return { ok: true, ...r }
     },
     /**
@@ -1993,6 +3700,271 @@ export function apply(ctx, config = {}) {
       const alreadyRunning = !!strataUpdating
       if (!alreadyRunning) startStrataUpdate()
       return { ok: true, started: true, alreadyRunning, state: strataUpdateSnapshot() }
+    },
+    strataRemove: async (body) => {
+      if (strataUpdating) {
+        throw new ApiError(409, 'Strata 正在更新中，请稍后再卸载')
+      }
+      const variant = String((body && body.variant) || '').trim()
+      const c = cfg()
+      const curList = Array.isArray(c.strataInstalledBackends) ? c.strataInstalledBackends.filter(Boolean) : []
+      if (variant && variant !== 'strata' && curList.includes(variant) && curList.length > 1) {
+        const nextList = curList.filter((v) => v !== variant)
+        // 同步清理磁盘上对应变体的引擎目录，防止残留目录再次被探测到
+        const backendToken = variant.replace(/^strata-/, '').toLowerCase()
+        const compRoot = strataComponentsDir(c.dataRoot || '')
+        const cleanRe = new RegExp(`-${backendToken.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')}(?:-|$)`, 'i')
+        const cleanWalk = (dir, depth) => {
+          if (!dir || depth > 6) return
+          let entries = []
+          try { entries = fs.readdirSync(dir, { withFileTypes: true }) } catch { return }
+          for (const e of entries) {
+            if (!e || !e.isDirectory()) continue
+            const full = path.join(dir, e.name)
+            if (cleanRe.test(e.name)) {
+              try {
+                assertInsideDir(compRoot, full, 'Strata 变体引擎目录')
+                fs.rmSync(full, { recursive: true, force: true })
+              } catch { /* ignore */ }
+              continue
+            }
+            cleanWalk(full, depth + 1)
+          }
+        }
+        if (backendToken && compRoot && fs.existsSync(compRoot)) cleanWalk(compRoot, 0)
+        saveConfig({ strataInstalledBackends: nextList })
+        invalidateRuntimeCache()
+        return { ok: true, removed: true, variant, full: false, strataInstalledBackends: nextList }
+      }
+      if (strataSvc && typeof strataSvc.stopAll === 'function') {
+        await strataSvc.stopAll().catch(() => {})
+      }
+      try {
+        for (const s of sup.slots.values()) {
+          if (s && isStrataBackend(s.backend)) sup._kill(s)
+        }
+      } catch { /* ignore */ }
+      const root = String(c.dataRoot || '').trim()
+      const targetDir = root ? strataInstallRoot(root) : ''
+      if (targetDir && fs.existsSync(targetDir)) {
+        assertInsideDir(runtimesDir(root), targetDir, 'Strata 卸载目录')
+        fs.rmSync(targetDir, { recursive: true, force: true })
+      }
+      saveConfig({ strataInstalledBackends: [] })
+      strataUpdateInfo = null
+      strataProbeCache = { at: 0, value: null }
+      strataLatestCache = { at: 0, value: null }
+      invalidateRuntimeCache()
+      return { ok: true, removed: true, variant: variant || 'strata', full: true }
+    },
+    ttsRemove: async () => {
+      const st = ttsService.status()
+      if (st && st.install && st.install.state === 'running') {
+        throw new ApiError(409, 'ONNX TTS 运行时正在安装中，请稍后再卸载')
+      }
+      await ttsService.stop().catch(() => {})
+      if (typeof ttsService.stopAsr === 'function') await ttsService.stopAsr().catch(() => {})
+      const root = String(cfg().dataRoot || '').trim()
+      if (!root) throw new ApiError(400, '尚未配置数据目录 dataRoot')
+      const rtRoot = runtimesDir(root)
+      const targetDir = assertInsideDir(rtRoot, path.join(rtRoot, 'tts'), 'ONNX TTS 卸载目录')
+      const removed = fs.existsSync(targetDir)
+      if (removed) fs.rmSync(targetDir, { recursive: true, force: true })
+      ttsLatestCache = { at: 0, value: null }
+      if (typeof ttsService.resetInstallState === 'function') ttsService.resetInstallState()
+      return { ok: true, removed, tts: ttsService.status() }
+    },
+    ogaRemove: async () => {
+      if (ogaSetup && typeof ogaSetup.state === 'function' && ogaSetup.state().status === 'running') {
+        throw new ApiError(409, 'AMD OGA 正在安装/部署中，请先等待完成或取消后再卸载')
+      }
+      if (sup && sup.slots) {
+        for (const s of sup.slots.values()) {
+          if (s && s.backend === 'amd-hybrid') { try { sup._kill(s) } catch { /* ignore */ } }
+        }
+      }
+      const root = String(cfg().dataRoot || '').trim()
+      if (!root) throw new ApiError(400, '尚未配置数据目录 dataRoot')
+      const targetDir = assertInsideDir(root, ogaRoot(root), 'AMD OGA 卸载目录')
+      const removed = fs.existsSync(targetDir)
+      if (removed) fs.rmSync(targetDir, { recursive: true, force: true })
+      const curOga = cfg().oga && typeof cfg().oga === 'object' ? cfg().oga : {}
+      const curPy = String(curOga.pythonExe || '').trim()
+      if (curPy) {
+        const norm = (p) => process.platform === 'win32' ? path.resolve(p).toLowerCase() : path.resolve(p)
+        const baseDir = norm(targetDir)
+        const pyResolved = norm(curPy)
+        if (pyResolved === baseDir || pyResolved.startsWith(baseDir + path.sep)) {
+          saveConfig({ oga: { ...curOga, pythonExe: '' } })
+        }
+      }
+      invalidateRuntimeCache()
+      return { ok: true, removed, ogaSetup: ogaSetup.state() }
+    },
+    runtimeOpenDir: async (body) => {
+      const fam = String((body && (body.family || body.id)) || '').trim()
+      const root = String(cfg().dataRoot || '').trim()
+      if (!root) throw new ApiError(400, '尚未配置数据目录 dataRoot')
+      let dir = runtimesDir(root)
+      if (fam === 'flm') dir = flmModelsDir(root)
+      else if (fam === 'strata') dir = strataInstallRoot(root)
+      else if (fam === 'amd-hybrid') dir = ogaRoot(root)
+      else if (fam === 'tts') dir = ttsService.modelsDir() || path.join(runtimesDir(root), 'tts')
+      else if (fam === 'llamacpp' || fam === 'sd-cpp') dir = runtimesDir(root)
+      else {
+        const hubSpec = getHubFrameworkSpec(fam)
+        if (hubSpec) {
+          const p = probeHubFramework(root, fam)
+          dir = (p && p.dir) || path.join(runtimesDir(root), hubSpec.variants[0].dir)
+        }
+      }
+      const r = openInExplorer(dir, false, { createDir: true })
+      if (!r.ok) throw new ApiError(400, r.error || '打开目录失败')
+      return { ok: true, dir: r.dir || dir, family: fam }
+    },
+    hubFrameworks: async () => ({
+      ok: true,
+      frameworks: probeAllHubFrameworks(cfg().dataRoot),
+      jobs: Object.fromEntries(hubJobs.entries()),
+      latest: Object.fromEntries(hubLatestCache.entries()),
+    }),
+    hubInstall: async (body) => {
+      const id = String((body && body.id) || '').trim()
+      const spec = getHubFrameworkSpec(id)
+      if (!spec) throw new ApiError(400, `未知框架：${id || '(空)'}`)
+      const variant = String((body && body.variant) || spec.variants[0].id).trim()
+      if (!spec.variants.some((v) => v.id === variant)) throw new ApiError(400, `框架 ${spec.name} 不支持变体：${variant}`)
+      const alreadyRunning = hubRunning.has(id)
+      if (!alreadyRunning) {
+        const startedAt = Date.now()
+        hubJobs.set(id, {
+          state: 'running', id, variant, phase: 'starting', phaseLabel: `正在准备安装 ${spec.name}…`,
+          percent: null, got: 0, total: 0, speed: 0, line: '', startedAt, updatedAt: startedAt, finishedAt: null, version: '', error: '',
+        })
+        const task = installHubFramework(id, variant, {
+          dataRoot: cfg().dataRoot,
+          mirror: cfg().updateMirror || '',
+          log,
+          onProgress: (prog) => {
+            const prev = hubJobs.get(id) || {}
+            hubJobs.set(id, {
+              ...prev,
+              state: 'running',
+              phase: prog.phase || prev.phase,
+              phaseLabel: prog.phaseLabel || prev.phaseLabel,
+              percent: prog.percent != null ? prog.percent : prev.percent,
+              got: prog.got != null ? Number(prog.got) : (prev.got || 0),
+              total: prog.total != null ? Number(prog.total) : (prev.total || 0),
+              speed: prog.speed != null ? Number(prog.speed) : (prev.speed || 0),
+              line: prog.line != null ? String(prog.line) : prev.line,
+              updatedAt: Date.now(),
+            })
+          },
+        }).then((r) => {
+          const now = Date.now()
+          hubJobs.set(id, {
+            ...(hubJobs.get(id) || {}),
+            state: 'done',
+            phase: 'done',
+            phaseLabel: `${spec.name} 已安装：${r.version || ''}`,
+            percent: 100,
+            updatedAt: now,
+            finishedAt: now,
+            version: r.version || '',
+            error: '',
+          })
+          hubFrameworksCache = { at: 0, key: '', value: null }
+          hubLatestCache.delete(id)
+          fetchHubLatest(id, { fetchImpl: fetch, timeoutMs: 15000, mirror: cfg().updateMirror || '' })
+            .then((res) => {
+              const cur = String((r && r.version) || (probeHubFramework(cfg().dataRoot, id) || {}).version || '')
+              const latest = res && res.ok ? String(res.latest || '') : ''
+              hubLatestCache.set(id, {
+                id,
+                installed: true,
+                current: cur,
+                latest,
+                available: Boolean(latest && cur && isNewerRuntimeVersion(latest, cur)),
+                checked: Boolean(res && res.ok),
+                checkedAt: Date.now(),
+                error: res && res.ok ? '' : String((res && res.error) || '无法检查最新版本'),
+              })
+            }).catch(() => {})
+          return r
+        }).catch((e) => {
+          const now = Date.now()
+          const msg = String((e && e.message) || e)
+          hubJobs.set(id, {
+            ...(hubJobs.get(id) || {}),
+            state: 'error',
+            phase: 'error',
+            phaseLabel: `${spec.name} 安装失败`,
+            percent: null,
+            updatedAt: now,
+            finishedAt: now,
+            error: msg,
+          })
+          log(`[hub] ${spec.name} 安装失败：${msg}`)
+          return { ok: false, error: msg }
+        }).finally(() => {
+          hubRunning.delete(id)
+        })
+        hubRunning.set(id, task)
+      }
+      return { ok: true, started: true, alreadyRunning, id, variant, state: hubJobs.get(id) || null }
+    },
+    hubUpdate: async (body) => {
+      const id = String((body && body.id) || '').trim()
+      const spec = getHubFrameworkSpec(id)
+      if (!spec) throw new ApiError(400, `未知框架：${id || '(空)'}`)
+      const p = probeHubFramework(cfg().dataRoot, id)
+      const variant = String((body && body.variant) || (p && p.variant) || spec.variants[0].id).trim()
+      return handlers.hubInstall({ id, variant })
+    },
+    hubRemove: async (body) => {
+      const id = String((body && body.id) || '').trim()
+      const variant = String((body && body.variant) || '').trim()
+      if (hubRunning.has(id)) throw new ApiError(409, `框架 ${id} 正在安装或更新中，请稍后再卸载`)
+      const r = removeHubFramework(cfg().dataRoot, id, variant)
+      hubLatestCache.delete(id)
+      hubJobs.delete(id)
+      hubFrameworksCache = { at: 0, key: '', value: null }
+      return { ok: true, ...r, framework: probeHubFramework(cfg().dataRoot, id) }
+    },
+    sdStatus: async () => ({
+      ok: true,
+      sd: sdProbeSnapshot(),
+      update: sdUpdateSnapshot(),
+      latest: sdLatestSnapshot(),
+    }),
+    sdInstall: async (body) => {
+      const variant = String((body && body.variant) || '').trim() || 'sd-cpp-vulkan'
+      if (!SD_VARIANTS.includes(variant)) throw new ApiError(400, `未知 stable-diffusion.cpp 变体：${variant}`)
+      const alreadyRunning = !!sdUpdating
+      if (!alreadyRunning) startSdInstall(variant)
+      return { ok: true, started: true, alreadyRunning, variant, state: sdUpdateSnapshot() }
+    },
+    sdUpdate: async (body) => {
+      const p = sdProbeSnapshot()
+      const variant = String((body && body.variant) || (p.source === 'managed' ? p.variant : '') || 'sd-cpp-vulkan').trim()
+      if (!SD_VARIANTS.includes(variant)) throw new ApiError(400, `未知 stable-diffusion.cpp 变体：${variant}`)
+      const alreadyRunning = !!sdUpdating
+      if (!alreadyRunning) startSdInstall(variant)
+      return { ok: true, started: true, alreadyRunning, variant, state: sdUpdateSnapshot() }
+    },
+    sdRemove: async (body) => {
+      if (sdUpdating) throw new ApiError(409, 'stable-diffusion.cpp 正在安装或更新中，请稍后再卸载')
+      const p = sdProbeSnapshot()
+      const variant = String((body && body.variant) || (p.source === 'managed' ? p.variant : '') || '').trim()
+      if (!SD_VARIANTS.includes(variant)) throw new ApiError(400, `未知 stable-diffusion.cpp 变体：${variant || '(空)'}`)
+      const r = removeSdCpp(cfg().dataRoot, variant)
+      sdProbeCache = { at: 0, key: '', value: null }
+      const nextSd = sdProbeSnapshot()
+      if (!nextSd.available || !(Array.isArray(nextSd.installedVariants) && nextSd.installedVariants.length)) {
+        sdUpdateInfo = null
+      }
+      sdLatestCache = { at: 0, value: null }
+      return { ok: true, ...r, sd: nextSd }
     },
     /**
      * 1.9.79：记住「知道了」（用户要求：点掉后刷新页面 / 重启 DSH 都不再出现）。
@@ -2025,7 +3997,9 @@ export function apply(ctx, config = {}) {
     warm: async (body) => {
       const id = String((body && body.id) || (cfg().slots[0] || {}).id || '')
       if (!id) throw new ApiError(400, '没有槽位')
-      await sup.ensure(id)
+      // 对 llama.cpp router 槽位，ensure() 只保证 router 进程就绪；真正加载权重必须 warm:true
+      // （无此参数时 slot/warm、bootExternal 的 agent 工具点火都会假称“加载中”却永久 unloaded）。
+      await sup.ensure(id, { warm: true })
       return { ok: true, slot: sup.status().slots.find((s) => s.id === id) }
     },
     evict: async (body) => {
@@ -2127,11 +4101,16 @@ export function apply(ctx, config = {}) {
         slots: (c.slots || []).map((s) => {
           const rt = runtimeById.get(s.id)
           const section = rt && rt.routerModel ? String(rt.routerModel) : ''
+          const dual = c && c.dualEngine && c.dualEngine.enabled === true && isStrataBackend(currentBackend)
+          const isDualUtil = dual && String(s.backend || '').startsWith('llamacpp') && String(s.role || 'chat') !== 'chat'
+          const displayName = isStrataBackend(s.backend) ? (strataModelDisplayName(s.model) || s.name) : s.name
           return {
             id: s.id,
             backend: s.backend,
             model: s.model,
-            name: s.name,
+            name: displayName,
+            cpuOnly: isDualUtil && c.dualEngine.utilityCpuOnly !== false,
+            dualUtility: isDualUtil,
             /**
              * 客户端调用时填这个（API 的 model 字段）。
              *
@@ -2227,7 +4206,7 @@ export function apply(ctx, config = {}) {
              * 旧版本留下的 main-llamacpp-rocm 在 vulkan 下仍不得冒充主槽位（D-8）。
              */
             isMain: isMainSlot(s) && (String(s.backend || '') === currentBackend
-              || String(s.backend || '') === 'llamacpp'),
+              || (String(s.backend || '') === 'llamacpp' && String(currentBackend || '').startsWith('llamacpp'))),
             /** 1.9.21：不属于当前框架的槽位不会真被服务，前端要弱化显示 */
             /**
        * 1.9.99：槽位列表按模型族共享 —— llamacpp-cuda/vulkan/rocm 用同一份 GGUF 列表，
@@ -2236,6 +4215,7 @@ export function apply(ctx, config = {}) {
       onCurrentBackend: (() => {
         const b = String(s.backend || '')
         if (b === currentBackend) return true
+        if (isDualUtil) return true
         const fam = (x) => {
           const v = String(x || '')
           if (isStrataBackend(v)) return 'strata'
@@ -2313,21 +4293,80 @@ export function apply(ctx, config = {}) {
        * 用 selectedBackend() 解析成实际后端（'auto' → 当前槽位所属框架）。
        */
       const activeBackend = selectedBackend(c)
+      const hwGpus = (svc && svc.hw && Array.isArray(svc.hw.gpus))
+        ? svc.hw.gpus.filter((g) => g && !g.virtual)
+        : []
       const snap = await loadMonitor.sample({
         backend: activeBackend,
         running,
         busy,
+        gpus: hwGpus,
       })
-      return {
-        ok: true,
-        ...snap,
-        backend: activeBackend,
-        slots: slots.map((s) => ({
+      /**
+       * 1.9.133: sidebar trailing content ("current model filling") needs the
+       * active model name + load state, not just ready/busy flags.
+       */
+      const modelLabel = (p) => {
+        const base = String(p || '').split(/[\\/]/).pop() || ''
+        return base.replace(/\.gguf$/i, '') || base
+      }
+      const cfgById = new Map((c.slots || []).map((s) => [s.id, s]))
+      const slotViews = slots.map((s) => {
+        const cs = cfgById.get(s.id) || {}
+        const model = String(s.model || cs.model || '')
+        const busyN = Number(s.busy) || 0
+        const loadingMs = Number(s.loadingMs) || 0
+        const isLoading = !!(s.starting || s.loadState === 'loading' || s.phase === 'loading' || (busyN > 0 && s.loadState === 'unloaded' && s.phase !== 'thinking' && s.phase !== 'decode'))
+        const state = (s.phase === 'thinking' || s.phase === 'decode') ? 'busy'
+          : (isLoading ? 'loading'
+            : (busyN > 0 ? 'busy'
+              : ((s.ready || s.loadState === 'loaded') ? 'ready' : 'idle')))
+        const phase = (s.phase === 'prefill' || s.phase === 'thinking' || s.phase === 'decode' || s.phase === 'working') ? s.phase : null
+        const phaseMs = state === 'loading' ? (Number(s.phaseMs) || loadingMs || 0) : (Number(s.phaseMs) || 0)
+        const displayModelName = isStrataBackend(s.backend) ? (strataModelDisplayName(model) || modelLabel(model)) : modelLabel(model)
+        const dual = c && c.dualEngine && c.dualEngine.enabled === true && isStrataBackend(selectedBackend(c))
+        const isDualUtil = dual && String(s.backend || '').startsWith('llamacpp') && (String(cs.role || '').trim() || 'chat') !== 'chat'
+        return {
           id: s.id,
           backend: s.backend,
           ready: !!s.ready,
-          busy: Number(s.busy) || 0,
-        })),
+          busy: busyN,
+          model,
+          name: displayModelName,
+          cpuOnly: isDualUtil && c.dualEngine.utilityCpuOnly !== false,
+          role: String(cs.role || '').trim() || 'chat',
+          alias: String(cs.alias || cs.name || '').trim(),
+          loadState: String(s.loadState || ''),
+          starting: !!s.starting,
+          loadMs: Number(s.loadMs) || 0,
+          loadingMs,
+          state,
+          // 1.9.135: inference phase for the sidebar pill and composer dock (prefill / thinking / decode / working)
+          phase,
+          phaseMs,
+          tps: Number(s.tps) || 0,
+          tokens: Number(s.tokens) || 0,
+        }
+      })
+      const currentModel = (() => {
+        if (!slotViews.length) return null
+        const rank = { busy: 4, loading: 3, ready: 2, idle: 1 }
+        const top = slotViews.slice().sort((a, b) => (rank[b.state] - rank[a.state])
+          || ((b.role === 'chat') - (a.role === 'chat'))
+          || (b.busy - a.busy))[0]
+        return {
+          id: top.id, name: top.name, role: top.role, alias: top.alias, backend: top.backend,
+          state: top.state, busy: top.busy, loadState: top.loadState, loadMs: top.loadMs, loadingMs: top.loadingMs,
+          phase: top.phase, phaseMs: top.phaseMs, tps: top.tps, tokens: top.tokens,
+        }
+      })()
+      return {
+        ok: true,
+        ...snap,
+        provider: String(c.provider || 'npu-local'),
+        backend: activeBackend,
+        slots: slotViews,
+        currentModel,
         at: Date.now(),
       }
     },
@@ -2350,10 +4389,11 @@ export function apply(ctx, config = {}) {
        *   1. 框架本身支不支持多模型（flm / OGA 不支持）
        *   2. 若支持度为 1，当前是否已经占满
        */
+      const allowReplaceSingle = !!(body && body.replace === true)
       if (!supportsMultiModel(backend)) {
-        // 单模型框架：不允许多模型入口，但允许「换掉现有的那个」（用 replace 语义）
+        // 单模型框架：默认不允许多模型入口，显式传 replace:true 时原地替换现有槽位
         const quota = slotQuota(backend, c.slots, `${role}-${backend}`)
-        if (quota.full) {
+        if (quota.full && !allowReplaceSingle) {
           throw new ApiError(409, `${backend} 只能有一个模型槽，当前已满。${singleModelReason(backend)}`)
         }
       }
@@ -2407,11 +4447,14 @@ export function apply(ctx, config = {}) {
       if (!exists) {
         const famOf = (b) => slotFamilyOfBackend(b)
         const sameFamSlot = (s) => s && famOf(s.backend) === famOf(backend)
+        const bySingle = (!supportsMultiModel(backend) && allowReplaceSingle)
+          ? (c.slots || []).find((s) => sameFamSlot(s))
+          : null
         const byRole = (c.slots || []).find((s) => sameFamSlot(s)
           && String(s.role || 'chat') === role
           && (!aliasIn || !s.alias || s.alias === aliasIn))
         const byAlias = aliasIn ? (c.slots || []).find((s) => sameFamSlot(s) && String(s.alias || '').trim() === aliasIn) : null
-        const reuse = byRole || byAlias
+        const reuse = bySingle || byRole || byAlias
         if (reuse) { exists = reuse; slotId = reuse.id }
       }
       /**
@@ -2509,7 +4552,7 @@ export function apply(ctx, config = {}) {
            * Strata 来说，这条告警是纯噪音，还会把真正的问题淹没掉。
            * 面板的「用途」列读 role，不靠 name。
            */
-          name: path.basename(String(modelPath).replace(/[\\/]+$/, '')).replace(/\.(gguf|strata)$/i, ''),
+          name: strataModelDisplayName(modelPath) || path.basename(String(modelPath).replace(/[\\/]+$/, '')).replace(/\.(gguf|strata)$/i, ''),
         }
         : svc.slotFor(backend, modelPath, { slotId, alias, role, contextWindow: cw })
       c.slots = (c.slots || []).filter((s) => s.id !== slotId)
@@ -2518,7 +4561,66 @@ export function apply(ctx, config = {}) {
       // 不能再被 modelFamilyOfBackend 的 gguf 分支改写成 llamacpp。
       const fam = slotFamilyOfBackend(backend)
       const storedBackend = isStrataBackend(backend) ? backend : (fam === 'gguf' ? 'llamacpp' : (fam === 'onnx' ? 'amd-hybrid' : backend))
-      c.slots.push({ ...inferred, backend: storedBackend, ...carry, ...(exists && exists.enabled === false ? { enabled: false } : {}) })
+      const storedSlotData = { ...inferred, backend: storedBackend, ...carry, ...(exists && exists.enabled === false ? { enabled: false } : {}) }
+      const reqTablePlacement = /^(vram|ram|disk)$/.test(String((body && body.tablePlacement) || '').trim().toLowerCase())
+        ? String(body.tablePlacement).trim().toLowerCase()
+        : ''
+      if (reqTablePlacement) storedSlotData.tablePlacement = reqTablePlacement
+      if (body && body.disableMmproj === true) {
+        storedSlotData.disableMmproj = true
+        storedSlotData.mmproj = ''
+      } else if (body && body.disableMmproj === false) {
+        delete storedSlotData.disableMmproj
+      }
+      if (body && body.disableMtp === true) {
+        storedSlotData.disableMtp = true
+        storedSlotData.mtp = ''
+      } else if (body && body.disableMtp === false) {
+        delete storedSlotData.disableMtp
+      }
+      if ((body && body.extraParams && typeof body.extraParams === 'object') || reqTablePlacement === 'disk') {
+        const ep = (body && body.extraParams && typeof body.extraParams === 'object') ? { ...body.extraParams } : {}
+        if (backend === 'flm' && (ep.think === 'true' || ep.think === 'false' || typeof ep.think === 'boolean')) {
+          storedSlotData.think = ep.think === true || ep.think === 'true'
+        }
+        delete ep.think
+        delete ep.hybridMode
+        delete ep.mmap
+        delete ep.mlock
+        const rawPreset = {
+          ...(storedSlotData.preset && typeof storedSlotData.preset === 'object' ? storedSlotData.preset : {}),
+          ...ep,
+        }
+        delete rawPreset.mmap
+        delete rawPreset.mlock
+        if (reqTablePlacement === 'disk') {
+          rawPreset['load-mode'] = 'mmap'
+        }
+        const { preset: cleanPreset } = normalizePreset(
+          rawPreset,
+          isStrataBackend(backend) ? STRATA_EXTRA_PRESET_KEYS : [],
+          backend === 'flm' ? { maxCtx: 131072 } : {},
+        )
+        if (Object.keys(cleanPreset).length) storedSlotData.preset = cleanPreset
+        else delete storedSlotData.preset
+      }
+      if (body && body.extraArgs !== undefined) {
+        const parseEa = (str) => {
+          const out = []
+          const re = /"([^"]*)"|'([^']*)'|(\S+)/g
+          let m
+          while ((m = re.exec(String(str || ''))) !== null) {
+            out.push(m[1] !== undefined ? m[1] : (m[2] !== undefined ? m[2] : m[3]))
+          }
+          return out.filter(Boolean)
+        }
+        const ea = Array.isArray(body.extraArgs)
+          ? body.extraArgs.map((x) => String(x || '').trim()).filter(Boolean)
+          : (typeof body.extraArgs === 'string' && body.extraArgs.trim() ? parseEa(body.extraArgs.trim()) : [])
+        if (ea.length) storedSlotData.extraArgs = ea
+        else delete storedSlotData.extraArgs
+      }
+      c.slots.push(storedSlotData)
       saveConfig(c, { replace: true })
       invalidateRuntimeCache()
       log(`新增多模型槽位 ${slotId}：${alias}（${backend}，role=${role}）`)
@@ -2544,6 +4646,38 @@ export function apply(ctx, config = {}) {
      *
      * 注意：不能把 alias 设成与别的槽位重名，否则 router 段名冲突/路由歧义。
      */
+    setSlotBackend: async (body) => {
+      const id = String((body && body.id) || '').trim()
+      const backend = String((body && body.backend) || '').trim()
+      if (!id) throw new ApiError(400, '请指定要设置运行框架的槽位 id')
+      const allowedBackends = new Set([
+        'flm', 'amd-hybrid', 'llamacpp',
+        'llamacpp-vulkan', 'llamacpp-rocm', 'llamacpp-cuda',
+        'strata-cuda', 'strata-hip', 'strata-sycl',
+      ])
+      if (!allowedBackends.has(backend)) {
+        throw new ApiError(400, `不支持的运行框架：${backend || '(空)'}`)
+      }
+      const c = structuredClone(cfg())
+      const hit = (c.slots || []).find((s) => s && s.id === id)
+      if (!hit) throw new ApiError(404, `找不到槽位：${id}`)
+      const prevBackend = String(hit.backend || '')
+      try {
+        for (const s of sup.slots.values()) {
+          if (s && s.id === id) sup._kill(s)
+        }
+      } catch { /* ignore */ }
+      if (isStrataBackend(prevBackend) && !isStrataBackend(backend) && strataSvc && typeof strataSvc.stopAll === 'function') {
+        try { await strataSvc.stopAll() } catch { /* ignore */ }
+      }
+      hit.backend = backend
+      if (backend === 'llamacpp') delete hit.backendPinned
+      else hit.backendPinned = true
+      saveConfig(c, { replace: true })
+      invalidateRuntimeCache()
+      log(`槽位 ${id} 运行框架已设为 ${backend}（原：${prevBackend || '未设置'}）`)
+      return { ok: true, id, backend, slot: hit }
+    },
     renameSlot: async (body) => {
       const id = String((body && body.id) || '').trim()
       const aliasIn = String((body && body.alias) || '').trim()
@@ -2578,6 +4712,7 @@ export function apply(ctx, config = {}) {
       if (dup) throw new ApiError(409, `当前框架下已经有槽位在用「${aliasIn}」这个名字了，换一个`)
       const old = String(hit.alias || '')
       hit.alias = aliasIn
+      hit.aliasExplicit = true
       saveConfig(c, { replace: true })
       invalidateRuntimeCache()
       /**
@@ -2591,7 +4726,10 @@ export function apply(ctx, config = {}) {
         }
       } catch { /* 没在跑就无所谓 */ }
       log(`槽位改名 ${id}：${old || '(无)'} → ${aliasIn}`)
-      return { ok: true, id, alias: aliasIn, previous: old }
+      return {
+        ok: true, id, alias: aliasIn, previous: old,
+        rev: typeof store.revision === 'function' ? store.revision() : '',
+      }
     },
     /**
      * 1.9.49：**设置模型级启动参数**（用户要求）。
@@ -2714,7 +4852,11 @@ export function apply(ctx, config = {}) {
       let presetSaved = null
       let presetRejected = []
       if (body && Object.hasOwn(body, 'preset')) {
-        const { preset, rejected } = normalizePreset(body.preset, isStrataBackend(hit.backend) ? ['thinking'] : [])
+        const { preset, rejected } = normalizePreset(
+          body.preset,
+          isStrataBackend(hit.backend) ? STRATA_EXTRA_PRESET_KEYS : [],
+          hit.backend === 'flm' ? { maxCtx: 131072 } : {},
+        )
         presetSaved = preset
         presetRejected = rejected
         if (Object.keys(preset).length) hit.preset = preset
@@ -2739,8 +4881,36 @@ export function apply(ctx, config = {}) {
       }
       const savedExtraArgs = extraArgsProvided ? clean : (Array.isArray(hit.extraArgs) ? hit.extraArgs.slice() : [])
 
+      if (body && Object.hasOwn(body, 'disableMmproj')) {
+        const disMm = body.disableMmproj === true
+        hit.disableMmproj = disMm
+        if (disMm) {
+          delete hit.mmproj
+        } else if (Object.hasOwn(body, 'mmproj')) {
+          const mp = String(body.mmproj || '').trim()
+          if (mp) hit.mmproj = mp
+          else delete hit.mmproj
+        } else if (!hit.mmproj) {
+          delete hit.mmproj
+        }
+      }
+      if (body && Object.hasOwn(body, 'disableMtp')) {
+        const disMtp = body.disableMtp === true
+        hit.disableMtp = disMtp
+        if (disMtp) {
+          delete hit.mtp
+        } else if (Object.hasOwn(body, 'mtp')) {
+          const mtpPath = String(body.mtp || '').trim()
+          if (mtpPath) hit.mtp = mtpPath
+          else delete hit.mtp
+        } else if (!hit.mtp) {
+          delete hit.mtp
+        }
+      }
+
       saveConfig(c, { replace: true })
       invalidateRuntimeCache()
+      const savedSlot = (cfg().slots || []).find((s) => s && s.id === id) || hit
       /**
        * 参数只在**下次 spawn** 时生效。已在跑的进程继续用旧参数，
        * 所以这里主动回收该槽位（与 renameSlot 一致），否则用户会以为「改了没反应」。
@@ -2756,6 +4926,8 @@ export function apply(ctx, config = {}) {
       const parts = []
       if (presetSaved && Object.keys(presetSaved).length) parts.push('参数 ' + Object.keys(presetSaved).length + ' 项')
       if (savedExtraArgs.length) parts.push('命令行 ' + savedExtraArgs.length + ' 项')
+      if (body && Object.hasOwn(body, 'disableMmproj')) parts.push('mmproj ' + (savedSlot.disableMmproj ? '关闭' : '开启'))
+      if (body && Object.hasOwn(body, 'disableMtp')) parts.push('MTP ' + (savedSlot.disableMtp ? '关闭' : '开启'))
       log(`槽位 ${id} 启动参数已更新${parts.length ? '：' + parts.join('，') : '（已清空）'}`)
       return {
         ok: true, id,
@@ -2763,10 +4935,271 @@ export function apply(ctx, config = {}) {
         ignored,
         preset: presetSaved || {},
         presetRejected,
+        disableMmproj: savedSlot.disableMmproj === true,
+        disableMtp: savedSlot.disableMtp === true,
+        mmproj: savedSlot.mmproj || '',
+        mtp: savedSlot.mtp || '',
         killed: !!(killResult && killResult.killed),
         reason: (killResult && killResult.reason) || '',
         shared: Array.isArray(killResult && killResult.shared) ? killResult.shared.slice() : [],
       }
+    },
+    autoTuneStatus: async () => ({ ok: true, autoTune: autoTuneSnapshot() }),
+    startAutoTune: async (body) => {
+      const id = String((body && body.id) || '').trim()
+      if (!id) throw new ApiError(400, '请指定要寻优的槽位 id')
+      const hit = (cfg().slots || []).find((s) => s && s.id === id)
+      if (!hit) throw new ApiError(404, `没有这个槽位：${id}`)
+      if (autoTuneJob.state === 'running') throw new ApiError(409, '已有自动寻优任务正在运行，请等待完成或先取消')
+      const b = String(hit.backend || '')
+      const isSt = isStrataBackend(b)
+      const isLl = b.startsWith('llamacpp')
+      if (!isSt && !isLl) throw new ApiError(400, `当前框架（${b || '未知'}）暂不支持自动参数寻优`)
+      const scriptRel = isSt ? './scripts/auto-tune-strata.mjs' : './scripts/auto-tune.mjs'
+      const scriptPath = fileURLToPath(new URL(scriptRel, import.meta.url))
+      if (!fs.existsSync(scriptPath)) throw new ApiError(500, `找不到自动寻优脚本：${scriptPath}`)
+      try { if (sup && typeof sup.killAll === 'function') sup.killAll() } catch { /* ignore */ }
+      autoTuneJob = {
+        state: 'running',
+        slotId: id,
+        backend: b,
+        script: isSt ? 'auto-tune-strata.mjs' : 'auto-tune.mjs',
+        startedAt: Date.now(),
+        finishedAt: 0,
+        line: '正在启动寻优脚本…',
+        lines: [],
+        error: '',
+      }
+      const pushLine = (raw) => {
+        const txt = String(raw || '').trim()
+        if (!txt) return
+        autoTuneJob.line = txt
+        autoTuneJob.lines.push(txt)
+        if (autoTuneJob.lines.length > 40) autoTuneJob.lines.splice(0, autoTuneJob.lines.length - 40)
+      }
+      const args = [scriptPath, '--slot', id, '--config', configFile, '--apply']
+      const nodeExe = resolveNodeExe() || process.execPath
+      const child = spawn(nodeExe, args, {
+        windowsHide: true,
+        stdio: ['ignore', 'pipe', 'pipe'],
+        env: { ...process.env, ELECTRON_RUN_AS_NODE: '1' },
+      })
+      autoTuneProc = child
+      if (child.pid && sup && sup.job && typeof sup.job.assign === 'function') {
+        try { sup.job.assign(child.pid) } catch { /* ignore */ }
+      }
+      const onChunk = (buf) => {
+        String(buf || '').split(/\r?\n/).forEach(pushLine)
+      }
+      if (child.stdout) child.stdout.on('data', onChunk)
+      if (child.stderr) child.stderr.on('data', onChunk)
+      child.on('error', (err) => {
+        if (autoTuneProc === child) autoTuneProc = null
+        if (autoTuneJob.state === 'running') {
+          autoTuneJob.state = 'failed'
+          autoTuneJob.error = String((err && err.message) || err)
+          autoTuneJob.finishedAt = Date.now()
+        }
+      })
+      child.on('close', (code) => {
+        if (autoTuneProc === child) autoTuneProc = null
+        if (autoTuneJob.state === 'cancelled') {
+          autoTuneJob.finishedAt = Date.now()
+          return
+        }
+        if (code === 0) {
+          try { store.load() } catch { /* ignore */ }
+          try { applyRuntimeConfig() } catch { /* ignore */ }
+          invalidateRuntimeCache()
+          autoTuneJob.state = 'done'
+          autoTuneJob.finishedAt = Date.now()
+          if (!autoTuneJob.line || autoTuneJob.line === '正在启动寻优脚本…') autoTuneJob.line = '寻优完成，最优参数已写入配置'
+          log(`槽位 ${id} 自动参数寻优完成（${autoTuneJob.script}）`)
+        } else {
+          autoTuneJob.state = 'failed'
+          autoTuneJob.finishedAt = Date.now()
+          autoTuneJob.error = autoTuneJob.line || `寻优脚本退出码 ${code}`
+          log(`槽位 ${id} 自动参数寻优失败：${autoTuneJob.error}`)
+        }
+      })
+      return { ok: true, started: true, autoTune: autoTuneSnapshot() }
+    },
+    cancelAutoTune: async () => {
+      if (autoTuneJob.state === 'running') {
+        autoTuneJob.state = 'cancelled'
+        autoTuneJob.line = '已取消寻优'
+        autoTuneJob.finishedAt = Date.now()
+      }
+      if (autoTuneProc) {
+        killAutoTuneTree(autoTuneProc)
+        autoTuneProc = null
+      }
+      return { ok: true, autoTune: autoTuneSnapshot() }
+    },
+    ttsStatus: async () => ({ ok: true, tts: ttsService.status() }),
+    ttsInstall: async () => ({ ok: true, ...(ttsService.installRuntime()), tts: ttsService.status() }),
+    ttsStop: async () => {
+      const r = await ttsService.stop()
+      return { ok: true, ...r, tts: ttsService.status() }
+    },
+    ttsOpenDir: async () => {
+      const dir = ttsService.modelsDir()
+      if (!dir) throw new ApiError(400, '尚未配置数据目录 dataRoot')
+      const r = openInExplorer(dir, false, { createDir: true })
+      if (!r.ok) throw new ApiError(400, r.error || '打开 TTS 目录失败')
+      return { ok: true, dir: r.dir || dir, tts: ttsService.status() }
+    },
+    schedulerStatus: async () => ({ ok: true, scheduler: omniRuntime.snapshot() }),
+    schedulerEvict: async (body) => {
+      const r = await leaseMgr.evictAll({ exceptId: body && body.exceptId ? String(body.exceptId) : '' })
+      omniRuntime.resetBreaker()
+      return { ok: true, ...r, scheduler: omniRuntime.snapshot() }
+    },
+    schedulerBreakerReset: async (body) => {
+      const id = String((body && body.driverId) || '').trim()
+      omniRuntime.resetBreaker(id)
+      return { ok: true, driverId: id || 'all', scheduler: omniRuntime.snapshot() }
+    },
+    omniRecommend: async (body) => omniAutopilot.recommend(body || {}),
+    omniPrepareAndStart: async (body) => omniAutopilot.prepareAndStart(body || {}),
+    omniPrepareStatus: async () => ({ ok: true, autopilot: omniAutopilot.status() }),
+    mediaStatus: async () => ({
+      ok: true,
+      media: {
+        ffmpeg: await mediaTools.detectFfmpeg(),
+        image: imageService.status(),
+        video: await videoService.status(),
+      },
+    }),
+    mediaImageTest: async (body) => {
+      const prompt = String((body && body.prompt) || 'Hearthcore 开放原子生图测试').trim()
+      const res = await imageService.generate({
+        prompt,
+        title: (body && body.title) || '原子接口测试成功',
+        subtitle: prompt,
+        badge: 'ATOMIC API · TEST',
+        size: (body && body.size) || '1280x720',
+      }, { priority: 'interactive' })
+      const first = res && res.data && res.data[0]
+      return { ok: true, backend: res.backend, mime: first ? first.mime : '', path: first ? first.path : '', previewLen: first && first.b64_json ? first.b64_json.length : 0 }
+    },
+    workflowsList: async () => ({ ok: true, workflows: workflowEngine.list() }),
+    workflowStart: async (body) => workflowEngine.start(body || {}),
+    workflowCancel: async (body) => workflowEngine.cancel(body && body.id),
+    workflowResume: async (body) => workflowEngine.resume(body && body.id),
+    workflowRetryShot: async (body) => workflowEngine.retryShot(body && body.id, body && body.shotIndex),
+    workflowUpdateShot: async (body) => workflowEngine.updateShot(body && body.id, body && body.shotIndex, (body && body.patch) || body || {}),
+    workflowAsset: async (_b, req, extra) => {
+      const q = (extra && extra.query) || new URLSearchParams()
+      const res = extra && extra.res
+      const id = String(q.get('id') || '').trim()
+      const rel = String(q.get('file') || '').trim()
+      if (!id || !rel) throw new ApiError(400, '缺少 id 或 file 参数')
+      if (/^[\\/]{2}/.test(rel) || path.isAbsolute(rel) || rel.split(/[\\/]/).includes('..')) {
+        throw new ApiError(403, '拒绝访问越界路径')
+      }
+      const proj = workflowEngine.get(id)
+      if (!proj || !proj.dir) throw new ApiError(404, '未找到工作流项目')
+      const baseDir = path.resolve(proj.dir)
+      const target = path.resolve(baseDir, rel)
+      if (!target.toLowerCase().startsWith(baseDir.toLowerCase() + path.sep)) {
+        throw new ApiError(403, '拒绝访问项目目录之外的文件')
+      }
+      if (!fs.existsSync(target) || !fs.statSync(target).isFile()) {
+        throw new ApiError(404, '文件不存在')
+      }
+      let realBase = baseDir
+      let realTarget = target
+      try {
+        realBase = fs.realpathSync(baseDir)
+        realTarget = fs.realpathSync(target)
+      } catch {
+        throw new ApiError(404, '文件不存在')
+      }
+      if (!realTarget.toLowerCase().startsWith(realBase.toLowerCase() + path.sep)) {
+        throw new ApiError(403, '拒绝访问项目目录之外的符号链接目标')
+      }
+      const ext = path.extname(realTarget).toLowerCase()
+      const MIME = {
+        '.png': 'image/png',
+        '.jpg': 'image/jpeg',
+        '.jpeg': 'image/jpeg',
+        '.webp': 'image/webp',
+        '.svg': 'image/svg+xml',
+        '.wav': 'audio/wav',
+        '.mp3': 'audio/mpeg',
+        '.mp4': 'video/mp4',
+        '.srt': 'text/plain; charset=utf-8',
+        '.html': 'text/html; charset=utf-8',
+      }
+      const mime = MIME[ext]
+      if (!mime) throw new ApiError(403, '不支持预览该文件类型')
+      const total = fs.statSync(realTarget).size
+      const range = String((req && req.headers && req.headers.range) || '')
+      if (res && typeof res.writeHead === 'function') {
+        const common = {
+          'content-type': mime,
+          'accept-ranges': 'bytes',
+          'x-content-type-options': 'nosniff',
+          'x-frame-options': 'SAMEORIGIN',
+          'referrer-policy': 'no-referrer',
+          'cache-control': 'no-store',
+          ...(ext === '.html' ? { 'content-security-policy': "sandbox allow-downloads; default-src 'none'; style-src 'unsafe-inline'; img-src 'self' data:;" } : {}),
+          ...(ext === '.svg' ? { 'content-security-policy': "sandbox; default-src 'none'; style-src 'unsafe-inline'; img-src data:;" } : {}),
+        }
+        const m = /^bytes=(\d*)-(\d*)$/.exec(range)
+        if (m && total > 0 && (m[1] !== '' || m[2] !== '')) {
+          let start
+          let end
+          if (m[1] === '') {
+            const suffixLen = Number(m[2])
+            if (!Number.isFinite(suffixLen) || suffixLen <= 0) {
+              res.writeHead(416, { ...common, 'content-range': `bytes */${total}` })
+              res.end()
+              return { __raw: true }
+            }
+            start = Math.max(0, total - suffixLen)
+            end = total - 1
+          } else {
+            start = Number(m[1])
+            end = m[2] !== '' ? Math.min(total - 1, Number(m[2])) : total - 1
+          }
+          if (!Number.isFinite(start) || !Number.isFinite(end) || start >= total || start > end) {
+            res.writeHead(416, { ...common, 'content-range': `bytes */${total}` })
+            res.end()
+            return { __raw: true }
+          }
+          res.writeHead(206, {
+            ...common,
+            'content-range': `bytes ${start}-${end}/${total}`,
+            'content-length': end - start + 1,
+          })
+          const rs = fs.createReadStream(realTarget, { start, end })
+          rs.on('error', () => { try { if (!res.destroyed) res.destroy() } catch { /* ignore */ } })
+          res.on('close', () => { if (!res.writableFinished && !rs.destroyed) rs.destroy() })
+          rs.pipe(res)
+          return { __raw: true }
+        }
+        res.writeHead(200, { ...common, 'content-length': total })
+        const rs = fs.createReadStream(realTarget)
+        rs.on('error', () => { try { if (!res.destroyed) res.destroy() } catch { /* ignore */ } })
+        res.on('close', () => { if (!res.writableFinished && !rs.destroyed) rs.destroy() })
+        rs.pipe(res)
+        return { __raw: true }
+      }
+      throw new ApiError(500, '响应流不可用')
+    },
+    workflowDelete: async (body) => workflowEngine.remove(body && body.id),
+    workflowPrune: async () => workflowEngine.pruneFinished(),
+    workflowOpenDir: async (body) => {
+      const proj = workflowEngine.get(body && body.id)
+      if (!proj || !proj.dir) throw new ApiError(404, '未找到工作流项目目录')
+      const wantOutput = !!(body && body.selectOutput === true && proj.outputPath && fs.existsSync(proj.outputPath))
+      const r = wantOutput
+        ? openInExplorer(proj.outputPath, true)
+        : openInExplorer(proj.dir, false)
+      if (!r.ok) throw new ApiError(404, r.error || '打开项目目录失败')
+      return { ok: true, dir: r.dir || proj.dir, file: r.file || proj.dir }
     },
     removeSlot: async (body) => {
       const id = String((body && body.id) || '').trim()
@@ -2904,8 +5337,9 @@ export function apply(ctx, config = {}) {
         if (backend.startsWith('llamacpp')) {
           const peers = (c.slots || []).filter((s) => s.enabled !== false && String(s.backend || '') === backend)
           // 本次改动生效后的常驻数：别的槽位已有的常驻 + 当前这个（要设成 ON）
-          const keepCount = peers.filter((s) => s.keepLoaded === true && s.id !== id).length + 1
-          const cap = Number(c.routerMaxModels) || Math.max(2, peers.length)
+          const peersByFam = (c.slots || []).filter((s) => slotFamilyOfBackend(s.backend) === slotFamilyOfBackend(backend) && s.enabled !== false)
+          const keepCount = peersByFam.filter((s) => s.keepLoaded === true && s.id !== id).length + 1
+          const cap = Number(c.routerMaxModels) || Math.max(2, peersByFam.length)
           if (keepCount > cap) {
             throw new ApiError(409, '当前框架最多同时驻留 ' + cap + ' 个模型（routerMaxModels），已经设了 ' + (keepCount - 1) + ' 个常驻；再设这个会在容量压力下被 LRU 卸载，请先调大 routerMaxModels 或取消别的常驻。')
           }
@@ -3002,13 +5436,40 @@ export function apply(ctx, config = {}) {
     cancelOgaSetup: async () => ({ ok: true, ...ogaSetup.cancel() }),
     hybridConfig: async () => { throw new ApiError(410, '请求级混合已退役，请配置 OGA 环境后通过推理框架选择 AMD 混合') },
     hybridBench: async () => { throw new ApiError(410, '旧双模型基准已退役；OGA 性能须使用同一 hybrid ONNX 模型实测') },
-    updates: async () => ({ ok: true, ...updater.state(), strata: strataLatestSnapshot() }),
+    updates: async () => ({ ok: true, ...updater.state(), strata: strataLatestSnapshot(), sd: sdLatestSnapshot(), tts: ttsLatestSnapshot() }),
     checkUpdates: async () => {
+      const allHub = probeAllHubFrameworks(cfg().dataRoot)
+      const installedHubIds = Object.keys(allHub).filter((id) => allHub[id] && allHub[id].available)
+      const hubChecks = installedHubIds.map((id) => fetchHubLatest(id, { mirror: cfg().updateMirror || '', timeoutMs: 15000 })
+        .then((res) => {
+          const cur = (allHub[id] && allHub[id].version) || ''
+          const latest = res && res.ok ? String(res.latest || '') : ''
+          hubLatestCache.set(id, {
+            id,
+            installed: true,
+            current: cur,
+            latest,
+            available: Boolean(latest && cur && isNewerRuntimeVersion(latest, cur)),
+            checked: Boolean(res && res.ok),
+            checkedAt: Date.now(),
+            error: res && res.ok ? '' : String((res && res.error) || '无法检查最新版本'),
+          })
+        }).catch(() => {}))
       const [updates] = await Promise.all([
         updater.check(true),
         strataUpdateAvailability(true).catch(() => null),
+        sdUpdateAvailability(true).catch(() => null),
+        ttsUpdateAvailability(true).catch(() => null),
+        ...hubChecks,
       ])
-      return { ok: true, ...updates, strata: strataLatestSnapshot() }
+      return {
+        ok: true,
+        ...updates,
+        strata: strataLatestSnapshot(),
+        sd: sdLatestSnapshot(),
+        tts: ttsLatestSnapshot(),
+        hubLatest: Object.fromEntries(hubLatestCache.entries()),
+      }
     },
     // 1.9.71：**立即返回**，下载/校验/解压在后台跑（见 framework-update 的 installAsync 注释）。
     // 前端拿到 `started:true` 后照常走 refresh() + 3 秒轮询，进度从 state.updates.progress 读。
@@ -3019,8 +5480,9 @@ export function apply(ctx, config = {}) {
        * 正在运行的 exe 所在目录。所以下载开始前先把推理停掉 —— 这也是用户语义上
        * 会接受的事（更新运行时本来就得重启推理）。失败不影响安装流程。
        */
+      const res = updater.installAsync(String((body && body.id) || ''), body || {})
       try { if (sup && typeof sup.killAll === 'function') sup.killAll() } catch { /* ignore */ }
-      return { ok: true, ...updater.installAsync(String((body && body.id) || ''), body || {}) }
+      return { ok: true, ...res }
     },
     startupArgs: async () => ({ ok: true, ...startupArgsSummary() }),
     reloadStartupArgs: async () => {
@@ -3036,7 +5498,7 @@ export function apply(ctx, config = {}) {
       const n = Number(extra && extra.query && extra.query.get('tail')) || 200
       return { ok: true, file: log.file(), lines: log.lines(n) }
     },
-    openLogs: async () => openInExplorer(log.file(), true),
+    openLogs: async () => openInExplorer(log.file(), true, { fallbackDir: true }),
     diagnostics: async () => ({
       ok: true,
       pluginVersion: version,
@@ -3044,6 +5506,31 @@ export function apply(ctx, config = {}) {
       dataRoot: cfg().dataRoot,
       logFile: log.file(),
       logSize: log.size(),
+      bootLog: (() => {
+        try {
+          const bf = path.join(path.dirname(configFile), 'dsh-npu-boot.log')
+          if (!fs.existsSync(bf)) return { file: bf, lines: [] }
+          const st = fs.statSync(bf)
+          const maxBytes = 65536
+          let text = ''
+          if (st.size <= maxBytes) {
+            text = fs.readFileSync(bf, 'utf8')
+          } else {
+            const fd = fs.openSync(bf, 'r')
+            try {
+              const buf = Buffer.alloc(maxBytes)
+              const bytesRead = fs.readSync(fd, buf, 0, maxBytes, st.size - maxBytes)
+              text = buf.subarray(0, bytesRead).toString('utf8')
+            } finally {
+              fs.closeSync(fd)
+            }
+          }
+          const lines = text.split(/\r?\n/).filter(Boolean).slice(-30)
+          return { file: bf, lines }
+        } catch {
+          return { file: '', lines: [] }
+        }
+      })(),
       ports: {
         front: (() => { try { return Number(new URL(sup.frontURL).port) } catch { return null } })(),
         slots: sup.status().slots.map((s) => ({ id: s.id, port: s.port, pid: s.pid })),
@@ -3052,7 +5539,7 @@ export function apply(ctx, config = {}) {
       hybrid: hybrid ? hybrid.status() : null,
       // 1.3.3：鉴权决策可见化（排查"局域网 403"时一眼看出是否真的放开了免 token）
       auth: {
-        lanOpen: String(cfg().bindHost || '127.0.0.1') !== '127.0.0.1',
+        lanOpen: !isLoopbackBindHost(cfg().bindHost),
         bindHost: cfg().bindHost || '127.0.0.1',
         lanNoAuth: cfg().lanNoAuth === true,
         allowLanNoToken: (sup && sup.opts && sup.opts.allowLanNoToken === true) || false,
@@ -3067,9 +5554,9 @@ export function apply(ctx, config = {}) {
       const found = await deepFindFlmExe({ timeoutMs: 8000, maxDirs: 4000 })
       if (!found) {
         // 1.9.15：找不到 flm.exe 时，**顺手清掉配置里指向不存在文件的旧路径**。
-        // 对端真实案例：`exePath = E:\Bonsai2-Lab\fastflowlm\flm.exe`（早已不存在），
+        // 对端真实案例：`exePath = <oldFlmDir>\flm.exe`（早已不存在），
         // 面板「推理运行时」就一直在「未安装」下面挂着这个失效路径，用户看到就懵：
-        // 「为什么会有 E:\Bonsai2-Lab\fastflowlm\flm.exe 这个路径？」
+        // 「为什么会有 <oldFlmDir>\flm.exe 这个路径？」
         // 清掉后界面不再显示假信息；用户真装了 FLM 再探测一次就会写回。
         const c = cfg()
         const dead = [c.flmExe, c.exePath].filter((p) => p && !isFile(p))
@@ -3086,27 +5573,43 @@ export function apply(ctx, config = {}) {
       return { ok: true, exePath: found, flmExe: found }
     },
     migrateFlm: async () => {
-      const r = await svc.migrateFlmDir((got, total) => { svc.download = { file: 'flm-migrate', got, total, state: 'running' } })
-      svc.download = null
+      let r
+      try {
+        r = await svc.migrateFlmDir((got, total) => { svc.download = { file: 'flm-migrate', got, total, state: 'running' } })
+      } finally {
+        svc.download = null
+      }
       invalidateRuntimeCache()
       return { ok: true, ...(r || {}) }
     },
     mods: async () => ({ ok: true, dir: svc.modsDir(), models: svc.listModels() }),
     downloadModsModel: async (body) => {
-      const r = await svc.downloadModel(body || {})
+      const r = await svc.downloadModel(withDownloadDefaults(body || {}))
       invalidateRuntimeCache()
       return { ok: true, ...(r || {}) }
     },
     openMods: async () => { svc.openModelsDir('llamacpp'); return { ok: true, dir: svc.modsDir() } },
     removeRuntime: async (body) => {
       const id = String((body && (body.id || body.backend)) || 'llamacpp-vulkan')
+      try {
+        if (sup && typeof sup.killAll === 'function' && selectedBackend(cfg()) === id) sup.killAll()
+      } catch { /* ignore */ }
       const r = await svc.removeAddon(id)
+      if (svc.download && svc.download.runtime === id) svc.download = null
       invalidateRuntimeCache()
       // 1.9.0：卸载后必须把配置里指向已删目录的那条路径清掉，否则面板继续显示「已安装」
       // （inference.snapshot 的 installed 判定读 runtimePaths，不读磁盘）；FLM 的 exe 在用户目录里，不动。
       try {
-        if (id !== 'flm' && cfg().runtimePaths && cfg().runtimePaths[id]) {
-          await inference.configure({ runtimePaths: { [id]: '' } })
+        const cur = cfg()
+        const patchObj = {}
+        if (id !== 'flm' && cur.runtimePaths && cur.runtimePaths[id]) {
+          patchObj.runtimePaths = { [id]: '' }
+        }
+        if (cur.deviceBinding && cur.deviceBinding[id]) {
+          patchObj.deviceBinding = { [id]: '' }
+        }
+        if (Object.keys(patchObj).length) {
+          await inference.configure(patchObj)
         }
       } catch (e) {
         log(`卸载后回写配置失败（目录已删除）：${(e && e.message) || e}`)
@@ -3119,11 +5622,20 @@ export function apply(ctx, config = {}) {
     },
   }
 
+  const CONFIRM_ROUTES = [
+    'runtime/remove', 'flm/migrate', 'model/delete', 'mods/tidy',
+    'strata/install', 'strata/install-variant', 'strata/remove',
+    'tts/remove', 'oga/remove', 'hub/remove', 'sd/remove',
+    'workflow/delete', 'workflow/prune', 'slot/evict', 'slots/evict',
+    'startup-args/reset', 'updates/check', 'oga/setup/start',
+    'boot/enable', 'boot/disable',
+  ]
+
   const policy = createRequestPolicy({
     getOrigin: () => panelOrigin(),
     getToken: () => cfg().apiToken || '',
     getRevision: () => (typeof store.revision === 'function' ? store.revision() : ''),
-    confirmRoutes: ['runtime/remove', 'flm/migrate', 'model/delete', 'slot/evict', 'startup-args/reset', 'updates/check', 'oga/setup/start'],
+    confirmRoutes: CONFIRM_ROUTES,
     log,
   })
 
@@ -3131,7 +5643,7 @@ export function apply(ctx, config = {}) {
     ...handlers,
     // 审计 P0-A/HC-01：同源/CSRF 由插件自己校验（宿主 webServer 不提供认证/来源策略）
     policy,
-    requireConfirm: ['runtime/remove', 'flm/migrate', 'model/delete', 'mods/tidy', 'strata/install', 'strata/install-variant', 'slot/evict', 'startup-args/reset', 'updates/check', 'oga/setup/start'],
+    requireConfirm: CONFIRM_ROUTES,
     getRevision: () => (typeof store.revision === 'function' ? store.revision() : ''),
     securityHeaders: true,
   })
@@ -3158,14 +5670,20 @@ export function apply(ctx, config = {}) {
           if (!appliedNet) appliedNet = { bindHost: wantBind, frontPort: wantPort }
           else if (appliedNet.bindHost !== wantBind || appliedNet.frontPort !== wantPort) {
             appliedNet = { bindHost: wantBind, frontPort: wantPort }
+            // bootHost 的面板 API 也跑在这个监听上：立刻 rebind 会 closeAllConnections()，
+            // 把 saveConfig 的响应连同请求一起掐断（socket hang up）。先让响应写回，再换监听。
             Promise.resolve()
+              .then(() => new Promise((r) => setTimeout(r, bootHost ? 300 : 0)))
               .then(() => sup.rebind({ bindHost: wantBind, frontPort: wantPort }))
               .then((url) => {
                 log(`监听已即时切换：${url}`)
                 writeRuntimeFile()
                 try { probe && probe.invalidate && probe.invalidate() } catch { /* ignore */ }
               })
-              .catch((e) => log(`监听切换失败（已回退旧监听；若面板仍显示旧地址可重启 DSH）：${(e && e.message) || e}`))
+              .catch((e) => {
+                appliedNet = { bindHost: String(sup.opts.bindHost || '127.0.0.1'), frontPort: Number(sup.opts.frontPort) || 0 }
+                log(`监听切换失败（已回退旧监听；若面板仍显示旧地址可重启 DSH）：${(e && e.message) || e}`)
+              })
           }
         }
       }
@@ -3184,33 +5702,94 @@ export function apply(ctx, config = {}) {
     } finally { applyingRuntime = false }
   }
 
-  function openInExplorer(file, select) {
+  function openInExplorer(file, select = false, opts = {}) {
     try {
       if (!file) throw new Error('没有文件路径')
-      const target = path.resolve(String(file))
       // 审计 PA-06：路径来自配置时不得是 UNC（\\host\share）或越出数据根，
       // 否则 existsSync/mkdirSync/explorer 会发起 SMB 连接导致 NetNTLM 外泄。
       if (/^[\\/]{2}/.test(String(file))) throw new Error('拒绝 UNC 路径（可能泄露凭据）')
-      const roots = [cfg().dataRoot, path.dirname(configFile)].filter(Boolean).map((r) => path.resolve(r) + path.sep)
-      const inside = roots.some((r) => target.toLowerCase().startsWith(r.toLowerCase()))
+      let target = path.resolve(String(file))
+      let doSelect = !!select
+      const roots = [
+        cfg().dataRoot,
+        path.dirname(configFile),
+        workflowEngine && typeof workflowEngine.projectsRoot === 'function' ? workflowEngine.projectsRoot() : '',
+      ].filter(Boolean).map((r) => path.resolve(r))
+      const inside = roots.some((r) => {
+        const rl = r.toLowerCase()
+        const tl = target.toLowerCase()
+        return tl === rl || tl.startsWith(rl + path.sep)
+      })
       if (!inside) throw new Error('路径不在数据根/配置目录内，拒绝打开')
-      if (!fs.existsSync(target)) fs.mkdirSync(path.dirname(target), { recursive: true })
+      if (!doSelect && opts.createDir === true && !fs.existsSync(target)) {
+        fs.mkdirSync(target, { recursive: true })
+      }
       // 1.9.11：原来只建了父目录，文件本身不存在；而 `explorer.exe /select,<不存在的文件>`
       // 在 Windows 上是**静默失败**（不跳窗、不报错），用户点「打开参数文件」就是"没反应"。
-      // 参数文件属于本插件自己生成的文件，打开前先按默认模板补齐即可（幂等）。
-      if (path.basename(target) === 'startup-args.json' && !fs.existsSync(target)) {
+      if (doSelect && path.basename(target) === 'startup-args.json' && !fs.existsSync(target)) {
+        fs.mkdirSync(path.dirname(target), { recursive: true })
         ensureStartupArgsFile(cfg().dataRoot)
       }
-      // 补齐后仍不存在：不要假装打开了，如实报错让面板能提示
-      if (!fs.existsSync(target)) return { ok: false, error: '文件不存在：' + target }
-      spawn('explorer.exe', [select ? '/select,' + target : target], { detached: true, stdio: 'ignore', windowsHide: true }).unref()
-      return { ok: true, file: target }
+      if (doSelect && !fs.existsSync(target) && opts.fallbackDir === true) {
+        target = path.dirname(target)
+        doSelect = false
+        if (!fs.existsSync(target)) fs.mkdirSync(target, { recursive: true })
+      }
+      if (!fs.existsSync(target)) return { ok: false, error: '路径不存在：' + target }
+      if (process.platform === 'win32') {
+        const child = doSelect
+          ? spawn('explorer.exe', ['/select,"' + target + '"'], { detached: true, stdio: 'ignore', windowsHide: false, windowsVerbatimArguments: true })
+          : spawn('explorer.exe', [target], { detached: true, stdio: 'ignore', windowsHide: false })
+        child.on('error', () => {})
+        child.unref()
+      }
+      return { ok: true, file: target, dir: doSelect ? path.dirname(target) : target }
     } catch (e) {
       return { ok: false, error: String((e && e.message) || e) }
     }
   }
 
   async function startAll() {
+    // 开机自启服务已经在此端口运行时：DSH 只代理面板/Provider，不另起一份引擎；
+    // 并且 stopAll 不会关闭 boot-daemon，所以 DSH 退出后服务继续存活。
+    // 不论 bootAutostart 当前是否为 true 都探测：用户关闭自启动后，已运行的 boot-daemon 仍会
+    // 服务到注销/重启；这时重开 DSH 若只看开关就会另起本地 supervisor，抢端口变成两份服务。
+    if (!bootHost) {
+      const port = Number(cfg().frontPort) || 0
+      if (port > 0) {
+        // 开机自启已开启但服务可能还在启动（刚开机/刚由 DSH 退出交接）：最多等 6 秒；
+        // 未开启时只试一次，不在每次正常启动时白等。
+        const deadline = Date.now() + (cfg().bootAutostart === true ? 6000 : 0)
+        const { urlHost } = bootTargetHost(cfg())
+        for (;;) {
+          try {
+            const resp = await fetch(`http://${urlHost}:${port}/npu/boot/info`, {
+              headers: bootAuthHeaders(),
+              signal: AbortSignal.timeout(800),
+            })
+            if (resp.ok) {
+              const info = await resp.json()
+              if (info && info.bootHost === true && path.resolve(String(info.configFile || '')).toLowerCase() === path.resolve(configFile).toLowerCase()) {
+                bootExternal = true
+                log(`检测到开机自启服务（pid ${info.pid || '?'}）：DSH 只代理面板并接入该模型入口，不启动本地引擎，也不会随 DSH 退出停止它。`)
+                applyRuntimeConfig()
+                refreshBootRemoteState().catch(() => {})
+                if (bootRemoteTimer) clearInterval(bootRemoteTimer)
+                bootRemoteTimer = setInterval(() => { refreshBootRemoteState().catch(() => {}) }, 2000)
+                bootRemoteTimer.unref?.()
+                return sup.frontURL
+              }
+            }
+            // 端口有 HTTP 响应但不是可接管的 boot 服务（另一实例/别的程序）：不再等，按本地模式继续。
+            break
+          } catch { /* 尚未监听，稍后重试 */ }
+          if (Date.now() >= deadline) break
+          await new Promise((r) => setTimeout(r, 200))
+          if (stopped) return ''
+        }
+      }
+    }
+    if (stopped) return ''
     ensureStartupArgsFile(cfg().dataRoot)
     clearRuntimeFile()
     // 1.9.14：后台预取核显显存（dxdiag 一次实测 19 秒）。
@@ -3218,6 +5797,8 @@ export function apply(ctx, config = {}) {
     // 拿到后会写 <dataRoot>/.cache/dxdiag-vram.json，下次探测就有准确容量。
     try { warmDxdiagVram({ cacheDir: cfg().dataRoot }) } catch { /* 预热失败不影响启动 */ }
     await sup.start() // A failed bind must not be logged as a ready service.
+    if (stopped) { try { await sup.dispose() } catch { /* ignore */ } return '' }
+    appliedNet = { bindHost: String(cfg().bindHost || '127.0.0.1'), frontPort: Number(cfg().frontPort) || 0 }
     writeRuntimeFile()
     /**
      * 1.9.78：清理上一次插件**被强杀**时留下的 Strata 服务。
@@ -3234,7 +5815,7 @@ export function apply(ctx, config = {}) {
     // 审计 DEP-02/P0-C：绑定到非 loopback 却没有强 token 时，启动即告警（health 也会 fail）
     {
       const c = cfg()
-      const lanOpen = String(c.bindHost || '127.0.0.1') !== '127.0.0.1'
+      const lanOpen = !isLoopbackBindHost(c.bindHost)
       const weak = !c.apiToken || String(c.apiToken).length < 16
       if (lanOpen && weak) {
         log(`⚠ 安全告警：bindHost=${c.bindHost} 对局域网开放，但 apiToken ${c.apiToken ? '过弱（<16 字符）' : '未设置'}；非本机请求会被拒绝，建议设 ≥16 字符随机 Token 或改回 127.0.0.1`)
@@ -3244,6 +5825,7 @@ export function apply(ctx, config = {}) {
     }
     // 修 A5/A6：模型清单在启动后异步取一次（供 normalize 标 stale），不在构造期同步扫盘
     try { const m = await modelsSnapshot(); store.models = m; store.set({}) } catch { /* ignore */ }
+    if (stopped) return ''
     applyRuntimeConfig()
     // 后台补环境：找不到 flm.exe 时有界扫盘（不阻塞启动）
     if (!isFile(cfg().flmExe) && !isFile(cfg().exePath) && patch.disableAutoDetect === false) {
@@ -3256,29 +5838,44 @@ export function apply(ctx, config = {}) {
       }, 1200)
     }
     /**
-     * 1.9.17：框架更新检查改为**只在启动时检查一次**（用户明确要求
-     * 「框架更新应该改为启动时检查一次更新，而不是一直自动检查更新」）。
-     *
-     * 原实现就是这个语义（启动 3 秒后 check 一次），但存在两个让人感觉"一直在检查"的问题：
-     *   1. 每次 DSH 重启都会联网，用户频繁重启时体感就是"老在检查"；
-     *   2. 检查结果没有时间戳，面板无法说明"这是什么时候查的"，用户以为在实时轮询。
-     *
-     * 现在：仍然只在启动时查一次（不再有任何定时器），但这个"一次"带节流——
-     * 距上次成功检查不足 AUTO_CHECK_MIN_GAP_MS（默认 6 小时）就跳过，
-     * 并在 result 里带上 checkedAt，让面板能显示"上次检查：<时间>"。
-     * 手动「检查更新」按钮不受节流影响（用户主动要求当然要立刻查）。
+     * 框架更新探测：DSH 启动后探测一次（不再因上次时间戳未满 6 小时跳过），
+     * 随后每 6 小时自动探测一次（受 updateCheck 开关控制，手动检查按钮始终可用）。
      */
-    if (cfg().updateCheck !== false) {
-      later(() => {
-        const AUTO_CHECK_MIN_GAP_MS = 6 * 60 * 60 * 1000
-        const last = Number(updater.lastCheckedAt && updater.lastCheckedAt()) || 0
-        if (last && Date.now() - last < AUTO_CHECK_MIN_GAP_MS) {
-          log(`跳过启动期运行时更新检查（上次 ${new Date(last).toLocaleString()}，未满 6 小时）`)
-          return
+    const AUTO_UPDATE_INTERVAL_MS = 6 * 60 * 60 * 1000
+    const runAutoUpdateCheck = (reason) => {
+      if (stopped || cfg().updateCheck === false) return
+      log(reason)
+      updater.check(true).catch(() => {})
+      strataUpdateAvailability(true).catch(() => {})
+      sdUpdateAvailability(true).catch(() => {})
+      ttsUpdateAvailability(true).catch(() => {})
+      try {
+        const allHub = probeAllHubFrameworks(cfg().dataRoot) || {}
+        for (const [id, fw] of Object.entries(allHub)) {
+          if (!fw || !fw.available) continue
+          fetchHubLatest(id, { fetchImpl: fetch, timeoutMs: 15000, mirror: cfg().updateMirror || '' })
+            .then((res) => {
+              const cur = fw.version || ''
+              const latest = res && res.ok ? String(res.latest || '') : ''
+              hubLatestCache.set(id, {
+                id,
+                installed: true,
+                current: cur,
+                latest,
+                available: Boolean(latest && cur && isNewerRuntimeVersion(latest, cur)),
+                checked: Boolean(res && res.ok),
+                checkedAt: Date.now(),
+                error: res && res.ok ? '' : String((res && res.error) || '无法检查最新版本'),
+              })
+            }).catch(() => {})
         }
-        updater.check(true).catch(() => {})
-        strataUpdateAvailability(true).catch(() => {})
-      }, 3000)
+      } catch { /* ignore */ }
+    }
+    if (autoUpdateTimer) { try { clearInterval(autoUpdateTimer) } catch { /* ignore */ } autoUpdateTimer = null }
+    if (cfg().updateCheck !== false) {
+      later(() => runAutoUpdateCheck('启动期运行时更新探测'), 3000)
+      autoUpdateTimer = setInterval(() => runAutoUpdateCheck('每 6 小时定时运行时更新探测'), AUTO_UPDATE_INTERVAL_MS)
+      autoUpdateTimer.unref?.()
     }
     {
       // 审计 DEP-02：frontURL 为"可连接地址"恒为 127.0.0.1，日志同时给出真实绑定，避免误导
@@ -3287,14 +5884,50 @@ export function apply(ctx, config = {}) {
       const bind = String(cfg().bindHost || '127.0.0.1')
       log(`就绪：代理 ${sup.frontURL}${bind !== '127.0.0.1' ? `（实际绑定 ${bind}:${port}，局域网可达）` : ''}`)
     }
+    // 开机自启动：按配置把所有已启用槽位（模型列表）真正加载一遍；失败不阻止其余槽位。
+    if (bootHost) {
+      const all = (inference && typeof inference.project === 'function') ? inference.project(cfg()) : activeSlots(cfg())
+      for (const slot of all) {
+        if (stopped) return ''
+        try {
+          // 开机自启动要的是“模型列表”真正进入加载，不只拉起 router；warm 会对未加载槽位发一条
+          // 最小请求触发加载（异步，状态随后变为 loading/loaded）。
+          await sup.ensure(slot.id, { internal: true, warm: true })
+          if (stopped) return ''
+          log(`开机自启动：已触发加载 ${slot.id}`)
+        } catch (e) {
+          log(`开机自启动：加载 ${slot.id} 失败（继续其余槽位）：${((e && e.message) || e)}`)
+        }
+      }
+    }
     return sup.frontURL
   }
 
+  function killAutoTuneTree(proc) {
+    if (!proc) return
+    try {
+      if (process.platform === 'win32' && proc.pid) {
+        const killer = spawn('taskkill', ['/PID', String(proc.pid), '/T', '/F'], { windowsHide: true, stdio: 'ignore' })
+        killer.on('error', () => { try { proc.kill() } catch { /* ignore */ } })
+        killer.unref?.()
+      } else {
+        proc.kill('SIGTERM')
+      }
+    } catch { /* ignore */ }
+  }
+
   function stopAll() {
-    if (stopped) return
+    if (stopped) return stopPromise || Promise.resolve()
     stopped = true
+    if (autoTuneProc) {
+      killAutoTuneTree(autoTuneProc)
+      autoTuneProc = null
+    }
     for (const t of timers) { try { clearTimeout(t) } catch { /* ignore */ } }
     timers.clear()
+    if (bootRemoteTimer) { try { clearInterval(bootRemoteTimer) } catch { /* ignore */ } bootRemoteTimer = null }
+    if (autoUpdateTimer) { try { clearInterval(autoUpdateTimer) } catch { /* ignore */ } autoUpdateTimer = null }
+    bootRemoteState = null
     try { hybrid && hybrid.dispose && hybrid.dispose() } catch { /* ignore */ }
     try { ogaSetup && ogaSetup.dispose && ogaSetup.dispose() } catch { /* ignore */ }
     try { providerMgr.dispose() } catch { /* ignore */ }
@@ -3302,20 +5935,56 @@ export function apply(ctx, config = {}) {
      * 1.9.78：Strata 的服务是**后台常驻**的（strata runtime host），不在 DSH 的
      * Job Object 里、也不随 sup.dispose() 消失。不显式停掉，关了 DSH 引擎还在
      * 占显存，下次启动还会因为端口/preset 冲突起不来。
-     * 异步执行、不阻塞退出路径（stop 内部有 180s drain 语义）。
      */
-    try { strataSvc && strataSvc.stopAll().catch(() => {}) } catch { /* ignore */ }
-    try { sup && sup.dispose() } catch { /* ignore */ }
-    clearRuntimeFile()
+    const shutdownTasks = []
+    if (bootExternal) {
+      log('开机自启服务仍在运行：DSH 退出不停止该服务，也保留它的 runtime 端口文件')
+    } else {
+      try { workflowEngine && workflowEngine.dispose() } catch { /* ignore */ }
+      try { if (strataSvc && typeof strataSvc.stopAll === 'function') shutdownTasks.push(Promise.resolve(strataSvc.stopAll()).catch(() => {})) } catch { /* ignore */ }
+      try { if (ttsService && typeof ttsService.dispose === 'function') shutdownTasks.push(Promise.resolve(ttsService.dispose()).catch(() => {})) } catch { /* ignore */ }
+      try { if (sup && typeof sup.dispose === 'function') shutdownTasks.push(Promise.resolve(sup.dispose()).catch(() => {})) } catch { /* ignore */ }
+    }
+    // 已开启开机自启动：这次 DSH 退出不要把服务停掉。先拉起独立的 boot-daemon（它会等端口释放）；
+    // boot-daemon 自己持有模型 Job；如果这次只是插件重载，新插件会检测到 boot 服务并代理它。
+    if (!bootHost && !bootExternal && cfg().bootAutostart === true) {
+      try {
+        const nodePath = resolveNodeExe()
+        if (nodePath) {
+          const args = [BOOT_DAEMON_PATH, '--config', configFile]
+          const handoffKoffi = patch.koffiPath || resolveBootKoffiPath()
+          if (handoffKoffi) args.push('--koffi', handoffKoffi)
+          const child = spawn(nodePath, args, { detached: true, stdio: 'ignore', windowsHide: true, env: process.env })
+          child.on('error', () => {})
+          child.unref()
+          log('开机自启动已开启：本地服务退出后由 boot-daemon 在端口释放后接管')
+        } else {
+          log('开机自启动已开启，但找不到 node.exe，无法立即交接到 boot-daemon；下次登录仍由启动项尝试')
+        }
+      } catch (e) { log('开机自启交接启动失败：' + ((e && e.message) || e)) }
+    }
     try { if (typeof disposePanel === 'function') disposePanel() } catch { /* ignore */ }
     try { log('已停止，引擎与子进程已全部退出') } catch { /* ignore */ }
-    log.close?.()
+    stopPromise = (async () => {
+      if (shutdownTasks.length) {
+        await Promise.race([
+          Promise.allSettled(shutdownTasks),
+          new Promise((resolve) => {
+            const t = setTimeout(resolve, 3000)
+            t.unref?.()
+          }),
+        ])
+      }
+      if (!bootExternal) clearRuntimeFile()
+      log.close?.()
+    })()
+    return stopPromise
   }
 
   ctx.effect(() => {
     // 审计 HC-04：脱管 rejection 会被宿主当作致命错误（整机退出），这里必须兜住
     starting = startAll().catch((e) => { try { log(`启动失败：${(e && e.message) || e}`) } catch { /* ignore */ } })
-    return () => { try { starting && starting.catch(() => {}) } catch { /* ignore */ } stopAll() }
+    return () => { try { starting && starting.catch(() => {}) } catch { /* ignore */ } return stopAll() }
   })
 
   // 面板路由（DSH webServer），失败只记日志：/npu/* 兼容端点仍然可用
@@ -3328,7 +5997,7 @@ export function apply(ctx, config = {}) {
           webServerRef = server
           panelOrigin()
           disposePanel = scoped.effect(
-            () => server.register({ kind: 'prefix', path: PANEL_PREFIX, handler: (req, res) => panel.handler(req, res) }),
+            () => server.register({ kind: 'prefix', path: PANEL_PREFIX, handler: (req, res) => (bootExternal ? proxyBootPanel(req, res) : panel.handler(req, res)) }),
             'dsh-npu: panel route',
           )
           panelMounted = true
@@ -3357,7 +6026,7 @@ export function apply(ctx, config = {}) {
         async execute() {
           const snapshot = {
             config: publicConfig(cfg(), { configFile, providerModels: providerMgr.models(), version }),
-            status: sup.status(),
+            status: runtimeStatusNow(),
             hybrid: hybrid ? hybrid.status() : null,
           }
           return JSON.stringify(snapshot, null, 2)
@@ -3365,6 +6034,59 @@ export function apply(ctx, config = {}) {
       })
       tctx.effect(() => () => { try { if (typeof off === 'function') off() } catch { /* ignore */ } }, 'dsh-npu: npu_status')
       log('npu_status 工具已注册')
+
+      try {
+        const offWfRun = tools.register({
+          name: 'npu_workflow_run',
+          description: '通过一句话指令启动后台视频/图文阶段批处理工作流（自动调度 LLM 分镜、TTS 配音、生图、动态视频与 ffmpeg 合片，每镜释放显存租约礼让交互请求）。',
+          parameters: {
+            type: 'object',
+            properties: {
+              prompt: { type: 'string', description: '一句话创作主题或脚本指令' },
+              kind: { type: 'string', enum: ['video', 'graphic'], description: '产出类型：video（视频成片）或 graphic（图文卡片）' },
+              aspect: { type: 'string', enum: ['16:9', '9:16', '3:4', '1:1'], description: '画幅比例' },
+              shotCount: { type: 'number', description: '分镜/卡片数量（2–8）' },
+            },
+            required: ['prompt'],
+            additionalProperties: false,
+          },
+          output: {
+            schema: { type: 'string' },
+            render: (_args, value) => [{ type: 'text', text: String(value) }],
+          },
+          async execute(args) {
+            return JSON.stringify(workflowEngine.start(args || {}), null, 2)
+          },
+        })
+        const offWfStatus = tools.register({
+          name: 'npu_workflow_status',
+          description: '查询视频/图文工作流进度、产出路径与当前资源租约调度状态。',
+          parameters: {
+            type: 'object',
+            properties: {
+              id: { type: 'string', description: '可选项目 id；省略则返回全部最近项目与调度器快照' },
+            },
+            additionalProperties: false,
+          },
+          output: {
+            schema: { type: 'string' },
+            render: (_args, value) => [{ type: 'text', text: String(value) }],
+          },
+          async execute(args) {
+            if (args && args.id) {
+              return JSON.stringify({ project: workflowEngine.get(args.id), scheduler: omniRuntime.snapshot() }, null, 2)
+            }
+            return JSON.stringify({ workflows: workflowEngine.list(), scheduler: omniRuntime.snapshot() }, null, 2)
+          },
+        })
+        tctx.effect(() => () => {
+          try { if (typeof offWfRun === 'function') offWfRun() } catch { /* ignore */ }
+          try { if (typeof offWfStatus === 'function') offWfStatus() } catch { /* ignore */ }
+        }, 'dsh-npu: workflow tools')
+        log('npu_workflow_run / npu_workflow_status 工具已注册')
+      } catch (e) {
+        log(`workflow 工具注册失败：${(e && e.message) || e}`)
+      }
 
       /**
        * 1.9.61：agent 调度本机小模型的三件套（npu_roles / npu_run / npu_vision）。
@@ -3377,10 +6099,18 @@ export function apply(ctx, config = {}) {
         try {
           const defs = createAgentToolDefs({
             getConfig: () => cfg(),
-            getStatus: () => (sup && typeof sup.status === 'function' ? sup.status() : { slots: [] }),
-            getFrontUrl: () => (sup && sup.frontURL) || '',
+            getStatus: () => runtimeStatusNow(),
+            getFrontUrl: () => String((sup && sup.frontURLs && sup.frontURLs.loopback) || (sup && sup.frontURL) || ''),
+            fetchImpl: (url, init = {}) => {
+              const token = String((cfg() && cfg().apiToken) || '').trim()
+              const headers = new Headers(init.headers || {})
+              if (token && !headers.has('authorization')) {
+                headers.set('authorization', 'Bearer ' + token)
+              }
+              return fetch(url, { ...init, headers })
+            },
     // 审计 R2-07：agent 工具点火必须真实触发 router 的按需加载（ensure 默认只保证进程就绪）。
-    ensureSlot: (slotId) => sup.ensure(slotId, { warm: true }),
+            ensureSlot: (slotId) => (bootExternal ? ensureBootServiceSlot(slotId) : sup.ensure(slotId, { warm: true })),
             readImageFile: (filePath) => readImageAsDataUrl(filePath),
             log,
           })
@@ -3408,6 +6138,11 @@ export function apply(ctx, config = {}) {
    * 订阅方式与陪伴记忆插件一致（agent/created → agent.ctx.systemPrompt.section），
    * 拿不到 systemPrompt 服务时静默跳过——工具本身仍然可用。
    */
+  // 插件卸载时统一通过 OmniRuntime 收口全部子进程驱动（防孤儿进程常驻占显存）
+  ctx.effect(() => () => {
+    try { return omniRuntime.shutdownAll({ timeoutMs: 4000 }).catch(() => {}) } catch { return undefined }
+  })
+
   ctx.effect(() => {
     try {
       return ctx.on('agent/created', ({ agent } = {}) => {
@@ -3415,7 +6150,10 @@ export function apply(ctx, config = {}) {
           if (cfg().agentTools === false) return
           const sp = agent && agent.ctx && agent.ctx.systemPrompt
           if (!sp || typeof sp.section !== 'function') return
-          ctx.effect(() => sp.section({
+          const register = (agent.ctx && typeof agent.ctx.effect === 'function')
+            ? agent.ctx.effect.bind(agent.ctx)
+            : ctx.effect.bind(ctx)
+          register(() => sp.section({
             name: 'plugin:dsh-npu/agent-tools',
             order: 8200,
             text: buildSystemSection(),

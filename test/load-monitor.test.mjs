@@ -12,7 +12,7 @@
 import { test } from 'node:test'
 import assert from 'node:assert/strict'
 import {
-  parseNvidiaSmi, aggregateGpuCounters, createLoadMonitor, LOAD_CACHE_MS,
+  parseNvidiaSmi, parseNvidiaSmiAll, parseWindowsGpuSnapshots, aggregateGpuCounters, createLoadMonitor, LOAD_CACHE_MS,
 } from '../lib/load-monitor.mjs'
 
 /* ------------------------------------------------------------ 解析正确性 --- */
@@ -39,6 +39,71 @@ test('parseNvidiaSmi 对空/垃圾输入返回 null', () => {
   assert.equal(parseNvidiaSmi('   '), null)
   assert.equal(parseNvidiaSmi('garbage'), null)
   assert.equal(parseNvidiaSmi(undefined), null)
+})
+
+test('parseNvidiaSmiAll 解析多卡输出', () => {
+  const out = parseNvidiaSmiAll(
+    '0, Tesla T10, 0, 0, 15660, 16384, 61, 46.5\n1, NVIDIA GeForce RTX 4090, 82, 40, 12288, 24576, 67, 290.1'
+  )
+  assert.equal(out.length, 2)
+  assert.equal(out[0].nvIndex, 0)
+  assert.equal(out[0].vramPct, 95.6)
+  assert.equal(out[1].nvIndex, 1)
+  assert.equal(out[1].util, 82)
+  assert.equal(out[1].vramPct, 50)
+})
+
+test('parseWindowsGpuSnapshots 同时聚合多卡利用率与专用显存', () => {
+  const raw = JSON.stringify({
+    eng: [
+      { InstanceName: 'pid_100_luid_0x0_0xaaa_phys_0_eng_0_engtype_3d', CookedValue: 12.5 },
+      { InstanceName: 'pid_200_luid_0x0_0xaaa_phys_0_eng_0_engtype_3d', CookedValue: 7.5 },
+      { InstanceName: 'pid_300_luid_0x0_0xbbb_phys_0_eng_0_engtype_compute', CookedValue: 64.2 },
+    ],
+    mem: [
+      { InstanceName: 'luid_0x0_0xaaa_phys_0', CookedValue: 7 * 1024 * 1024 * 1024 },
+      { InstanceName: 'luid_0x0_0xbbb_phys_0', CookedValue: 0 },
+    ],
+  })
+  const list = parseWindowsGpuSnapshots(raw)
+  assert.equal(list.length, 2)
+  assert.equal(list[0].luid, '0x0_0xaaa')
+  assert.equal(list[0].util, 20)
+  assert.equal(list[0].vramUsedMB, 7168)
+  assert.equal(list[1].luid, '0x0_0xbbb')
+  assert.equal(list[1].util, 64.2)
+  assert.equal(list[1].vramUsedMB, 0)
+})
+
+test('双卡无 hw.index 时分配唯一 index/id，避免两张卡数据混进同一条曲线', async () => {
+  const m = createLoadMonitor({
+    execFile: makeExec((k) => {
+      if (k.includes('query-gpu=name')) return 'Tesla T10'
+      if (k.includes('utilization.gpu')) return '0, Tesla T10, 0, 0, 10, 16384, 44, 10.5'
+      if (k.includes('GPU Engine')) return JSON.stringify({
+        eng: [{ InstanceName: 'pid_1_luid_0x0_0xaaa_phys_0_eng_0_engtype_3d', CookedValue: 7.0 }],
+        mem: [{ InstanceName: 'luid_0x0_0xaaa_phys_0', CookedValue: 7000 * 1024 * 1024 }],
+      })
+      return ''
+    }),
+    log: () => {},
+  })
+  const r = await m.sample({
+    backend: 'strata-cuda',
+    running: true,
+    busy: 1,
+    gpus: [
+      { name: 'AMD Radeon RX 9070 XT', vendor: 'amd', vramMB: 16304 },
+      { name: 'NVIDIA Tesla T4', vendor: 'nvidia', vramMB: 16384 },
+    ],
+  })
+  assert.equal(r.gpus.length, 2)
+  assert.deepEqual(r.gpus.map((g) => g.index), [0, 1])
+  assert.deepEqual(r.gpus.map((g) => g.id), ['gpu-0', 'gpu-1'])
+  assert.equal(r.gpus[0].vendor, 'amd')
+  assert.equal(r.gpus[1].vendor, 'nvidia')
+  assert.equal(r.gpus[1].name, 'Tesla T10')
+  assert.equal(r.source, 'multi-gpu')
 })
 
 test('aggregateGpuCounters 同引擎多 pid 相加、多引擎取最忙', () => {

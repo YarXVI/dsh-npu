@@ -267,7 +267,8 @@ test('R2 #4 router 预热：ensure({warm:true}) 会对未加载槽位发一条�
     await sleep(50)
     assert.equal(hits.length, 1)
     const idx = fs.readFileSync(path.join(ROOT, 'index.js'), 'utf8')
-    assert.match(idx, /ensureSlot: \(slotId\) => sup\.ensure\(slotId, \{ warm: true \}\)/)
+    // 开机自启托管（bootExternal）时把点火转给 boot 服务的 HTTP warm；普通本地路径仍是 sup.ensure(warm:true)。
+    assert.match(idx, /ensureSlot: \(slotId\) => \(bootExternal \? ensureBootServiceSlot\(slotId\) : sup\.ensure\(slotId, \{ warm: true \}\)\)/)
     assert.match(idx, /sup\.ensure\(picked\.slot\.id, \{ warm: true \}\)/)
   } finally { await new Promise((r) => srv.close(r)) }
 })

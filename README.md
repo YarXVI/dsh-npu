@@ -1,25 +1,23 @@
 # 燧心 · Hearthcore（`dsh-npu`）
 
-> DeepSeek Harness 的本机推理插件。让 AMD NPU 与 GPU 上的本地模型**随 DSH 起退**：想用时点火，用完熄火，退出不留进程；面板、模型、框架、端口全部在一个插件里。
+> DeepSeek Harness 的本机推理插件。让 AMD NPU 与 GPU 上的本地模型**默认随 DSH 起退**：想用时点火，用完熄火，退出不留进程；面板、模型、框架、端口全部在一个插件里。也可以主动开启「开机自启动」——每次登录 Windows 按同一份配置文件启动推理后端和模型列表，生命周期不再依赖 DSH（默认关闭，需两次弹窗确认）。
 >
-> MIT · 无云、无遥测、无第三方窗口、无链式启动器。当前版本 **1.9.132**（「清晰界面」前端重设计；自检去重、Strata 思考透传、DSH PTC 原生 `<tool_call>` 桥接、模型库 / 运行时与宽屏卡片修复；完整记录见 [CHANGELOG.md](CHANGELOG.md)）。
+> MITNC（非商业开源协议） · 无云、无遥测、无第三方窗口、无链式启动器。当前版本 **0.1.0**（燧心 4.0 正式发布版：PRTS 工业化主题、五大页签统一工作台、全模态工坊 TTS/ASR/生图/生视频、资源租约调度器、ModelScope/hf-mirror 双镜像与断点续传、开机自启动与全面安全审查修复；完整记录见 [CHANGELOG.md](CHANGELOG.md)）。
 >
-> 🎬 产品介绍（100 秒，全中文配音）：[观看 / 下载 MP4](https://github.com/YarXVI/dsh-npu/releases/download/v1.9.132/dsh-npu-product-intro-100s_16x9.mp4) · [发布页与发布包](https://github.com/YarXVI/dsh-npu/releases/tag/v1.9.132) · [讲解脚本](https://github.com/YarXVI/dsh-npu/releases/download/v1.9.132/dsh-npu-product-intro-script.md)
+> 🎬 产品介绍（5 分 14 秒，真实 `client.js` UI 渲染，全中文配音，v0.1.0）：[观看 / 下载带字幕 MP4](https://github.com/YarXVI/dsh-npu/releases/download/v0.1.0/dsh-npu-0.1.0-product-intro_16x9_subbed.mp4) · [v0.1.0 发布页](https://github.com/YarXVI/dsh-npu/releases/tag/v0.1.0) · [讲解脚本与分镜](https://github.com/YarXVI/dsh-npu/releases/download/v0.1.0/dsh-npu-0.1.0-product-intro-script.md)
 
-## 发布包安装（1.9.132）
+## 发布包安装（0.1.0）
 
-发布压缩包是**干净的运行包**：只包含插件运行文件和说明（`package.json`、`index.js`、`client.js`、`mcp-server.mjs`、`cordis.patch.yml`、`lib/`、`locale/`、图标与文档），**不含** 测试、bench、docs 截图、开发脚本/工具、`*.bak` 备份、日志、配置或模型权重。
+发布压缩包是**干净的运行包**：只包含插件运行文件和说明（`package.json`、`index.js`、`client.js`、`mcp-server.mjs`、`cordis.patch.yml`、`lib/`、`locale/`、`scripts/auto-tune*.mjs`、图标与文档），**不含** 测试、bench、docs 截图、开发脚本/工具、`*.bak` 备份、日志、配置或模型权重。
 
-1. 解压 `dsh-npu-1.9.132.zip` 到固定目录（例如得到 `D:\DSHPlugins\dsh-npu`）。
+1. 解压 `dsh-npu-0.1.0.zip` 到固定目录（例如得到 `D:\DSHPlugins\dsh-npu`）。
 2. 安装到 DSH（二选一）：
    - 打开 DSH → 侧栏「插件」→ 添加插件 / 本地安装，本地 spec 填 `link:D:\DSHPlugins\dsh-npu`（填解压后 `dsh-npu` 目录的绝对路径，按你实际路径替换）；
    - 或在该 DSH profile 的命令行执行：`dsh plugin add link:D:\DSHPlugins\dsh-npu`。
-   - 若使用附带的标准 npm 发布包 `dsh-npu-1.9.132.tgz`，可直接把 `.tgz` 的绝对路径作为 spec 交给插件管理器或 `dsh plugin add`。
+   - 若使用附带的标准 npm 发布包 `dsh-npu-0.1.0.tgz`，可直接把 `.tgz` 的绝对路径作为 spec 交给插件管理器或 `dsh plugin add`。
 3. 按提示重启或刷新 DSH，在「插件」里确认「燧心 · 本地推理」已启用并打开面板。
 4. 首次安装会生成默认配置/示例槽位（用户目录下 `.dsh/dsh-npu.json`）；模型、运行时、FLM/Strata/OGA 环境不随包分发，请按本机实际路径在面板配置或下载。
 5. `koffi` 为可选依赖：DSH 安装自带的 `koffi` 会优先使用；缺失时其余功能可用，但 Job Object 进程回收不可用（面板自检会提示）。
-
-本版验收重点：Strata 思考内容是否进入会话（reasoning）；`ptc` 会话里本地 Qwen4 输出的原生 `<tool_call><function=web_search>…` 是否被自动桥接成 `run_code` 并真正执行；自检里局域网免 Token 只在「访问控制」显示一条安全提示、不再出现在「配置文件 · 自动修正」里；以及旧功能回归。
 
 **AMD OGA 混合（`amd-hybrid`）**：**真正的 AMD OGA / ONNX Runtime GenAI 混合**——同一个 hybrid ONNX 模型包，
 NPU 做 prefill、iGPU 做 decode，插件只负责把配套环境（Python + AMD Ryzen AI SDK + OGA wheel）探测清楚并托管引擎；
@@ -49,7 +47,7 @@ NPU 做 prefill、iGPU 做 decode，插件只负责把配套环境（Python + AM
 5. **面板骗人**：点「加载模型」只改了一个字段，其余元数据还是旧的。
 6. **NPU 与 GPU 只能二选一**：小模型 NPU 快但会翻车，大模型 GPU 强但耗电。
 
-燧心的做法：**一个入口、一个配置 schema、一张路由表、四种页签**；推理引擎归 DSH 的 Job Object 管；面板上每一个数字都来自真实探测（拿不到就显示「未知」，不猜）。
+燧心的做法：**一个入口、一个配置 schema、一张路由表、五大页签（概览、工坊、模型、设置、诊断）**；推理引擎归 DSH 的 Job Object 管；面板上每一个数字都来自真实探测（拿不到就显示「未知」，不猜）。
 
 ## 安装
 
@@ -121,7 +119,7 @@ dsh plugin add link:./plugins/dsh-npu
 
 ## 面板长什么样（清晰界面）
 
-四个一级页签分别回答四个问题：**概览 / 模型 / 设置 / 诊断**。只把当前任务需要的东西放在眼前，其余收进原位展开；
+五个一级页签分别回答五个问题：**概览 / 模型 / 工坊 / 设置 / 诊断**。只把当前任务需要的东西放在眼前，其余收进原位展开；
 没有底部命令栏，也没有顶栏那排英文指标缩写。
 
 - **概览**先回答「现在能不能用、下一步点什么」：一张服务主卡给出唯一的主动作
@@ -132,9 +130,10 @@ dsh plugin add link:./plugins/dsh-npu
   **运行框架与硬件**、**性能与遥测** 默认折叠：展开后才出现框架单选（选前确认）、GPU / NPU 与运行时清单、遥测曲线。
 - **模型**按「已配置 / 模型库 / 运行时」分区，一次只露出一组：已配置就是**模型调用表**（各框架的槽位折叠在底部，
   不在当前框架的槽位不会占主表）；模型库按当前框架切换（FLM / GGUF / Strata / OGA），支持下载 GGUF、删除、启动参数；
-  运行时负责安装 / 卸载与「安装其他版本」。**所有 llama.cpp 与 Strata 的更新入口统一收在「设置 → 更新与诊断 → 运行时更新」同一张卡里**：
+  运行时负责安装 / 卸载与「安装其他版本」。**所有 llama.cpp、Strata、ONNX TTS、stable-diffusion.cpp 与扩展框架的更新入口统一收在「模型 → 推理引擎与更新」同一区域**：
   点「更新 / 安装更新」后，卡片内就地显示阶段文字与真实进度条（有百分比用确定进度，否则用不伪造数值的不确定滑片）。模型页的「插件怎么接」默认折叠。
-- **设置**按「服务接入 / 性能与设备 / 运行环境 / 更新与诊断」分区；切换分区不会丢未保存草稿，
+- **工坊**整合本地 TTS / 原声克隆、ASR 语音转写、生图、生视频与自动化分镜工作流。
+- **设置**按「服务接入 / 显卡与设备 / 运行环境 / 开机自启动」分区；切换分区不会丢未保存草稿，
   每个分区只保留对应的保存按钮。
 - **诊断**顶部是自检与问题项（带就地修复/查看），原始诊断 JSON 与最近日志收进「运行详情」，默认折叠，展开时才读取。
 - **外观与可达性**：颜色、字号、圆角全部来自宿主 `--dsw-*` token，没有自己的主题开关，浅色 / 深色随 DSH 切换；
@@ -212,7 +211,7 @@ Qwen3.8-Flash-Next、Inkling-2-Mini、Hy4-Flash 等）准备的本地运行器�
 首次安装会弹窗选择后端版本（CUDA / HIP / SYCL，按本机硬件显示可用项），插件执行官方
 `install.ps1`，把它装进 `<dataRoot>\runtimes\Strata`（与 llama.cpp 并列）；
 带 `STRATA_NO_PATH=1`，不会往你的 PATH 里塞东西。运行时行负责「安装其他版本 / 重新探测」；
-Strata 的更新入口与 llama.cpp 一起收在「设置 → 更新与诊断 → 运行时更新」，确认有新版时才显示「安装更新」。
+Strata 的更新入口与 llama.cpp、ONNX TTS、stable-diffusion.cpp 一起收在「模型 → 推理引擎与更新」，确认有新版时才显示「安装更新」。
 llama.cpp 的三个变体（Vulkan / ROCm / CUDA）也合并成一行，首次安装同样弹窗选版本；
 已安装后「安装其他版本」可补齐其余变体，不会自动切换当前框架。
 
@@ -327,6 +326,8 @@ CUDA → `CUDA_VISIBLE_DEVICES`。注意设了可见设备后后端内部会重�
 
 `strata-*` 槽位的 `model` 是**绝对路径**（Strata 下载目录里的 `.strata` 文件或分片目录，也可以指向 `mods/` 里的文件），`args` 恒为空（插件不为它 spawn 进程）；模型级启动参数用面板「启动参数」：上下文长度/并行请求数/思考模式分别传给 `--context` / `--parallel` / `--thinking`，高级命令行会过滤插件托管项后追加给 `strata launch`。旧配置里的自动 `strata` 槽位在加载时迁移到具体变体（优先沿用已安装/已在用变体，兜底 `strata-cuda`）。`strataExe` 留空 = 自动探测 `%LOCALAPPDATA%\Strata\terminal\current`；`strataStartTimeoutSec` 是首次启动（要下引擎）的上限，默认 14400 秒。
 
+`think`：槽位**默认是否开启思考**。对 DSH（provider `npu-local`）而言，llama.cpp 家族槽位会在模型选择器里暴露「关闭思考 / 开启思考」两档（默认档跟随 `think`：`true` → 开启），adapter 把 DSH 的 `reasoningEffort` 映射为 `chat_template_kwargs.enable_thinking`；宿主生成会话标题时取最低档 `off`，题名不会去思考。`think: false` 时强制关闭且不暴露档位；`strata-*` 仍由 `--thinking` 预设决定（不暴露请求级档位）；FLM 不暴露档位。第三方 OpenAI 客户端不传 `enable_thinking` 时，代理仍按原规则对非 Strata 槽位默认关闭思考（避免小模型空回答）。
+
 `keepLoaded: true` = 该槽位**常驻**（不随 `idleSec` 空闲回收），面板「运行状态」每行的「常驻 ON/OFF」按钮就是它。注意三点：① 只挡**空闲回收**这一条路径，手动「回收槽位」/停推理/删槽位/切框架照旧能停；② llama.cpp 走 router 模式时一个进程承载多个模型，只要有任一常驻槽位，**整个共享进程**都不回收（不是单独钉住某个模型）；③ `idleSec: 0` 不能替代它——router 取组内最大 `idleSec`，单槽位设 0 挡不住别的槽位把它拖走。
 约束：`embed: true` 只能挂在非 LLM 槽位；`alsoServes` 里的模型需要该槽位 `embed: true`；
 embedding 模型不应作为 `llm` 槽位；`backendPref` 只能是框架/变体之一（`auto` 时按槽位推断）；
@@ -413,9 +414,7 @@ embedding 模型不应作为 `llm` 槽位；`backendPref` 只能是框架/变体
 - `dsh_npu` 是本插件的命名空间，懂它的程序可以按 `tasks` 选模型；
 - 顶层 `tasks` 是全部可用任务的并集。
 
-**音频任务走 `/v1/chat/completions`，不是 `/v1/audio/transcriptions`。**
-代理只转发 chat/completions、completions、embeddings 三条；音频输入放
-`{"type":"input_audio"}` 内容块（OpenAI 规范里的正式用法，omni 模型走的也是这条）。
+**0.1.0 起已原生支持多模态端点**：除 `/v1/chat/completions`、`/v1/completions`、`/v1/embeddings` 外，还提供 `/v1/audio/speech`（ONNX TTS）、`/v1/audio/transcriptions`（SenseVoice ASR）、`/v1/images/generations` 与 `/v1/videos/generations`；聊天内音频输入也可继续使用 `{"type":"input_audio"}` 内容块。
 早期面板曾写 `/v1/audio/transcriptions`，该路径不存在，调用只会返回 404。
 
 ### 冷启动不会卡住 agent
@@ -443,14 +442,18 @@ npu_vision(未就绪)      → 立刻返回 warming + 已开始后台加载
 
 ## 引擎归属（这是本插件的核心承诺）
 
-- `NpuSupervisor` 用 `spawn` 起每个模型进程，创建即加入 **Windows Job Object（kill-on-close）**；
-  DSH 退出或被杀 → 内核连带终止整棵子树。
+- `NpuSupervisor` 用 `spawn` 起每个模型进程，创建即加入 **Windows Job Object（kill-on-close）**。默认（未启用开机自启动）时，DSH 退出或被杀 → 内核连带终止整棵子树；开启开机自启动后，这个 Job Object 由独立的 boot-daemon 持有，DSH 退出不影响它，boot-daemon 自己退出/被杀时仍由内核终止其引擎子树。
 - 子进程再 spawn 的孙进程也在同一 Job 里。实证脚本：[`bench/job-proof.mjs`](bench/job-proof.mjs)
   （`npm run bench:job`，找不到 koffi 时打印 SKIP 并以 0 退出）。
 - **这个承诺依赖 `koffi`**：它在 `optionalDependencies` 里，缺失时插件照常工作但 Job Object 关闭，
   health 的 `job` 项会 `fail`、面板显示「不可用」——请以面板/自检为准，而不是只看日志。
 - 空闲回收：槽位 `idleSec` 到点自动熄火（`busy>0` 不回收）；`keepLoaded: true` 的槽位**跳过空闲回收**（面板「常驻 ON」，router 模式下等价于整个共享进程常驻）；面板「熄火」/「回收槽位」仍立即回收——常驻是「不因空闲被卸」，不是「杀不死」。
-- 不存在「链式启动器」：不调用任何外部 exe 去拉模型、不注册系统服务、不写自启。
+- 默认不存在「链式启动器」：不调用任何外部 exe 去拉模型、不注册系统服务、不写自启。
+- **开机自启动（可选，默认关闭）**：在「设置 → 服务与接入 → 开机自启动」里开启；开启必须连续通过两个确认弹窗（后端还会校验 `boot/arm` 发出的一次性短时 token 与 `confirm: true`）。开启后写入当前用户 `HKCU\Software\Microsoft\Windows\CurrentVersion\Run\DshNpuBoot`（不写 HKLM、不建服务、不请求管理员权限），指向配置文件同目录的 `dsh-npu-boot.vbs`，由 `wscript.exe` 隐藏启动 `node.exe lib/boot-daemon.mjs --config <dsh-npu.json>`。
+  - boot-daemon 读取同一份配置文件，要求 `bootAutostart: true` 且 `frontPort` 为固定端口（开启后也不能改成 0）；它运行完整的插件装配（supervisor / provider / 面板 API），自己持有 kill-on-close 的 Job Object，并按配置加载当前框架下所有已启用的模型槽位；日志在配置同目录的 `dsh-npu-boot.log`。
+  - DSH 启动时若从 `http://127.0.0.1:<frontPort>/npu/boot/info` 检测到该服务，就不再启动本地 supervisor，而是把 DSH 面板同源请求代理到 boot 服务的 `/npu/panel/*`，provider 直接接该服务，agent 工具与同进程 `npu` 句柄读取它的状态并通过它点火。DSH 退出不会停止 boot 服务，也不会删除它的 runtime 端口文件。
+  - 开启后如果当前 DSH 还在用本地 supervisor，本次会话继续由它处理；**DSH 退出时**会 detached 启动 boot-daemon（它等本地监听释放后接管，所以退出 DSH 服务也不会停）。之后每次登录 Windows 由 HKCU Run 启动同一份服务。启动探测会在配置开启时最多等 6 秒，避免 DSH 抢在 boot-daemon 前绑定端口、另起一份引擎。
+  - 关闭会在一次确认后删除 Run 项、`dsh-npu-boot.vbs` 并把 `bootAutostart` 设为 `false`；已运行的 boot 进程继续服务到注销/重启，下次登录不再自动启动。若开机自启动已开启但 boot 服务未运行（例如启动任务失败），DSH 等待后回退到正常的本地模式。
 
 
 ## 模型目录（`mods/`）怎么放
@@ -475,7 +478,9 @@ npu_vision(未就绪)      → 立刻返回 warming + 已开始后台加载
 | 主模型 | 文件夹里**体积最大**的非投影 gguf；多量化并存时取最大，其余记在 `alternateMains` |
 | 投影文件 | 文件名**任意位置**含 `mmproj`（`mmproj-xxx` / `xxx.mmproj-f16` / `xxx-mmproj` 都认），或 GGUF 架构是 `clip` |
 | 投影归属 | 同文件夹内**不猜**——必然是它的；散装目录（不小心把 gguf 丢在 mods 根下）才按名字 + 多模态判断保守配对 |
-| embedding 槽位 | **不挂投影**（实测 WeMM + mmproj 的 embeddings 输出与不带时完全一致，白白占用 640 MB 显存） |
+| MTP 草稿 | 文件名含 `mtp` 的 gguf 不当主模型、不参与 mmproj 归属；同目录附带 `mtp-*.gguf` 时自动填槽位 `mtp`（优先与主模型同量化，多份时取最大） |
+| 默认挂载 | **只要同目录附带 mmproj 或 MTP 就默认挂载**：`mmproj` / `mtp` 自动进槽位配置，embedding 槽位也适用；显式填的路径优先。`router-models.ini` 会写 `mmproj`、`model-draft`、`spec-type = draft-mtp`，单进程路径也自动追加对应参数 |
+| 显存预算 | MoE 自动分层会把 `mmproj + mtp` 的文件大小计入附件预留（Qwen4 实测 2090MB 对应预算 12513→10423MB，n-cpu-moe 30→33） |
 
 ### 兼容
 
@@ -505,7 +510,7 @@ npu_vision(未就绪)      → 立刻返回 warming + 已开始后台加载
 ## 测试
 
 ```bash
-node --test --test-isolation=none "test/*.test.mjs"   # 2026-12-20 采样 1549 项 node:test（6 项 skip）；完整源码仓库包含 test/ 与 bench/
+node --test --test-isolation=none "test/*.test.mjs"   # 2026-12-22 采样 1570 项 node:test（6 项 skip）；完整源码仓库包含 test/ 与 bench/
 ```
 
 > 为什么带 `--test-isolation=none`：本机沙箱下按进程隔离跑会 `spawn EPERM`（每个测试文件单独起进程被拒），
@@ -544,7 +549,7 @@ npm run bench:job          # = node bench/job-proof.mjs
 
 ```
 index.js            入口（装配 + 生命周期，薄层）
-client.js           面板（单文件 React，四个页签；无构建步骤，直接编辑）
+client.js           面板（由 ui-src/* 经 npm run build:client 构建生成的单文件 React，五个页签）
 lib/config.mjs      配置 schema v2 / 迁移 / 自愈 / 原子写 / revision
 lib/cache.mjs       TTL + 单飞缓存（state 轮询不反复 spawn flm list / PowerShell）
 lib/request-policy.mjs  Host/Origin/CSRF/confirm 校验
@@ -564,7 +569,7 @@ lib/latest-install.mjs    「安装即最新版」：先解析最新 Release，�
 lib/startup-args.mjs      启动参数文件（可视化编辑，已接入 spawn）
 scripts/deploy.mjs  部署器（dry-run / SHA256 比对 / 备份 / 自证 0 偏差）
 scripts/oga-deploy.mjs  OGA 一键部署命令行（与面板同一引擎；--apply / --write-config / --json）
-test/               当前 1549 项 node:test（含面板 vm 渲染工装 client-harness.mjs；数量随用例增长）
+test/               当前 1570 项 node:test（含面板 vm 渲染工装 client-harness.mjs；数量随用例增长）
 bench/bench.mjs     引擎基准；bench/bench-result.json 原始数据（含 1.4.0 前请求级混合的历史数据）
 bench/job-proof.mjs Job Object kill-on-close 实证脚本
 market/index.json   插件市场索引（format 1，需发布 Pages）
@@ -573,5 +578,5 @@ CHANGELOG.md        变更记录
 
 ## 许可
 
-MIT（作者 YarXVI）。不含任何模型权重；模型由用户自行下载/授权。本插件不做联网推理，
+MITNC（MIT Non-Commercial，作者 YarXVI，仅限非商业用途；商业使用需事先联系作者获取书面授权）。不含任何模型权重；模型由用户自行下载/授权。本插件不做联网推理，
 除非用户显式配置云端 provider（与本插件无关）。

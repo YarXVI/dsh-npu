@@ -79,7 +79,7 @@ function makeHarness(over = {}) {
 
 test('注册三个工具，命名与参数契约固定', () => {
   const { defs } = makeHarness();
-  assert.deepEqual(defs.map((d) => d.name), ['npu_roles', 'npu_run', 'npu_vision']);
+  assert.deepEqual(defs.map((d) => d.name), ['npu_roles', 'npu_run', 'npu_vision', 'npu_tts', 'npu_transcribe', 'npu_image', 'npu_workflow']);
   for (const d of defs) {
     assert.equal(d.parameters.type, 'object');
     assert.equal(d.output.schema.type, 'string');

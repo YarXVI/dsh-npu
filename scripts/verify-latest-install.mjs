@@ -33,11 +33,9 @@ let flm = null
 for (let i = 0; i < 3 && !llama; i++) {
   try { llama = await llamaRelease('') } catch (e) { console.log(`  llamaRelease 第 ${i + 1} 次失败：${e.message}`) }
 }
-if (!llama) for (let i = 0; i < 3 && !flm; i++) {
+for (let i = 0; i < 3 && !flm; i++) {
   try { flm = await flmRelease('') } catch (e) { console.log(`  flmRelease 第 ${i + 1} 次失败：${e.message}`) }
 }
-if (!llama) { try { flm = flm || await flmRelease('') } catch { /* ignore */ } }
-if (!flm) { try { flm = await flmRelease('') } catch (e) { console.log(`  flmRelease 失败：${e.message}`) } }
 
 if (llama) {
   check('llama.cpp 解析到 bXXXXX 构建号', /^b\d+$/.test(llama.build), llama.build)

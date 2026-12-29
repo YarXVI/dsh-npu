@@ -3,6 +3,156 @@
 本文件遵循 [Keep a Changelog](https://keepachangelog.com/zh-CN/1.1.0/) 的结构，版本号遵循 [SemVer](https://semver.org/lang/zh-CN/)。
 
 
+## 0.1.0（2026-12-29）— 燧心 4.0 正式发布版（全面安全审查、全模态工坊与双镜像增强）
+
+- **核心稳定性与安全加固**：
+  - 下载器修复 `closing` 未定义崩溃，补全 `Content-Range` 校验与异常流回收；`flmHome()` 缓存按 `this.root` 隔离（`lib/backend-service.mjs`）。
+  - SSRF/出网校验加固：`mirrorUrls` 分段编码不再误转 `/`，`isPrivateIPv6` 覆盖组播/NAT64/展开映射地址，`model-hub.mjs` 与 `framework-update.mjs` 统一经安全出网闸门与手动重定向校验（`lib/mirrors.mjs`、`lib/model-hub.mjs`、`lib/framework-update.mjs`、`lib/oga-install.mjs`）。
+  - Router 槽位生命周期修复：`_ensureRouter` / `_clearRouterSlots(key, excludeSlotId)` 避免自取消并清理 `routerKey`，销毁前增加同组 `busy` 排空等待（`lib/supervisor.mjs`）。
+  - Strata 原子安装与进程清理：增加 `.part` 原子写入、SHA-256 校验与安装互斥锁，`stopStrataServe` 改为 `execFileSync('taskkill', ...)` 清理进程树，修复 `cleanupOwned` TOCTOU（`lib/strata*.mjs`）。
+  - 修复 `boot-daemon.mjs` 按 `bindHost` 推导 `probeHost`（解决 LAN IP / `::1` 启动探测失败），修复 `resource-lease.mjs` `evictAll` 串行化与 `hardExternalBlock` 快速 507，修复 `mcp-server.mjs` stdin EOF 退出与定时器泄漏。
+  - 修复 `workflow-engine.mjs` `dataDir` 与 `ui-src/modals.js` `setError/setNotice` 引用错误；移除 `nvidia-smi` / `vulkaninfo` 的 `cmd /c` 包装并并行探测设备信息。
+- **下载与 Strata 套件体验**：
+  - 暂停下载后保留进度卡片（`dnp-download-progress`），支持「继续下载 / 取消并清理 `.part` & `.meta`」，通过 `.cache/paused-download.json` 跨重启持久化，并实时展示 MB/s、线程数与 ETA。
+  - 新增 Strata / GGUF 套件选择面板（`dnp-hub-bundle-opts`）：可自由选择 NG/PLE 精度（Q8 / Q4），默认勾选 MTP 模块，可选 Vision 视觉模块。
+- **工坊与多模态增强**：
+  - ASR 支持非 WAV 音频自动经 `ffmpeg` 转码（`lib/tts-service.mjs`）；`sd-cli` 输出实时生图/生视频步数进度（`lib/image-service.mjs`、`lib/video-service.mjs`、`ui-src/studio.js`）。
+  - 项目资产库新增单项目与总磁盘占用统计、媒体预览缓存破坏参数 `&v=<updatedAt>`，以及两段确认的「清理已结束」一键清理入口（`workflow/prune`）。
+  - 诊断页新增 `bootLog` 折叠日志，概览槽位卡片新增 `diagnoseSlotError` 故障诊断与一键操作，参数弹窗增加行内错误横幅，轮询瞬断改用轻量 `dnp-reconnecting` 提示，设置页改为脏键增量保存并持久化 60 点遥测曲线与 `selectedGpuId`。
+- **测试回归保障**：
+  - 新增并扩展 `npm run test:v4` 回归套件，覆盖多轮审查修复（`audit-fixes-20261225-r3`、`audit-fixes-20261226-r4`、`audit-fixes-20261228-r6..r17`）、下载安全与断点续传、ModelScope 双镜像、mmproj/MTP 参数、Router 存活与空闲回收、MCP 服务、Strata、OGA 与开机自启动等核心用例。
+- **2026-12-28～2026-12-29 发布前全面审查与 0.1.0 定稿**：
+  - 版本号规范化为合法 SemVer `0.1.0`（同步 `package.json`、`ui-src/constants.js`、`client.js`、`README.md` 与 `CHANGELOG.md`）。
+  - R6–R17 安全与稳定性加固：补全全服务 Windows UNC `statSync` 拦截（含 `index.js` 与 `lib/tts-service.mjs`），加固 SSRF/重定向链路校验，统一 `CONFIRM_ROUTES` 确认路由列表。
+  - 新增 ModelScope（阿里魔搭）双镜像搜索与文件树解析，补充 `Success: false` 业务错误直抛、`303` 重定向 `PUT -> GET` 切换与非 JSON 响应快速失败；补全断点续传与限速配置。
+  - 启动参数弹窗支持模型真实上下文上限与条件化 mmproj / MTP 挂载；清除 UI 占位符中的本机硬编码路径。
+  - ASR 自动转码增加 22 MB 体积上限保护（避免解压后触发上游 413）。
+  - 完成发布前多轮深度代码审查（Batch 1–6）：补齐 `load-mode` 参数转译与 `cpu-moe` 前后端同步、`slotBackendModal` 自动跟随解绑、Windows 启动日志同步轮转、TTS/ASR 微任务提交与中止保护，以及全模块动态导入与路由完整性校验。
+  - 前端 UI 升级为明日方舟 / PRTS / 终末地工业化视觉主题（100% 派生自宿主 `--dsw-*` token 与 `color-mix()`，零裸色、原生跟随深浅色切换；新增 PRTS 遥测条、切角指挥舱、斜向警示条纹、编号 `01`–`05` 分段页签与分段 LED 进度条）。
+  - 统一分层运行池按当前计算基底与已选硬件严格过滤显示，未选中或无对应环境硬件自动隐藏。
+  - 修复魔搭（ModelScope）搜索模型后文件列表为空的 bug：按筛选类型自动补全量化关键词、`filter='all'` 并行补查 GGUF 并优先排序、`master` 分支 404 自动回退 `main`，并增加纯原始权重仓库说明与「搜索同名 GGUF 量化仓库」一键引导（`lib/model-hub.mjs`、`lib/mirrors.mjs`、`ui-src/*`）。
+  - 开源协议切换为 **MITNC（MIT Non-Commercial，非商业开源协议）**；商业使用需事先联系作者获取书面授权。
+
+## 1.9.135（2026-12-23）— 侧边栏区分 prefill（预填充）与 decode（生成）阶段
+
+- **后端阶段跟踪**（`lib/supervisor.mjs`）：每个转发请求在 `slot.activity` 中记录阶段。
+  流式请求（`stream:true`）在收到第一个**内容/思考/tool 增量**前算 `prefill`（注意到首个 SSE 块可能是
+  role-only，不算 decode），之后算 `decode`、累计 token 数并按窗口算 `tps`；非流式请求标 `working`
+  （逐 token 阶段不可观测，不编造）；请求结束/中断即清除。`status()` 每个槽位新增
+  `phase / phaseMs / tps / tokens`。
+- **`/load` 透出**（`index.js`）：槽位视图与 `currentModel` 均带上述四个字段；侧边栏每 2 秒拿到最新阶段。
+- **侧边栏呈现**（`client.js`）：
+  - 展开态 pill：预填充 = 琥珀色「预填充 3.2s」+ 走动底条；decode = 绿色「42 tok/s」+ 按速度伸缩的底条，
+    hover 显示已生成 token 数；模型加载 = 紫色「装填中」；非流式 = 蓝/heat 色「推理中」。
+  - 左侧圆环：预填充 = 琥珀 32% 弧旋转；decode = 按 tps 变色的脉冲环 + 弧长随速度变化；
+  - 收起态状态点同样按 `data-phase` 区分琥珀（prefill）与绿色（decode），`prefers-reduced-motion` 下动画关闭。
+- 测试：新增 `test/phase-prefill-decode-1233.test.mjs`（4 项，含假流式引擎端到端：
+  prefill → decode+tps → 清除；非流式 working），完整套件 1594 项 1568 pass / 20 既有环境失败 / 6 skip。
+
+## 1.9.134（2026-12-23）— 修复侧边栏「当前模型」尾随状态不显示
+
+- **根因**：`sidebar.panellist.trailing` 由 sidebar 的 `sidebar.panel.trailing` 工厂声明，而该工厂在
+  `sidebar.panel.icon`（声明 `sidebar.panellist`）**之后**才注册。客户端原先在 `sidebar.panellist`
+  的 `inject` 回调里直接 `register` trailing，此刻该槽位尚未声明，`SlotCore.register` 抛
+  `slot "sidebar.panellist.trailing" is not declared`，又被 `catch { stopTrail = null }` 静默吞掉，
+  因此重启后右侧仍只有图标和「NPU」文字。
+- **修复**：`sidebar.panellist.trailing` 改为单独的 `ctx.slots.inject('sidebar.panellist.trailing', ...)`，
+  等该插槽声明后再注册，并与主面板/图标注册合并到同一个 `ctx.effect` 清理链。
+- 补充 `test/sidebar-model-loader-1233.test.mjs` 的注册方式断言；`test/client.test.mjs` 卸载断言仍要求
+  trailing → panellist → main 的回收顺序。
+
+## 未发布（2026-12-22）— 开机自启动（默认关闭，两次确认）
+
+- **默认关闭的开机自启动**：「设置 → 服务与接入」新增入口。开启必须连续通过两次确认弹窗：
+  第 1 次确认调用 `boot/arm`，只发一个 2 分钟有效的一次性 token；第 2 次确认才用该 token 调 `boot/enable`，
+  后端同时要求 `confirm: true`。任一步取消零写入；缺 token、过期、未带 confirm 都会被拒绝。
+- **独立于 DSH 生命周期**：开启后写当前用户 `HKCU\...\Run\DshNpuBoot`（不写 HKLM、不建服务、不请求管理员权限），
+  指向配置文件同目录的 `dsh-npu-boot.vbs`，由 `wscript.exe` 隐藏启动 `node.exe lib/boot-daemon.mjs --config <dsh-npu.json>`。
+  boot-daemon 读取同一份配置，要求 `bootAutostart: true` 与固定 `frontPort`，运行完整插件装配，
+  创建自己的 kill-on-close Job Object，并按配置加载当前框架下所有已启用模型槽位；日志在配置同目录 `dsh-npu-boot.log`。
+- **DSH 打开时不再重复起服务**：`/npu/boot/info` 提供身份/端口探测；检测到 boot 服务后 DSH 不启动本地 supervisor，
+  provider 接该服务、DSH 面板同源请求经代理转到 `/npu/panel/*`，agent 工具与同进程 `npu` 句柄读取缓存状态并通过它点火。
+  DSH 退出不调用 boot 服务的 dispose/stop，也不清掉它的 runtime 端口文件。
+- **开启后本次退出即常驻**：DSH 在本地模式退出时若 `bootAutostart` 已开启，会 detached 启动 boot-daemon（最多等本地端口释放 10 秒后接管），所以关闭 DSH 后服务仍可用；DSH 下次启动会轮询 6 秒等待 boot 服务再决定代理还是本地启动，避免抢端口另起一份。
+- **关闭与回退**：关闭需一次确认；删除 Run 项与 `dsh-npu-boot.vbs`，并把 `bootAutostart` 设为 `false`。
+  当前 boot 进程继续服务到注销/重启，下次登录不再自动启动。若配置已开启但 boot 服务未运行，DSH 按正常本地模式启动。
+- **审查修复（同日）**：
+  - bootExternal 下经面板改配置后，DSH 本地 store / provider / 代理端口不同步（尤其改 `frontPort` 后旧端口关闭、代理永久失联）：
+    现在轮询 state 的 rev 变化时重载 store、更新 sup 的端口/主机 opts 并 `applyRuntimeConfig()`；若旧端口已关闭则读磁盘配置发现新端口。
+  - bootHost 的面板 API 监听与 `rebind` 同一端口：改端口时 `closeAllConnections()` 会把 saveConfig 响应掐断（socket hang up）；bootHost 的 rebind 延迟 300ms 先写响应。
+  - 两个 boot-daemon 竞争时，后启动的实例可能把前者 `/npu/boot/info` 当成自己“就绪”：启动前探测已有实例，就绪校验要求 pid === 自己；DSH 也校验 configFile 匹配。
+  - boot-daemon 用 node.exe 启动时 `process.resourcesPath` 不可用，Job Object 原本会关闭：新增 `resolveBootKoffiPath()` 按 DSH 安装目录定位内置 koffi，enable 与 DSH 退出交接都显式传 `--koffi`（实测 jobObject=true）。
+  - `removeBootEntry()` 原本把 `reg delete` 的任何失败都当已移除：现在先确认 Run 项，删除失败返回 ok:false，不把配置置为关闭而留下残留启动项。
+  - 开启开机自启动后把 `frontPort` 改成 0 会让 boot-daemon 下次登录直接失败：`saveConfig` 在 `bootAutostart=true` 时拒绝 0/非法端口并提示先关闭自启动。
+  - 两次确认弹窗的 `boot/arm`、`enable`、`disable` 请求失败时关闭弹窗，避免业务错误提示只显示在遮罩后的页面顶部而用户看不到。
+  - 关闭自启动后 boot-daemon 仍会运行到注销/重启；此前重开 DSH 只看 `bootAutostart` 开关，会忽略它并另起本地 supervisor 抢端口。现在无论开关真假都探测 `/npu/boot/info`：开启时最多等 6 秒，未开启时只试一次（不会拖慢正常启动）；端口上有非 boot 响应也立即回退本地。
+  - **全功能实测修复（同日）**：真实 UI 两次确认启用→HKCU Run/VBS 写入，经 DSH 插件卸载触发 stopAll 交接后 boot-daemon 接管 47300。实测发现 `ensure(warm:true)` 首次调用时 `s.starting` 尚未清空，`_warmRouterModel` 因 `status().starting===true` 静默返回 false；且 `slot/warm` handler 与 bootHost 加载循环未传 warm，结果只起 router、5 个槽位全部 unloaded（agent `npu_run` 的“已开始后台加载”也是空转）。
+    已修：`ensure` 等在 starting 完成（finally 清空 `s.starting`）后再触发 warm；`slot/warm` 与 bootHost 循环都传 `warm:true`。实测 5 个槽位全部真正触发加载；16GB T4 按 router 内存策略驻留 3 个（translate/organize/chat），其余首次请求按需加载。
+    同次实测还验证：真实 UI 关闭自启动→删除 Run/VBS、配置回 false（boot-daemon 继续到注销）；bootExternal 下 Provider 刷新、`npu_roles` 读真实状态、boot 面板 `/v1` 真实 chat 请求成功（translate 返回“你好，世界”）。
+- **测试**：新增 `boot-autostart-20261222.test.mjs`（8 项：配置默认关闭/归一化、node.exe 查找、Windows quoting、koffi 定位、VBS/注册表安装移除及删除失败用注入假 reg 不写真实注册表）
+  与 `boot-autostart-ui-20261222.test.mjs`（3 项：首弹窗不写盘/取消零请求、arm → 第二弹窗 → enable 带 token+confirm、关闭确认）以及 `boot-warm-first-ensure-20261222.test.mjs`（2 项：首次 warm 的 starting 时序回归、slot/warm + bootHost warm 接线）。
+  完整套件 **1562 项：1556 pass / 0 fail / 6 skipped**（后续 12-23 新增附件测试后为 1567 项，见下节）。另用临时配置端到端验证：独立 boot-daemon 的 `/v1/models` 与 `/npu/panel/*`、
+  DSH bootExternal 面板代理/Provider 注册/退出不杀 boot 服务、DSH 退出后自动交接 boot-daemon 且 `/v1/models` 可用、以及真实 HKCU Run 的 arm→enable→disable 清理流程（测试后已移除注册表项）；wscript 隐藏启动 VBS 实跑成功。
+
+## 未发布（2026-12-23）— 附带的 mmproj / MTP 默认挂载
+
+- **默认挂载模型附件**：同一模型目录发现附带 `mmproj` 就自动填槽位的 `mmproj`；发现 `mtp-*.gguf` 就自动填新字段 `mtp`。用户显式写的路径优先。之前「embedding 槽位不自动挂 mmproj」的特例按用户要求取消，并且自动识别为 embedding 的槽位不再清空 mmproj / `--mmproj`；`publicSlot` 投影 `mtp`，配置事务会把归一化后的附件字段落盘。
+- **修 mmproj 被 MTP 顶掉**：`findSiblingMmproj()` 过去把同目录的 `mtp-…gguf` 当成另一份主模型，`main+mmproj+mtp` 被误判成散装多主模型 → 名称启发式又因 Qwen4 不含多模态词而返回空。现在 `mainNames` 排除 MTP，`scanMods` 同时返回 `mtp` 路径，按同量化优先/最大文件兜底选择。
+- **MTP 默认生效**：`routerSlotProjection` 白名单加 `mtp`；`buildPresetIni` 为有 MTP 的段写 `model-draft = <mtp路径>` + `spec-type = draft-mtp`（本机 llama-server b13097 实测接受）；单进程 supervisor 自动追加 `--model-draft … --spec-type draft-mtp`，`mtp` 进入 `launchFields` 启动签名（切换后自动重启加载）。
+- **全功能重测又修：附件显存要进 MoE 预算**：自动挂上 Qwen4 的 mmproj(861MB)+MTP(1229MB) 后，`planMoeOffload` 仍只按主模型大小算 → bootHost 5 个模型同时 warm 时 chat 报 HTTP 500（failed to load，…显存不足）。新增 `extraMB` 输入并扣掉 `slot.mmproj`+`slot.mtp` 大小（本机 2090MB），n-cpu-moe 从 30 → 33；重测 5 个槽位预热不再 500，chat/organize 驻留。
+- **真机验证（2026-12-23）**：真实配置经重载后 5 个活跃槽位的 mmproj 全部自动配上（memory、chat 也补上），chat 自动带上 mtp；真实 boot-daemon 交接 + 5 槽位预热后 chat 无 lastError，向其发 `/v1/chat/completions` 返回 200「OK」且 `timings.draft_n=3`（MTP 确实参与投机解码）；mmproj 全部被 llama-server 接受。测试后恢复为本地模式并落盘附件字段。
+- **测试**：新增 `model-attachments-default-20261223.test.mjs`（5 项：扫描 main+mmproj+mtp、normalize embed/chat 默认挂载、router INI 的 model-draft/spec-type、单进程启动接线、MoE extraMB 预算），并按新默认更新旧「embed 不挂 mmproj」断言。完整套件 **1567 项：1561 pass / 0 fail / 6 skipped**（后续修 pinned 422 的两项回归后为 1570 项，见下一节）。
+
+
+### 修复（2026-12-23）— 明明没有 Ling 槽位，点「启动推理」却报 422 Ling-3.0
+
+- **现象**：调用表 5 个槽位（vision / translate / memory / organize / chat）都在，点「启动推理」却提示「未找到已安装的 GGUF 模型：…Ling-3.0-tiny-abliterated-APEX-I-Compact.gguf」。
+- **根因（旧 pinned 残留）**：`config.pinned.llamacpp-cuda` / `llamacpp-vulkan` 还留着单模型时代的 Ling-3.0 路径，文件早已删除且没有 Ling 槽位。`selectionFrom()` 把 `pinned` 放在 picks 首位，`startSelected()` 把它当 `model` 发给 `/backend`；`switchBackend()`/`candidate()` 又把显式 model 当成用户要切过去的新模型，`service.find` 找不到 → 422。并不是调用表里的 5 个槽位有 Ling。
+- **修复**：
+  - `client.js`：llama.cpp 同族已有启用槽位时，「启动推理」/「切换框架」不再带单个 `model`（由槽位列表决定），避免把旧 pinned 当显式选择发走。
+  - `lib/inference.mjs`：llama.cpp 的 pinned 先验（能对上既有槽位或文件还在才用）；失效则走 `fallbackModelFor` 用现有槽位。旧页面仍回传 `model === 旧 pinned` 时也按无显式 model 的槽位 fallback 处理（新选的模型不会误吞）。
+  - 真机重载后执行 `POST /npu/panel/backend {id:"llamacpp-cuda", load:true}`（不带 model）返回 200，`pinned.llamacpp-cuda` 被更新为实际槽位模型（LFM3 vision），4 个 LLM 槽位和 1 个 embed 槽位一个没丢。
+- **测试**：新增 `stale-pinned-start-20261223.test.mjs`（前端多槽位启动不带 stale model）与 `inference-manager.test.mjs` 两条（无 model 回退；旧页面回传 stale pinned）。完整套件 **1570 项：1564 pass / 0 fail / 6 skipped**。
+
+### 方案 A（2026-12-23）— DSH 思考强度：adapter 声明 reasoning efforts 并映射 enable_thinking
+
+- **现象**：Qwen4 在 DSH 会话窗口不显示思维链。
+- **根因**：`_forward` 在调用方未表态时对所有非 Strata 槽位默认注入 `chat_template_kwargs.enable_thinking:false`（1.9.38 防小模型空回答）；DSH 的 adapter 在槽位 `think:true` 时不发任何 thinking 字段、不声明 reasoning 元数据、也不转发 `GenerateOptions.reasoningEffort`，于是 Qwen4 的思考被代理默认关掉，响应只有 `content` 没有 `reasoning_content`。1.9.129 只豁免了 Strata。
+- **修复（DSH 契约层，不改代理默认）**：
+  - `lib/provider.mjs`：新增 `supportsRequestReasoning` / `reasoningMetaFor`。llama.cpp 家族对话槽位在 `think !== false` 时声明 `reasoning: { efforts: [off, on], defaultEffort: 'on' }`（efforts 从最省到最强排序）；`think:false`、Strata（仍由 `--thinking` 预设决定，保持 1.9.129 原样放行）、FLM 不声明。槽位 `think` 的语义显式化为「默认是否开启思考」。
+  - `lib/adapter.mjs`：`resolveModel` 返回 reasoning 元数据（拷贝，不让宿主拿到内部引用）；`stream` 把 `options.reasoningEffort`（缺省用 `defaultEffort`）映射为 `chat_template_kwargs.enable_thinking`（off→false / on→true），放在 `extraBody` 之后合并、保留其它模板参数。请求带上显式开关后，代理走「尊重调用方」分支，不再被压成 false。Strata/FLM 等无元数据的模型不发该字段，行为不变。
+  - 宿主标题生成等一次性调用取 `efforts[0]='off'`，不会去思考；第三方 OpenAI 客户端不传 `enable_thinking` 时，代理默认规则照旧（非 Strata 默认关）。
+- **测试**：新增 `test/reasoning-effort-1223.test.mjs` 9 项（元数据形状与默认档、llama.cpp 全变体、think:false/Strata/FLM 不声明、`enableThinkingFor` 档位解析、resolveModel 拷贝、请求体默认 true / off false / on true、extraBody 合并、无元数据不发开关、adapter→代理→上游端到端：静默请求上游收到 true 且 reasoning 块到达宿主、显式 off 不被代理覆盖）。
+- **验证**：新测试 9/9 pass；完整套件 1579 项：1553 pass / 20 fail / 6 skipped。20 项失败全部在 archive-slip / download-safety / runtimes / round* 的 tar/zip 安装用例，报错为 Windows 本机 `tar: Cannot connect to C: resolve failed`（GNU tar 把 `C:\...` 当远端主机），与本改动无关的既有环境问题。
+- **启用**：DSH 插件运行在宿主进程内，需重启 DSH（或重载插件）才能加载新 adapter 代码；模型选择器里「本机 NPU」下的 Qwen4 将出现思考档位（默认「开启思考」），新会话即显示思维链。
+
+### 修复（2026-12-23）— 启动参数弹窗回显当前生效值 + 新增 MTP / ngram 查找表等参数
+
+- **现象**：模型「启动参数」弹窗里下拉/输入项大多显示「无」，没读出当前生效参数；缺少 MTP 草稿数、ngram 查找表位置等重要新参数。
+- **回显修复**：
+  - `lib/slot-params.mjs` 新增 `parseCliParams()` / `effectiveParamsOf()`：按真实生成优先级（全局启动模板 + KV 默认值 < 槽位 args 模板 < contextWindow < preset < extraArgs）算出每槽位当前生效参数（识别长短选项、`-x=v`、负数值，只认参数表白名单键）。
+  - `lib/config.mjs` 的 `publicConfig` 支持 `effectiveForSlot` 钩子，把 `effective` 挂到 llama.cpp 槽位（`index.js` state 注入；读不到启动参数文件时退回原形状）。
+  - `client.js` 弹窗加载时解析命令行 `extraArgs` 作为预览覆盖（extraArgs > preset > effective），未单独设置的项以灰字显示当前生效值（悬浮提示来源：「来自命令行参数」/「全局/自动值」）；仅显示不回写。
+  - 保存时只对**用户改动的键**清理命令行里同名旧 flag（命令行为空不丢；未改动的其它 flag 原样保留），避免「extraArgs 优先级更高导致表单改了不生效」。
+- **新增参数**（前后端参数表同步）：
+  - 新增高级分组「投机解码与查找表」：`spec-type`、`spec-draft-n-max`（MTP 草稿 token 数）、`spec-draft-n-min`、`spec-draft-p-min`、`spec-draft-sampling`、`lookup-cache-static` / `lookup-cache-dynamic`（ngram 静态/动态查找表 SSD 路径）。
+  - 进阶性能补充：`threads-batch`、`moe-cache-mib`、`moe-cache-cpu-share`、`ctx-checkpoints`（整数/范围校验同步到后端 `normalizePreset`）。
+- **测试**：新增 `test/args-echo-effective-1231.test.mjs` 6 项（新键白名单与范围校验、命令行解析、effective 优先级、publicConfig 钩子、INI 生成、UI 真实渲染回显 + 改动清理旧 CLI flag）。完整套件 1585 项：1559 pass / 20 fail / 6 skipped（20 fail 仍是既有的 Windows GNU tar/解压环境问题，涉及 archive-slip/download-safety/runtimes/round*，与本次无关）。
+- **生效**：面板 UI/后端由 DSH 宿主与 boot 服务（startup 自启守护）分别加载；需重启 DSH（及其 boot 服务）后新弹窗代码与 `effective` 字段才生效。
+
+### 功能（2026-12-23）— 侧边栏 NPU 状态重设计：当前模型装填 + 负载/状态融合动画
+
+- **右侧新增「当前模型」尾随状态**（`sidebar.panellist.trailing`，绑定 `PANEL_ID`）：
+  - 展开态：`[状态点] 模型短名 [填充条] [标签]`。模型名取 GGUF 文件名前 3 段并截断（如 `Qwen4-35B-A3B`）；加载中显示走动的装填条 +「装填中」；推理中显示按负载强度填充的强度条 + 百分比（无利用率数据时显示「推理中」）；就绪只留绿点+模型名；未加载显示灰态「未加载」。悬浮 title 给出完整模型名与状态。
+  - 收起态（`wide=false`）：只渲染 6px 状态点，按状态着色（装填=品牌色快闪、推理=蓝色呼吸、就绪=绿、空闲=灰），不占文字空间。
+- **左侧圆环重设计**（保留 `LoadRing` / `loadTone` 契约与 7 档宿主 token 配色）：
+  - 状态机 `glyphStateOf`：`idle / loading / busy / ready / unknown`，来自 `/load` 的 `currentModel.state` + `running/busy/util`。
+  - 空闲：灰底环 + 空心点；**装填中**：30% 弧高速旋转 + 中心点（无假百分比）；**就绪**：外圈呼吸环 + 实心点；**推理中**：弧长按 util（无 util 时 30% 旋转）+ 外圈呼吸环，呼吸周期随负载强度加快（负载越高越快）；热/高/中/低档沿用原语义色。
+  - 新增 CSS 动画 `dnp-ring-pulse` / `dnp-side-fill` / `dnp-side-blink`，全部用宿主 `--dsw-alias-*` token，且 `prefers-reduced-motion` 下关闭；无 `!important`。
+- **后端 `/load` 扩字段**（`index.js`）：`slots[]` 增加 `model/name/role/alias/loadState/starting/loadMs/state`；顶层新增 `currentModel`（按 busy > loading > ready > idle、chat 角色优先选出，含 `name/state/busy/loadState/loadMs`）。前端有 `currentModel` 时直接用，缺失时按 `slots` 兜底。
+- **测试**：新增 `test/sidebar-model-loader-1233.test.mjs` 5 项；同步更新 `client.test.mjs` 的注册/卸载清单（新增 trailing 槽位）。完整套件 1590 项：1564 pass / 20 fail / 6 skipped（20 fail 仍是既有的 Windows GNU tar/解压环境问题）。
+- **生效**：需重启 DSH 重新加载 `client.js` 与宿主插件（`/load` 新字段由 DSH 宿主本地 supervisor 提供）。
+
 ## 1.9.132（2026-12-20）— 「清晰界面」前端重设计
 
 - **发布包**：版本 1.9.132；npm `files` 白名单收敛为运行时、文档与语言包（不再把 test / bench / scripts / market 带进 npm 包），与干净发布包 zip 的口径一致。
@@ -767,7 +917,7 @@ router 是同一族所有模型共用的**一个**进程，它活着只说明「
 
 ```
 llama-server --models-preset router-models.ini ... --models-max 5 --models-memory-margin 1536 \
-             --mmproj D:\DSHQK\SuiXin\Mods\GGUF\LFM3-Omni-2B-GGUF\mmproj-LFM3-Omni-2B-F16.gguf
+             --mmproj <dataRoot>\Mods\GGUF\LFM3-Omni-2B-GGUF\mmproj-LFM3-Omni-2B-F16.gguf
 ```
 
 router 的全局参数取自 `list[0]`（第一个槽位）的启动参数，本机第一个是 vision（带 LFM3 投影），
@@ -1272,9 +1422,9 @@ owner host（后台常驻），命令退出后服务继续跑，插件只拿端�
 | 5 | `lib/oga-install.mjs` Python 候选 | `C:\Python312`、`D:\Python312` | `PYTHON312_DIR` > `LOCALAPPDATA` > `ProgramFiles` > `ProgramFiles(x86)` > 数据根 |
 | 6 | `lib/oga-install.mjs` RyzenAI SDK | `D:\RyzenAI`、`C:\Program Files` 兜底 | `RYZENAI_DIR` > `ProgramFiles`（空就不猜） |
 | 7 | `mcp-server.mjs` 配置 | `~/.dsh/dsh-npu.json` / `DSH_HOME` | 再加 `DSH_NPU_CONFIG` 优先 |
-| 8 | `scripts/deploy.mjs` 目标/备份/报告 | `D:\DSHQK\dsh-npu`、`D:\dsh-backup\...`、`D:\工作区\...` | `DSH_NPU_DEPLOY_TARGET` / `DSH_NPU_BACKUP_ROOT` / `DSH_NPU_REPORT_DIR`，默认落用户目录或临时目录 |
-| 9 | `tools/*.mjs` ASAR | `D:\DeepSeek Harness\...` | `DSH_ASAR` 或当前进程 `resourcesPath` |
-| 10 | `bench/*`、两个脚本里的 flm.exe | `E:\Bonsai2-Lab\...` | `FLM_EXE` 或 PATH 上的 `flm.exe` |
+| 8 | `scripts/deploy.mjs` 目标/备份/报告 | `<deployTarget>`、`<backupRoot>`、`<workspace>` | `DSH_NPU_DEPLOY_TARGET` / `DSH_NPU_BACKUP_ROOT` / `DSH_NPU_REPORT_DIR`，默认落用户目录或临时目录 |
+| 9 | `tools/*.mjs` ASAR | `<dshInstallDir>\...` | `DSH_ASAR` 或当前进程 `resourcesPath` |
+| 10 | `bench/*`、两个脚本里的 flm.exe | `<flmDir>\...` | `FLM_EXE` 或 PATH 上的 `flm.exe` |
 
 保留不动的「写死」只有两类：`HKLM:\SYSTEM\...` 这类 Windows 注册表路径（系统固定），
 以及 `%LOCALAPPDATA%` 作为**最后候选**（FLM/Strata 的默认安装位置）——它不是第一目的地。

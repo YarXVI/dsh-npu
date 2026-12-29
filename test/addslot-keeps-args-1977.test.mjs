@@ -47,7 +47,7 @@ test('1.9.77 单进程启动路径用 slot.contextWindow 覆盖模板里的 -c',
   assert.ok(supSrc.includes("startsWith('--ctx-size=')"), '应识别 --ctx-size= 写法')
   // 覆盖必须在 presetToArgs 之前：router 的优先级是 模板 < 结构字段 < preset
   const iCtx = supSrc.indexOf('wantCtx')
-  const iPreset = supSrc.indexOf('presetToArgs(s.preset)')
+  const iPreset = supSrc.indexOf('presetToArgs(filterPresetForSlot(s.preset, s))')
   assert.ok(iCtx > 0 && iPreset > iCtx, 'ctx 覆盖必须排在 preset 之前，否则界面参数反而赢不了')
 })
 

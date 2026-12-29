@@ -672,7 +672,7 @@ test('detectHardware：每张卡同时给 vramMB（观测）与 vramGB（归一�
     vram: { 'NVIDIA Tesla T4': 16106127360 }, // 15360 MiB
     npus: [],
   })
-  const hw = await detectHardware({ psJson: fake })
+  const hw = await detectHardware({ psJson: fake, nvidiaDriverModels: async () => [] })
   const g = hw.gpus[0]
   assert.equal(g.vramMB, 15360, 'vramMB 保留观测值，供诊断')
   assert.equal(g.vramGB, 16, 'vramGB 是归一后的标称容量，界面用它')
@@ -766,6 +766,11 @@ test('detectNvidiaDriverModels：ECC 改了没重启时 current 与 pending 不�
   const r2 = await detectNvidiaDriverModels({ execFile: fakeExec('Tesla T10, 00000000:07:00.0, 0x1E3710DE, TCC, Disabled, Disabled, Disabled') })
   assert.equal(r2[0].eccEnabled, false)
   assert.equal(r2[0].eccPending, false, '一致时不该再提示要重启')
+  assert.equal(r2[0].vramMB, 0, '旧 7 列输出兼容：缺 memory.total 时为 0')
+
+  // 8 列输出带 nvidia-smi 实测 memory.total（如 16384 MiB）
+  const r3 = await detectNvidiaDriverModels({ execFile: fakeExec('Tesla T10, 00000000:07:00.0, 0x1E3710DE, TCC, Disabled, Disabled, Disabled, 16384 MiB') })
+  assert.equal(r3[0].vramMB, 16384)
 })
 
 test('mapInventory：ECC 待重启状态透传到卡上，供界面提示', async () => {
@@ -826,4 +831,23 @@ test('noDeviceReason：删掉「已识别的设备是 ...」这段啰嗦解释�
   assert.ok(g.noDeviceReason, '真没设备号时仍要给一句原因')
   assert.doesNotMatch(g.noDeviceReason, /已识别的设备是/, '不该再列举其它已识别设备')
   assert.doesNotMatch(g.noDeviceReason, /Vulkan0/, '更不该把别的卡的设备号塞进来')
+})
+
+test('canonicalGpuLabel & resolveTtsDevice unify NVIDIA Tesla T10 16G naming', async () => {
+  const { canonicalGpuLabel } = await import('../lib/detect.mjs')
+  const { resolveTtsDevice } = await import('../lib/tts-service.mjs')
+
+  assert.equal(canonicalGpuLabel({ name: 'NVIDIA Tesla T4', displayName: 'Tesla T10', vendor: 'nvidia', vramMB: 16384 }), 'NVIDIA Tesla T10 16G')
+  assert.equal(canonicalGpuLabel({ name: 'AMD Radeon(TM) RX 9070 XT', vendor: 'amd', vramMB: 16304 }), 'AMD Radeon RX 9070 XT 16G')
+  assert.equal(canonicalGpuLabel({ name: 'Tesla T10', vendor: 'nvidia', vramGB: 16 }), 'NVIDIA Tesla T10 16G')
+
+  const res = resolveTtsDevice(
+    { provider: 'auto', deviceId: '1' },
+    [
+      { index: 0, name: 'AMD Radeon RX 9070 XT', vendor: 'amd', vramMB: 16304 },
+      { index: 1, name: 'NVIDIA Tesla T4', displayName: 'Tesla T10', canonicalName: 'NVIDIA Tesla T10 16G', vendor: 'nvidia', vramMB: 16384 },
+    ],
+    {},
+  )
+  assert.equal(res.label, 'GPU1 · NVIDIA Tesla T10 16G')
 })

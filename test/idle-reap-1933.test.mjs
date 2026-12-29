@@ -49,7 +49,7 @@ test('源码：_killRouter 会清掉槽位状态', () => {
    * 只清 `this._routers` 是不够的——槽位上的 ready 缓存才是
    * `ensure()` 的短路条件。
    */
-  assert.match(body, /_clearRouterSlots\(key\)/,
+  assert.match(body, /_clearRouterSlots\(key\b/,
     'killRouter 必须清槽位状态，否则空闲回收后 ensure() 会短路')
   assert.match(body, /this\._routers\.delete\(key\)/, '原有删除逻辑要保留')
 })

@@ -608,7 +608,8 @@ test('resolveAssetViaApi：github.com 那一跳不通时，用 API 解析对象�
   assert.match(src, /async function resolveAssetViaApi/, '应有 API 直链解析')
   assert.match(src, /releases\/assets\/\$\{assetId\}/, '应走 asset 端点')
   assert.match(src, /redirect: 'manual'/, '必须手动拿 302，不能直接下（否则又走回不稳定的那一跳）')
-  assert.match(src, /if \(String\(mirror \|\| ''\)\.trim\(\)\) return ''/, '用户配了镜像就尊重镜像，不绕')
+  assert.match(src, /const mStr = String\(mirror \|\| ''\)\.trim\(\)/, '读取镜像配置')
+  assert.match(src, /if \(mStr && !\/\^\(\?:off\|direct\|none\)\$\/i\.test\(mStr\)\) return ''/, '用户配了镜像就尊重镜像，不绕（off/direct/none 视为直连）')
   // 解析出来的地址仍必须过出网闸门
   assert.match(src, /assertSafeRemoteUrl\(url, \{ allowLoopbackForTest/, '候选地址都要过闸门')
 })
@@ -675,6 +676,7 @@ test('ensureRuntime：解压成功后删掉安装包，不在 runtimes/ 里留 3
     const out = await ensureRuntime('llamacpp-vulkan', {
       root,
       baseUrl: src.url(''),
+      allowLoopbackForTest: true,
       sha256: crypto.createHash('sha256').update(good).digest('hex'),
     })
     assert.ok(out.exe, '正常包必须装得上')

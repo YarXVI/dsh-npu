@@ -653,6 +653,45 @@ test('D-9：pinned 模型能对上既有槽位就复用，对不上才新建 mai
   }
 })
 
+test('2026-12-22 stale pinned 已删模型不阻断启动：忽略它并回退现有槽位（不再 422 Ling-3.0）', async () => {
+  const m = d9Models()
+  const stale = path.join(m.dir, 'Ling-3.0-tiny-deleted.gguf') // 不在 service.ggufs，也不在任何槽位
+  const cfg = baseConfig({
+    backendPref: 'llamacpp-cuda',
+    pinned: { 'llamacpp-cuda': stale },
+    slots: [
+      { id: 'vision-llamacpp-cuda', backend: 'llamacpp-cuda', model: m.vision, role: 'vision', enabled: true, llm: true },
+      { id: 'translate-llamacpp-cuda', backend: 'llamacpp-cuda', model: m.translate, role: 'translate', enabled: true, llm: true },
+      { id: 'chat-llamacpp-cuda', backend: 'llamacpp-cuda', model: m.chat, role: 'chat', enabled: true, llm: true },
+    ],
+  })
+  const h = d9Bind(harness(cfg), m)
+  await h.manager.switchBackend({ id: 'llamacpp-cuda', load: false })
+  const after = h.store.get()
+  assert.equal(after.backendPref, 'llamacpp-cuda')
+  assert.equal(after.slots.filter((x) => x.backend === 'llamacpp-cuda').length, 3, '不能因旧 pinned 多新建一个 main 槽位')
+  assert.ok(after.slots.some((x) => x.model === m.vision), '现有槽位必须保住')
+  assert.equal(after.pinned['llamacpp-cuda'], m.vision, 'stale pinned 应被 fallback 到的真实槽位模型替换')
+})
+
+test('2026-12-22 旧前端把已删 pinned 当显式 model 回传时也走槽位 fallback，不再 422', async () => {
+  const m = d9Models()
+  const stale = path.join(m.dir, 'Ling-3.0-tiny-deleted.gguf')
+  const cfg = baseConfig({
+    backendPref: 'llamacpp-cuda',
+    pinned: { 'llamacpp-cuda': stale },
+    slots: [
+      { id: 'vision-llamacpp-cuda', backend: 'llamacpp-cuda', model: m.vision, role: 'vision', enabled: true, llm: true },
+      { id: 'chat-llamacpp-cuda', backend: 'llamacpp-cuda', model: m.chat, role: 'chat', enabled: true, llm: true },
+    ],
+  })
+  const h = d9Bind(harness(cfg), m)
+  await h.manager.switchBackend({ id: 'llamacpp-cuda', load: false, model: stale })
+  const after = h.store.get()
+  assert.equal(after.slots.length, 2, '不应新建 Ling 的 main 槽位')
+  assert.equal(after.pinned['llamacpp-cuda'], m.vision, '旧 pinned 应被 fallback 槽位模型替换')
+})
+
 test('D-9：来回切换框架，既有槽位必须始终不变（幂等）', async () => {
   const m = d9Models()
   const h = d9Bind(harness(d9Config(m)), m)

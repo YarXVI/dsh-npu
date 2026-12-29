@@ -42,7 +42,7 @@ function switchTo(app, id) { choose(app, id); confirmSwitch(app) }
 
 test('宿主入口与页签：四模块、键盘切换、样式只用宿主 token', async () => {
   const app = await boot()
-  assert.deepEqual(app.registrations.map((r) => r.name), ['main', 'sidebar.panellist'])
+  assert.deepEqual(app.registrations.map((r) => r.name), ['main', 'sidebar.panellist', 'sidebar.panellist.trailing', 'conversation.input.dock'])
   // 2.0 清晰界面：页签只显示短标签；说明移入 title/aria-label，不再在页签里堆关键词。
   assert.deepEqual(tabs(app).map((n) => text(n).trim()), ['概览', '模型', '设置', '诊断'])
   assert.equal(tabs(app).filter((n) => n.props['aria-selected'] === true).length, 1)
@@ -399,7 +399,7 @@ test('卸载：读请求被 abort、写请求被 abort、定时器/监听/槽位
   assert.equal(write.options.signal.aborted, true)
   assert.equal(app.clearedTimers >= 1, true)
   assert.equal(app.listeners.size, 0)
-  assert.deepEqual(app.unregistered, ['sidebar.panellist', 'main'])
+  assert.deepEqual(app.unregistered, ['conversation.input.dock', 'sidebar.panellist.trailing', 'sidebar.panellist', 'main'])
   held.resolve(response({ ok: true, rev: 'late', config: fixture().config })); await flush()
   assert.equal(app.lateUpdates, 0)
 })

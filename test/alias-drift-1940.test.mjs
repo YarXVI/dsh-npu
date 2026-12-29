@@ -423,3 +423,21 @@ test('用户自定义的中文调用名永远不动', () => {
   assert.equal(s.alias, '对话模型')
   assert.equal(s.name, '对话模型')
 })
+
+test('用户显式改名为模型同干名（aliasExplicit:true）时不再被 normalizeSlot 覆写回 role', () => {
+  const { config, warnings } = normalizeConfig({
+    schema: 2,
+    backendPref: 'strata-cuda',
+    slots: [{
+      id: 'chat-strata-cuda',
+      backend: 'strata-cuda',
+      model: 'D:\\DSHQK\\SuiXin\\Mods\\Strata\\models\\qwen4-35b-a3b',
+      role: 'chat',
+      alias: 'Qwen4-35B-A3B',
+      aliasExplicit: true,
+    }],
+  })
+  assert.equal(config.slots[0].alias, 'Qwen4-35B-A3B', '用户显式别名必须保留')
+  assert.equal(config.slots[0].aliasExplicit, true)
+  assert.equal(warnings.some((w) => w.includes('Qwen4-35B-A3B')), false, '不应误报脏数据警告')
+})

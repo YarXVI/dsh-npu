@@ -67,6 +67,7 @@ test('下载 + 校验 + 解压 + 找到 exe（本地假源）', async () => {
     const { exe, downloaded } = await ensureRuntime('llamacpp-vulkan', {
       root,
       baseUrl: `http://127.0.0.1:${port}`,
+      allowLoopbackForTest: true,
       sha256: sha(zip),
     })
 
@@ -82,7 +83,7 @@ test('下载 + 校验 + 解压 + 找到 exe（本地假源）', async () => {
 
     // 第二次调用不应再下载
     const again = await ensureRuntime('llamacpp-vulkan', {
-      root, baseUrl: `http://127.0.0.1:${port}`, sha256: sha(zip),
+      root, baseUrl: `http://127.0.0.1:${port}`, allowLoopbackForTest: true, sha256: sha(zip),
     })
     assert.equal(again.downloaded, false, '已装好时不该重复下载')
 
@@ -106,6 +107,7 @@ test('sha256 不匹配时抛错，且不留下半截文件', async () => {
       () => ensureRuntime('llamacpp-vulkan', {
         root,
         baseUrl: `http://127.0.0.1:${port}`,
+        allowLoopbackForTest: true,
         sha256: 'deadbeef'.repeat(8),   // 故意给错的
       }),
       /校验失败/

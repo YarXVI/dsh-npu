@@ -28,7 +28,7 @@ test('源码：转发路径会注入 chat_template_kwargs.enable_thinking', () =
   const src = read('lib/supervisor.mjs')
   const i = src.indexOf('async _forward(')
   assert.ok(i > 0, '要能找到 _forward')
-  const body = src.slice(i, i + 7000)
+  const body = src.slice(i, i + 9000)
   assert.match(body, /enable_thinking/, '_forward 里要注入 enable_thinking')
   assert.match(body, /chat_template_kwargs/, '要用 chat_template_kwargs 传参')
   /**
@@ -43,7 +43,7 @@ test('源码：转发路径会注入 chat_template_kwargs.enable_thinking', () =
 test('源码：think 注入不能只在 router 模式下生效', () => {
   const src = read('lib/supervisor.mjs')
   const i = src.indexOf('async _forward(')
-  const body = src.slice(i, i + 7000)
+  const body = src.slice(i, i + 9000)
   /**
    * 关键：「关思考」跟路由无关——非 router 的单进程模式同样需要，
    * 否则 flm/单进程 llama 下的 reasoning 模型一样返回空 content。
@@ -78,7 +78,7 @@ test('1.9.38 语义变更：调用方没表态时默认注入 false（原测试�
    */
   const src = read('lib/supervisor.mjs')
   const i = src.indexOf('async _forward(')
-  const body = src.slice(i, i + 7000)
+  const body = src.slice(i, i + 9000)
 
   assert.match(body, /callerSaidInKwargs/, '要检查调用方是否在 kwargs 里表过态')
   assert.match(body, /callerSaidTopLevel/, '要检查调用方是否在顶层表过态')

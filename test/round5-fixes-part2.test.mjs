@@ -127,9 +127,11 @@ test('R5-CONFIG-03：SWR 后台刷新在飞时普通/force get 得到真实新�
   await sleep(20)
   assert.deepEqual(await cache2.get({ swr: true }), { n: 1 })
   const forced = cache2.get({ force: true })
-  assert.equal(calls2, 2)
+  await Promise.resolve()
+  await Promise.resolve()
+  assert.equal(calls2, 3)
   release2()
-  assert.deepEqual(await forced, { n: 2 })
+  assert.deepEqual(await forced, { n: 3 })
 
   let calls3 = 0
   let rejectGate = null
@@ -142,7 +144,9 @@ test('R5-CONFIG-03：SWR 后台刷新在飞时普通/force get 得到真实新�
   await sleep(20)
   assert.deepEqual(await cache3.get({ swr: true }), { n: 1 })
   const failing = cache3.get({ force: true })
-  assert.equal(calls3, 2)
+  await Promise.resolve()
+  await Promise.resolve()
+  assert.equal(calls3, 3)
   rejectGate()
   await assert.rejects(failing, /loader-boom/)
   assert.deepEqual(cache3.peek(), { n: 1 }, '后台失败不能覆盖旧值')

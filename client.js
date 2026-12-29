@@ -1,5 +1,5 @@
 /**
- * dsh-npu 浏览器侧面板（燧心 · Hearthcore）· 1.9.0 · 清晰界面 2026-12-19
+ * dsh-npu 浏览器侧面板（燧心 · Hearthcore 4.0）· 0.1.0
  *
  * 单文件 React 脚本（宿主 __ModuleLoader__ 注入 react），无构建期依赖。
  * 设计约束（本轮硬要求）：
@@ -33,7 +33,7 @@
  *   - 刚点亮的槽位有 20s 覆盖层，期间即便某次 state 未带 ready 也显示运行中；
  *   - >12s 未完成给「首次加载约 60–90 秒，请勿重复点击」的慢加载文案。
  *
- * 本文件是面板的唯一源码：单文件、无构建步骤，改完由宿主按 client 入口直接加载。
+ * 面板源码位于 ui-src/*，通过 `npm run build:client` 打包生成单文件 client.js（由宿主按 client 入口直接加载）。
  * 样式层是内联的 DSH 原生组件工具层（design/dsh-native-toolkit.css 的冻结副本）。
  */
 window.__ModuleLoader__.load({
@@ -45,11 +45,12 @@ window.__ModuleLoader__.load({
     const PANEL_ID = 'dsh-npu-panel'
     const ROUTE = '/plugins/dsh-npu/panel'
     const STYLE_ID = 'dsh-npu-panel-style'
-    const VERSION = '1.9.132'
+    const VERSION = '0.1.0'
     const TABS = [
       { id: 'start', label: '概览', sub: '服务状态与模型' },
+      { id: 'studio', label: '工坊', sub: '视频图文工作流与资源调度' },
       { id: 'models', label: '模型', sub: '已配置模型、模型库与运行时' },
-      { id: 'settings', label: '设置', sub: '服务接入、性能与运行环境' },
+      { id: 'settings', label: '设置', sub: '服务接入、调度与运行环境' },
       { id: 'diag', label: '诊断', sub: '自检与运行日志' },
     ]
     const MODES = [
@@ -126,12 +127,14 @@ window.__ModuleLoader__.load({
         ],
       },
       {
-        id: 'memory', title: '显存与缓存', desc: '用更省的精度存 KV 缓存，换取能开更长的上下文。',
+        id: 'memory', title: '显存与上下文缓存', desc: '用更省的精度与统一缓冲池存 KV 缓存，换取能开更长的上下文。',
         items: [
           { key: 'cache-type-k', label: 'K 缓存类型', kind: 'select', options: ['', 'f16', 'bf16', 'q8_0', 'q5_1', 'q5_0', 'q4_1', 'q4_0', 'iq4_nl', 'f32'], hint: 'Key 的存储精度。q8_0 通常几乎无损且省一半显存。' },
           { key: 'cache-type-v', label: 'V 缓存类型', kind: 'select', options: ['', 'f16', 'bf16', 'q8_0', 'q5_1', 'q5_0', 'q4_1', 'q4_0', 'iq4_nl', 'f32'], hint: 'Value 的存储精度，和 K 保持一致最稳。' },
           { key: 'load-mode', label: '模型加载方式', kind: 'select', options: ['', 'auto', 'mmap', 'mlock', 'mmap+mlock', 'none', 'dio'], hint: 'mlock 防止模型被换出到磁盘（内存要够）。' },
           { key: 'parallel', label: '并行请求数', kind: 'number', placeholder: '自动', min: 1, max: 64, hint: '同时服务几个请求，多开会按倍数占用 KV 缓存。' },
+          { key: 'kv-unified', label: '统一 KV 缓存池', kind: 'select', options: ['', 'true', 'false'], hint: '多并行槽位共享同一块 KV 缓存缓冲，显著节省长上下文显存。' },
+          { key: 'swa-full', label: '全尺寸滑动窗口缓存', kind: 'select', options: ['', 'true', 'false'], hint: 'SWA 混合架构模型保留完整窗口缓存，提高多轮长对话复用命中率。' },
         ],
       },
       {
@@ -153,11 +156,43 @@ window.__ModuleLoader__.load({
           { key: 'split-mode', label: '多卡拆分方式', kind: 'select', options: ['', 'layer', 'row', 'none'], hint: '多张显卡时怎么切分模型。单卡无需设置。' },
           { key: 'main-gpu', label: '主显卡序号', kind: 'number', placeholder: '0', min: 0, max: 63, hint: '多卡时 KV 缓存放哪张卡。' },
           { key: 'n-cpu-moe', label: 'MoE 层放 CPU 数量', kind: 'number', placeholder: '0', min: 0, max: 1024, hint: 'MoE 模型可把部分专家层留在 CPU，省显存。' },
+          { key: 'cpu-moe', label: '全部专家留 CPU (cpu-moe)', kind: 'select', options: ['', 'true', 'false'], hint: '把所有 MoE 专家权重放在 CPU/内存，节省显存。' },
+          { key: 'threads-batch', label: '批处理线程数', kind: 'number', placeholder: '自动', min: -1, max: 256, hint: '提示词预填充阶段使用的 CPU 线程；留空跟随 CPU 线程数。' },
+          { key: 'moe-cache-mib', label: 'MoE 专家 GPU 缓存（MiB）', kind: 'number', placeholder: '0', min: 0, max: 1048576, hint: '为留在 CPU 的 MoE 专家在显存开热缓存；0=关闭。实测部分模型上会明显拖慢 decode，改后请对比。' },
+          { key: 'moe-cache-cpu-share', label: 'MoE 缓存未命中走 CPU 比例', kind: 'number', placeholder: '0.0', min: 0, max: 1, hint: '0=未命中时上传 GPU 计算，1=全部由 CPU 计算；仅 MoE 专家 GPU 缓存 >0 时生效。' },
+          { key: 'no-mmproj-offload', label: '视觉模块留存 CPU（省显存）', kind: 'select', options: ['', 'true', 'false'], hint: '开启（true）后 mmproj 视觉投影层不卸载到 GPU，可节省显存。' },
+          { key: 'prio', label: '进程优先级', kind: 'select', options: ['', '-1', '0', '1', '2', '3'], hint: 'low(-1) 到 realtime(3)，一般不动。' },
+        ],
+      },
+      {
+        id: 'adv-context', title: '进阶上下文与 RoPE', desc: '上下文移位、检查点复用、生成上限及 RoPE / YaRN 长上下文扩展参数。',
+        items: [
+          { key: 'ctx-checkpoints', label: '上下文检查点数', kind: 'number', placeholder: '32', min: 0, max: 1024, hint: '每个槽位保留的上下文检查点数量，用于长对话或压缩后复用 KV。' },
           { key: 'no-context-shift', label: '关闭上下文移位', kind: 'select', options: ['', 'true', 'false'], hint: '上下文满时不再丢弃最早内容，而是停止生成。' },
           { key: 'cache-reuse', label: '缓存复用最小块', kind: 'number', placeholder: '0', min: 0, max: 65536, hint: '相近前缀复用 KV 缓存，加快多轮对话。' },
           { key: 'keep', label: '保留起始 token 数', kind: 'number', placeholder: '0', min: -1, max: 1048576, hint: '上下文移位时强制保留开头 N 个 token。' },
           { key: 'n-predict', label: '最大生成长度', kind: 'number', placeholder: '-1', min: -1, max: 1048576, hint: '-1 = 不限制。' },
-          { key: 'prio', label: '进程优先级', kind: 'select', options: ['', '-1', '0', '1', '2', '3'], hint: 'low(-1) 到 realtime(3)，一般不动。' },
+          { key: 'rope-scaling', label: 'RoPE 上下文缩放', kind: 'select', options: ['', 'none', 'linear', 'yarn'], hint: '扩展超长上下文的缩放方式；常规使用留空（跟随 GGUF 默认）。' },
+          { key: 'rope-freq-base', label: 'RoPE 基础频率', kind: 'number', placeholder: '0（模型默认）', min: 0, max: 100000000, hint: '覆盖模型默认的 RoPE base frequency；0 = 不覆盖。' },
+          { key: 'rope-freq-scale', label: 'RoPE 频率缩放因子', kind: 'number', placeholder: '0（自动）', min: 0, max: 100, hint: '按比例缩放 RoPE 频率（如 0.5 约等于 2x 扩展）；0 = 自动。' },
+          { key: 'yarn-ext-factor', label: 'YaRN 扩展因子', kind: 'number', placeholder: '-1', min: -1, max: 100, hint: 'YaRN 混合扩展因子；-1 = 自动，0 = 关闭。' },
+          { key: 'yarn-attn-factor', label: 'YaRN 注意力缩放', kind: 'number', placeholder: '1.0', min: 0, max: 100, hint: 'YaRN 注意力温度缩放因子，默认 1.0。' },
+        ],
+      },
+      {
+        id: 'adv-spec', title: '投机解码与查找表', desc: 'MTP 草稿长度、ngram 查找表落盘位置等（llama.cpp 高级项）。',
+        items: [
+          { key: 'spec-type', label: '投机解码类型', kind: 'select', options: ['', 'none', 'draft-simple', 'draft-mtp', 'draft-eagle3', 'ngram-simple', 'ngram-map-k', 'ngram-map-k4v', 'ngram-mod', 'ngram-cache'], hint: 'MTP 草稿模型用 draft-mtp；ngram 查找表类别用 ngram-*。' },
+          { key: 'spec-draft-n-max', label: 'MTP 草稿 token 数', kind: 'number', placeholder: '3', min: 0, max: 64, hint: '每次投机最多起草几个 token（默认 3；Qwen4 MTP 实测 2 更快更稳）。' },
+          { key: 'spec-draft-n-min', label: 'MTP 最少草稿 token 数', kind: 'number', placeholder: '0', min: 0, max: 64, hint: '每次投机至少起草几个 token；0=不设下限。' },
+          { key: 'spec-draft-p-min', label: '草稿最低接受概率', kind: 'number', placeholder: '0.0', min: 0, max: 1, hint: 'greedy 草稿的最低概率阈值；0=不设限。' },
+          { key: 'spec-draft-sampling', label: '草稿采样方式', kind: 'select', options: ['', 'greedy', 'probabilistic'], hint: 'greedy 取 argmax；probabilistic 按概率采样（温度较高时可试）。' },
+          { key: 'n-gpu-layers-draft', label: 'MTP 草稿 GPU 卸载层数', kind: 'number', placeholder: '自动', min: 0, max: 256, hint: 'MTP 草稿模型放多少层到显卡；0 = 纯 CPU 省显存。' },
+          { key: 'ctx-size-draft', label: 'MTP 草稿上下文长度', kind: 'number', placeholder: '0（跟随主模型）', min: 0, max: 1048576, hint: '草稿模型的上下文窗口；0 = 跟随主模型。' },
+          { key: 'cache-type-k-draft', label: 'MTP 草稿 K 缓存类型', kind: 'select', options: ['', 'f16', 'bf16', 'q8_0', 'q5_1', 'q5_0', 'q4_1', 'q4_0', 'iq4_nl', 'f32'], hint: '草稿模型 KV 缓存 Key 精度。' },
+          { key: 'cache-type-v-draft', label: 'MTP 草稿 V 缓存类型', kind: 'select', options: ['', 'f16', 'bf16', 'q8_0', 'q5_1', 'q5_0', 'q4_1', 'q4_0', 'iq4_nl', 'f32'], hint: '草稿模型 KV 缓存 Value 精度。' },
+          { key: 'lookup-cache-static', label: 'ngram 静态查找表（SSD 路径）', kind: 'text', placeholder: '例如 D:/dsh-npu/.cache/ngram.static.bin', hint: '对应 --lookup-cache-static：只读预建表，放 SSD，启动时载入。' },
+          { key: 'lookup-cache-dynamic', label: 'ngram 动态查找表（SSD 路径）', kind: 'text', placeholder: '例如 D:/dsh-npu/.cache/ngram.dynamic.bin', hint: '对应 --lookup-cache-dynamic：运行时更新的表，写回该 SSD 文件。' },
         ],
       },
       {
@@ -179,22 +214,87 @@ window.__ModuleLoader__.load({
      */
     const STRATA_PARAM_GROUPS = [
       {
-        id: 'strata-common', title: 'Strata 参数',
-        desc: '传给 strata launch 的常用参数；其它选项可在「高级」里直接填写命令行。',
+        id: 'strata-common', title: '上下文与思考',
+        desc: '传给 strata launch 的核心参数；最大上下文自动跟随模型文件上限。',
         items: [
-          { key: 'ctx-size', label: '上下文长度', kind: 'number', placeholder: '8192', hint: '传给 strata launch --context；越大越吃显存。', min: 128, max: 1048576 },
+          {
+            key: 'ctx-size', label: '上下文长度', kind: 'slider',
+            slider: 'model.contextLength', step: 1024, fallback: 8192, min: 128, max: 1048576,
+            hint: '传给 strata launch --context；越大越吃显存。',
+          },
           { key: 'parallel', label: '并行请求数', kind: 'number', placeholder: '自动', hint: '传给 strata launch --parallel（1–64）；同时服务的请求越多，占用显存越大。', min: 1, max: 64 },
           { key: 'thinking', label: '思考模式', kind: 'select', options: ['', 'on', 'off'], hint: '传给 strata launch --thinking；留空由引擎按模型默认决定。' },
+          { key: 'effort', label: '思考强度', kind: 'select', options: ['', 'low', 'medium', 'high'], hint: '传给 strata launch --effort；控制深度思考推理步数。' },
+        ],
+      },
+      {
+        id: 'strata-memory', title: '显存、KV 与 MoE 调度',
+        desc: '控制 Strata 的 KV 量化精度、显存/内存预算、PLE 表精度与重叠传输。',
+        items: [
+          { key: 'kv-quant', label: 'KV 缓存精度', kind: 'select', options: ['', 'int8', 'k8v4', 'fp16', 'bf16'], hint: 'Strata serve --kv：int8 / k8v4 可大幅降低长上下文显存占用。' },
+          { key: 'adapt-overlap', label: '自适应重叠传输', kind: 'select', options: ['', '1', '0'], hint: 'STRATA_ADAPT_OVERLAP：1=开启计算与专家加载重叠，通常可提速。' },
+          { key: 'vram-budget-gib', label: '显存预算（GiB）', kind: 'number', placeholder: '自动', min: 0, max: 256, hint: '传给 --vram-budget-gib；留空由引擎按空闲显存自动规划。' },
+          { key: 'ram-budget-gib', label: '内存预算（GiB）', kind: 'number', placeholder: '自动', min: 0, max: 1024, hint: '传给 --ram-budget-gib；限制 Strata 使用的系统内存上限。' },
+          { key: 'expert-vram', label: '常驻显存专家数', kind: 'number', placeholder: '自动', min: 0, max: 1024, hint: '传给 --expert-vram；指定常驻 GPU 的 MoE 专家缓存数量。' },
+          { key: 'cpu-coexec', label: 'CPU 协同执行', kind: 'select', options: ['', 'auto', 'on', 'off'], hint: '传给 --cpu-coexec；显存紧张时允许 CPU 协同计算冷专家。' },
+          { key: 'ple', label: 'PLE 表精度', kind: 'select', options: ['', 'q4', 'q8'], hint: '传给 --ple；留空按磁盘实际下载的 PLE 文件自动识别。' },
         ],
       },
     ]
+    const STRATA_MTP_PARAM_ITEMS = [
+      { key: 'draft-tokens', label: 'MTP 投机草稿 token 数', kind: 'number', placeholder: '自动（如 2–3）', min: 0, max: 8, hint: '传给 --draft-tokens / --spec；0=关闭投机，Qwen4 实测 2–3 较稳。' },
+      { key: 'draft-vocab', label: 'MTP 草稿词表大小', kind: 'number', placeholder: '自动', min: 0, max: 500000, hint: '传给 --draft-vocab；留空使用模型默认词表大小。' },
+    ]
+    const FLM_PARAM_GROUPS = [
+      {
+        id: 'flm-context', title: 'NPU 上下文设置',
+        desc: '传给 FastFlowLM（--ctx-len）；其它参数可在「高级命令行」填写。',
+        items: [
+          {
+            key: 'ctx-size', label: '上下文长度', kind: 'slider',
+            slider: 'model.contextLength', step: 1024, fallback: 8192, min: 128, max: 131072,
+            hint: '对应 FastFlowLM --ctx-len；过大可能导致 NPU 内存不足。',
+          },
+        ],
+      },
+    ]
+    const OGA_PARAM_GROUPS = [
+      {
+        id: 'oga-context', title: 'AMD OGA 混合引擎上下文',
+        desc: '最大上下文自动跟随 genai_config.json 中的模型上限。',
+        items: [
+          {
+            key: 'ctx-size', label: '上下文长度', kind: 'slider',
+            slider: 'model.contextLength', step: 1024, fallback: 8192, min: 128, max: 131072,
+            hint: '受限于混合模型包声明的 context_length / hybrid_opt_max_seq_length。',
+          },
+        ],
+      },
+    ]
+    const MTP_PARAM_KEYS = ['spec-type', 'spec-draft-n-max', 'spec-draft-n-min', 'spec-draft-p-min', 'spec-draft-sampling', 'n-gpu-layers-draft', 'ctx-size-draft', 'cache-type-k-draft', 'cache-type-v-draft']
+    const MTP_PARAM_ITEMS = (ADV_PARAM_GROUPS.find((g) => g.id === 'adv-spec')?.items || []).filter((i) => MTP_PARAM_KEYS.includes(i.key))
+    const MMPROJ_OFFLOAD_ITEM = (ADV_PARAM_GROUPS.find((g) => g.id === 'adv-perf')?.items || []).find((i) => i.key === 'no-mmproj-offload') || null
     /** 第三轮 UI-07：前端保存前按同一份参数表校验数值；越界不提交，给出明确错误（后端仍会再校验）。 */
-    const NUMERIC_PARAM_LIMITS = new Map(
-      [...PARAM_GROUPS, ...ADV_PARAM_GROUPS, ...STRATA_PARAM_GROUPS]
-        .flatMap((g) => g.items)
-        .filter((i) => i.kind === 'number' && (i.min != null || i.max != null))
-        .map((i) => [i.key, { min: i.min, max: i.max }]),
-    )
+    const NUMERIC_PARAM_LIMITS = (() => {
+      const map = new Map()
+      const items = [...PARAM_GROUPS, ...ADV_PARAM_GROUPS, ...STRATA_PARAM_GROUPS, { items: STRATA_MTP_PARAM_ITEMS }, ...FLM_PARAM_GROUPS, ...OGA_PARAM_GROUPS]
+        .flatMap((g) => g.items || [])
+      for (const i of items) {
+        if ((i.kind !== 'number' && i.kind !== 'slider') || (i.min == null && i.max == null)) continue
+        const prev = map.get(i.key)
+        if (!prev) {
+          map.set(i.key, { min: i.min, max: i.max })
+        } else {
+          map.set(i.key, {
+            min: prev.min != null && i.min != null ? Math.min(prev.min, i.min) : (prev.min ?? i.min),
+            max: prev.max != null && i.max != null ? Math.max(prev.max, i.max) : (prev.max ?? i.max),
+          })
+        }
+      }
+      const nglLim = map.get('n-gpu-layers')
+      if (nglLim && nglLim.max != null && nglLim.max < 2048) nglLim.max = 2048
+      return map
+    })()
     /**
      * 1.9.127：空闲 CD（冷却）时间 —— 对外按分钟（允许 0–10080 的整数），配置内部仍存 idleSec 秒。
      * 用户要求：不写死 180 秒，改为调用表里可点击设置，单位分钟。
@@ -231,3675 +331,1627 @@ window.__ModuleLoader__.load({
     /** 1.9.79：strata 也要能绑定到具体显卡（它用 --gpu <物理序号>） */
     const DEVICE_BINDING_BACKENDS = ['llamacpp-vulkan', 'llamacpp-rocm', 'llamacpp-cuda', 'strata']
     // 后端 requireConfirm 的六条破坏性路由：面板必须都有入口，且两段确认 + confirm:true
-    const CONFIRM_ROUTES = ['runtime/remove', 'flm/migrate', 'model/delete', 'mods/tidy', 'slot/evict', 'startup-args/reset', 'updates/check', 'oga/setup/start', 'strata/install', 'strata/install-variant']
+    const CONFIRM_ROUTES = ['runtime/remove', 'flm/migrate', 'model/delete', 'mods/tidy', 'slot/evict', 'slots/evict', 'startup-args/reset', 'updates/check', 'oga/setup/start', 'strata/install', 'strata/install-variant', 'strata/remove', 'tts/remove', 'oga/remove', 'hub/remove', 'sd/remove', 'workflow/delete', 'workflow/prune', 'boot/enable', 'boot/disable']
     const TOKEN_PLACEHOLDER = /^(?:[•*·xX\-\s]{4,}|已设置.*|留空.*|未设置.*)$/
     const SLOW_LOAD_MS = 12000
     const OVERLAY_MS = 20000
 
     /* ------------------------------------------------------------ CSS ---- */
     /* 前段：DSH 原生组件工具层（构建时内联；不含面板私有变量）。 */
-    const TOOLKIT_CSS = String.raw`/* ============================================================================
- * dsh-native-toolkit.css · 「DSH 原版风格」面板工具层 v1.0.0
- *
- * 目标：给 DSH 插件面板（dsh-npu / dsh-disaster-recovery 同类）提供一套语义化
- *       class，外观 100% 由 DSH design-platform 的 --dsw-* token 决定。
- *
- * 铁律（verify-css.mjs 会逐条断言）：
- *   1. 只引用 token：任何颜色/圆角/字体都写成 var(--dsw-…)/var(--ds-…, 兜底)；
- *   2. 文件里出现的颜色字面量只允许出现在 var() 的第二参数（fallback）里；
- *   3. 不写 !important、不写 @media (prefers-color-scheme)、不写
- *      body[data-ds-dark-theme] 子选择器 —— 深浅色由 token 自己切；
- *   4. 不定义自己的 CSS 变量（--nui-* 之类），避免出现第二套"事实源"；
- *   5. 不用 emoji / 渐变 / 重阴影 / 品牌蓝紫；图标一律内联 SVG + currentColor。
- *
- * 挂载方式（面板侧）：
- *   const css = TOOLKIT_CSS  // 本文件内容，随插件一起打包
- *   <link rel="stylesheet" href=".../dsh-native-toolkit.css">  // 或用 <style> 注入
- *   前提：宿主已注入 design-platform token（body / body[data-ds-dark-theme]）。
- *
- * 版式来源：DSH Web 前端真实组件（_switch_1ik0f / _tag_brmue / _button_1rv3m /
- *   _tab_1p79o / _field_bjqpo）+ 同门插件 dsh-disaster-recovery 的 DSH 原生复刻。
- * 详细取值见同目录 DSH-NATIVE-SPEC.md。
- * ========================================================================== */
-
-/* ───────────────────────────── 0. 页面骨架 ───────────────────────────── */
-
-.nui-page {
-  box-sizing: border-box;
-  display: flex;
-  flex-direction: column;
-  height: 100%;
-  max-height: 100dvh;
-  overflow-y: auto;
-  overflow-x: hidden;
-  overscroll-behavior: contain;
-  scrollbar-gutter: stable;
-  padding: 20px 28px 56px;
-  background: transparent;
-  color: var(--dsw-alias-label-primary, #0f1115);
-  font-family: var(--dsw-font-family, -apple-system, BlinkMacSystemFont, "Segoe UI", "PingFang SC", "Microsoft YaHei", sans-serif);
-  font-size: 14px;
-  line-height: 22px;
-  -webkit-font-smoothing: antialiased;
-  overflow-wrap: anywhere;
-}
-
-.nui-page *,
-.nui-page *::before,
-.nui-page *::after {
-  box-sizing: border-box;
-}
-
-/* 内容列：固定 860px 版心，页面再宽也只居中，不铺满 */
-.nui-page > * {
-  flex: none;
-  width: 100%;
-  max-width: 860px;
-  margin-left: auto;
-  margin-right: auto;
-}
-
-/**
- * 1.9.51 修**遮罩只盖中间一条、两侧漏光**（用户截图：一条竖条，两边露内容）。
- *
- * 根因是上面那条「版心」规则和浮层撞了：
- *   .nui-page > * 给**所有直接子元素**加了 max-width:860px + margin:auto，
- *   而 .dnp-modal-mask 正是 .nui-page 的直接子元素（弹窗挂在根节点末尾）。
- *   于是 position:fixed + inset:0 虽然把定位撑到了视口四边，
- *   宽度却被 max-width:860px 压住、又被 margin:auto 居中 ——
- *   结果就是一条 860px 宽的竖条，两侧完全没遮住。
- *
- * 修法：**浮层豁免版心规则**。
- * 用 .nui-page > .dnp-modal-mask（0,2,0）压过 .nui-page > *（0,1,0），
- * 否则同权重下后写的不一定赢。
- *
- * 为什么这里只列遮罩、不列 toast：
- *   .dnp-toast 自带 max-width:min(420px,…)（0,2,0，本来就压过版心规则），
- *   宽度被限住后 right:24px 定位是正常的。若把它也 max-width:none，
- *   反而会让它按 width:100% 从右侧反向撑出屏幕——所以不动它。
- */
-.nui-page > .dnp-modal-mask {
-  max-width: none;
-  margin-left: 0;
-  margin-right: 0;
-}
-
-/* 页头：左（图标 + 标题/副标题），右（状态徽标 / 动作） */
-.nui-head {
-  display: flex;
-  align-items: flex-start;
-  justify-content: space-between;
-  gap: 20px;
-}
-
-.nui-head-main {
-  display: flex;
-  gap: 12px;
-  min-width: 0;
-}
-
-/* 34×34 图标砖：中性底，不用品牌色，图标用 currentColor */
-.nui-mark {
-  flex: none;
-  width: 34px;
-  height: 34px;
-  display: grid;
-  place-items: center;
-  border: .5px solid var(--dsw-alias-border-l2, rgba(0, 0, 0, .1));
-  border-radius: var(--dsw-radius-sm, 8px);
-  background: var(--dsw-alias-bg-module-platform, #f5f6f7);
-  color: var(--dsw-alias-label-secondary, #61666b);
-}
-
-.nui-mark > svg {
-  display: block;
-  width: 16px;
-  height: 16px;
-}
-
-.nui-title {
-  margin: 0;
-  font-size: 16px;
-  line-height: 24px;
-  font-weight: 500;
-  letter-spacing: 0;
-  color: var(--dsw-alias-label-primary, #0f1115);
-}
-
-.nui-sub {
-  display: flex;
-  align-items: center;
-  gap: 8px;
-  flex-wrap: wrap;
-  margin-top: 2px;
-  font-size: 12px;
-  line-height: 18px;
-  color: var(--dsw-alias-label-tertiary, #81858c);
-}
-
-.nui-head-actions {
-  flex: none;
-  display: flex;
-  align-items: center;
-  gap: 8px;
-  padding-top: 2px;
-}
-
-/* 页头右上状态徽标：发丝边药丸 + 状态点 */
-.nui-status {
-  display: inline-flex;
-  align-items: center;
-  gap: 6px;
-  height: 28px;
-  padding: 0 10px;
-  border: .5px solid var(--dsw-alias-border-l2, rgba(0, 0, 0, .1));
-  border-radius: 999px;
-  background: var(--dsw-alias-bg-module-platform, #f5f6f7);
-  color: var(--dsw-alias-label-secondary, #61666b);
-  font-size: 12px;
-  line-height: 18px;
-  white-space: nowrap;
-}
-
-/* 文本页签 + 选中下划线（横贯的 .5px 发丝底线） */
-.nui-tabs {
-  display: flex;
-  align-items: stretch;
-  gap: 22px;
-  margin: 12px 0 16px;
-  border-bottom: .5px solid var(--dsw-alias-border-l2, rgba(0, 0, 0, .1));
-  overflow-x: auto;
-  scrollbar-width: none;
-}
-
-.nui-tabs::-webkit-scrollbar {
-  display: none;
-}
-
-.nui-tab {
-  appearance: none;
-  flex: none;
-  margin-bottom: -.5px;
-  padding: 0 1px 9px;
-  border: 0;
-  border-bottom: 2px solid transparent;
-  background: transparent;
-  color: var(--dsw-alias-label-tertiary, #81858c);
-  font-family: inherit;
-  font-size: 14px;
-  line-height: 22px;
-  font-weight: 400;
-  white-space: nowrap;
-  cursor: pointer;
-  transition: color var(--ds-transition-duration-fast, .1s) var(--ds-ease-in-out, ease),
-    border-color var(--ds-transition-duration-fast, .1s) var(--ds-ease-in-out, ease);
-}
-
-.nui-tab:hover {
-  color: var(--dsw-alias-label-secondary, #61666b);
-}
-
-.nui-tab[aria-selected="true"],
-.nui-tab.is-active {
-  color: var(--dsw-alias-label-primary, #0f1115);
-  font-weight: 500;
-  border-bottom-color: var(--dsw-alias-label-primary, #0f1115);
-}
-
-.nui-tab:focus-visible {
-  outline: var(--dsw-focus-ring-width, 2px) solid var(--dsw-focus-ring-color, #4176e6);
-  outline-offset: 2px;
-  border-radius: var(--dsw-radius-xs, 4px);
-}
-
-/* 页签面板容器 */
-.nui-body {
-  display: block;
-  margin: 0;
-  padding: 0;
-}
-
-/* 页脚：左侧品牌/版本（中性色，不用琥珀色品牌位），右侧说明 */
-.nui-footer {
-  display: flex;
-  align-items: center;
-  justify-content: space-between;
-  gap: 16px;
-  margin-top: auto;
-  padding: 14px 2px 0;
-  font-size: 11.5px;
-  line-height: 16px;
-  color: var(--dsw-alias-label-caption, #adb2b8);
-}
-
-.nui-footer > * {
-  min-width: 0;
-}
-
-/* ───────────────────────────── 1. 卡片 ───────────────────────────── */
-
-.nui-card {
-  position: relative;
-  margin: 0;
-  border: .5px solid var(--dsw-alias-settings-card-stroke, rgba(0, 0, 0, .16));
-  border-radius: var(--dsw-radius-md, 12px);
-  background: var(--dsw-alias-settings-card-fill, #fff);
-  color: var(--dsw-alias-label-primary, #0f1115);
-  overflow: hidden;
-}
-
-.nui-card-head {
-  display: flex;
-  align-items: center;
-  gap: 7px;
-  padding: 15px 16px 0;
-  font-size: 13px;
-  line-height: 20px;
-  font-weight: 600;
-  color: var(--dsw-alias-label-primary, #0f1115);
-}
-
-.nui-card-body {
-  padding: 8px 16px 15px;
-  font-size: 12px;
-  line-height: 18px;
-  color: var(--dsw-alias-label-secondary, #61666b);
-}
-
-/* 没有 .nui-card-head 时，正文自己撑出上下内边距 */
-.nui-card-body:first-child {
-  padding-top: 15px;
-}
-
-/* 卡片内首行不重复 draw 上边线 */
-.nui-card > .nui-rows:first-child {
-  border-top: 0;
-}
-
-/* 可点击卡片（设置九宫格）：hover 用 token 交互底，不换色相 */
-.nui-card.is-click {
-  cursor: pointer;
-  transition: background var(--ds-transition-duration-fast, .1s) var(--ds-ease-in-out, ease);
-}
-
-.nui-card.is-click:hover {
-  background: var(--dsw-alias-interactive-bg-hover, rgba(38, 49, 72, .06));
-}
-
-.nui-card.is-click:focus-visible {
-  outline: var(--dsw-focus-ring-width, 2px) solid var(--dsw-focus-ring-color, #4176e6);
-  outline-offset: 2px;
-}
-
-/* 卡片右上「>」指示：用边框画，不用图标字体 */
-.nui-card-go {
-  margin-left: auto;
-  flex: none;
-  width: 7px;
-  height: 7px;
-  border-right: 1.5px solid var(--dsw-alias-label-tertiary, #81858c);
-  border-bottom: 1.5px solid var(--dsw-alias-label-tertiary, #81858c);
-  transform: rotate(-45deg);
-}
-
-/* 两栏卡片网格（设置页）：>=980 两栏，<760 单列 */
-.nui-grid {
-  display: grid;
-  grid-template-columns: repeat(2, minmax(0, 1fr));
-  gap: 12px;
-  margin-top: 16px;
-}
-
-.nui-span-2 {
-  grid-column: 1 / -1;
-}
-
-/* ───────────────────────────── 2. 分区 / 整宽行 ───────────────────────────── */
-
-.nui-sect {
-  margin-top: 26px;
-}
-
-.nui-sect:first-child {
-  margin-top: 0;
-}
-
-.nui-sect-head {
-  display: flex;
-  align-items: center;
-  justify-content: space-between;
-  gap: 12px;
-  min-height: 22px;
-  flex-wrap: wrap;
-}
-
-.nui-sect-title {
-  display: flex;
-  align-items: center;
-  gap: 8px;
-  flex-wrap: wrap;
-  font-size: 12px;
-  line-height: 18px;
-  font-weight: 500;
-  color: var(--dsw-alias-label-secondary, #61666b);
-}
-
-.nui-sect-side {
-  display: flex;
-  align-items: center;
-  gap: 8px;
-  flex-wrap: wrap;
-  font-size: 12px;
-  line-height: 18px;
-  color: var(--dsw-alias-label-tertiary, #81858c);
-}
-
-/* 整宽行组：容器只画顶线，行画底线（DSH 设置页的真实形态） */
-.nui-rows {
-  margin-top: 2px;
-  border-top: .5px solid var(--dsw-alias-border-l2, rgba(0, 0, 0, .1));
-}
-
-.nui-row {
-  display: flex;
-  align-items: center;
-  justify-content: space-between;
-  gap: 24px;
-  padding: 14px 0;
-  border-bottom: .5px solid var(--dsw-alias-border-l2, rgba(0, 0, 0, .1));
-  min-width: 0;
-}
-
-.nui-row:last-child {
-  border-bottom: 0;
-}
-
-.nui-row-main {
-  flex: 1;
-  min-width: 0;
-}
-
-.nui-row-title {
-  display: flex;
-  align-items: center;
-  gap: 8px;
-  flex-wrap: wrap;
-  font-size: 14px;
-  line-height: 22px;
-  font-weight: 400;
-  color: var(--dsw-alias-label-primary, #0f1115);
-}
-
-.nui-row-desc {
-  margin-top: 2px;
-  font-size: 12px;
-  line-height: 18px;
-  color: var(--dsw-alias-label-tertiary, #81858c);
-}
-
-.nui-row-note {
-  margin-top: 2px;
-  font-size: 11.5px;
-  line-height: 16px;
-  color: var(--dsw-alias-label-tertiary, #81858c);
-}
-
-.nui-row-ctl {
-  flex: none;
-  display: flex;
-  align-items: center;
-  gap: 8px;
-  flex-wrap: wrap;
-  justify-content: flex-end;
-}
-
-/* 表单型行：控件落到下一行，左对齐 */
-.nui-row.is-stack {
-  align-items: flex-start;
-}
-
-.nui-row.is-stack .nui-row-ctl {
-  padding-top: 2px;
-  justify-content: flex-start;
-}
-
-/* 行内一组控件（标签 + 输入 + 按钮） */
-.nui-inline {
-  display: flex;
-  align-items: center;
-  gap: 8px;
-  flex-wrap: wrap;
-  min-width: 0;
-}
-
-.nui-label {
-  font-size: 11.5px;
-  line-height: 16px;
-  color: var(--dsw-alias-label-tertiary, #81858c);
-  white-space: nowrap;
-}
-
-/* ───────────────────────────── 3. 按钮 ───────────────────────────── */
-
-.nui-btn {
-  appearance: none;
-  display: inline-flex;
-  align-items: center;
-  justify-content: center;
-  gap: 6px;
-  height: 28px;
-  padding: 0 10px;
-  margin: 0;
-  border: 0;
-  border-radius: var(--dsw-radius-sm, 8px);
-  background: transparent;
-  color: var(--dsw-alias-label-primary, #0f1115);
-  font-family: inherit;
-  font-size: 13px;
-  line-height: 20px;
-  font-weight: 400;
-  white-space: nowrap;
-  cursor: pointer;
-  user-select: none;
-  transition: background var(--ds-transition-duration-fast, .1s) var(--ds-ease-in-out, ease),
-    color var(--ds-transition-duration-fast, .1s) var(--ds-ease-in-out, ease),
-    opacity var(--ds-transition-duration-fast, .1s) var(--ds-ease-in-out, ease);
-}
-
-.nui-btn:hover:not(:disabled) {
-  background: var(--dsw-alias-interactive-bg-hover, rgba(38, 49, 72, .06));
-}
-
-.nui-btn:active:not(:disabled) {
-  background: var(--dsw-alias-interactive-bg-active, rgba(38, 49, 72, .1));
-}
-
-.nui-btn:focus-visible {
-  outline: var(--dsw-focus-ring-width, 2px) solid var(--dsw-focus-ring-color, #4176e6);
-  outline-offset: 2px;
-}
-
-.nui-btn:disabled,
-.nui-btn[aria-disabled="true"] {
-  opacity: .45;
-  cursor: default;
-}
-
-.nui-btn > svg {
-  display: block;
-  width: 16px;
-  height: 16px;
-  flex: none;
-}
-
-/* 主按钮 = DSH 的「黑白对比色」按钮，不是彩色品牌按钮 */
-.nui-btn.primary {
-  padding: 0 12px;
-  background: var(--dsw-alias-button-primary-fill, #0f1115);
-  color: var(--dsw-alias-label-primary-foreground, #fff);
-  font-weight: 500;
-}
-
-.nui-btn.primary:hover:not(:disabled) {
-  background: var(--dsw-alias-button-primary-hover, #43454a);
-}
-
-.nui-btn.primary:active:not(:disabled) {
-  background: var(--dsw-alias-button-primary-hover, #43454a);
-}
-
-.nui-btn.primary:disabled {
-  background: var(--dsw-alias-button-primary-dimmed, #ebeef2);
-  color: var(--dsw-alias-label-primary-foreground, #fff);
-  opacity: 1;
-}
-
-/* 次按钮 = 发丝描边幽灵按钮（DSH outline 形态） */
-.nui-btn.secondary {
-  border: .5px solid var(--dsw-alias-border-l3, rgba(0, 0, 0, .12));
-  background: transparent;
-  color: var(--dsw-alias-label-primary, #0f1115);
-}
-
-.nui-btn.secondary:hover:not(:disabled) {
-  background: var(--dsw-alias-interactive-bg-hover, rgba(38, 49, 72, .06));
-  border-color: var(--dsw-alias-border-l4, rgba(0, 0, 0, .16));
-}
-
-/* 幽灵按钮 = 无边框纯文字，次一级 */
-.nui-btn.ghost {
-  color: var(--dsw-alias-label-secondary, #61666b);
-}
-
-.nui-btn.ghost:hover:not(:disabled) {
-  background: var(--dsw-alias-interactive-bg-hover, rgba(38, 49, 72, .06));
-  color: var(--dsw-alias-label-primary, #0f1115);
-}
-
-/* 危险按钮：文字用 error token，hover 用 DSH 自带的 danger 交互底 */
-.nui-btn.danger {
-  color: var(--dsw-alias-state-error-primary, #ec1313);
-}
-
-.nui-btn.danger:hover:not(:disabled) {
-  background: var(--dsw-alias-interactive-bg-hover-danger, rgba(236, 19, 19, .05));
-}
-
-/* 小号按钮：12/18，高度 24 */
-.nui-btn.sm {
-  height: 24px;
-  padding: 0 8px;
-  border-radius: var(--dsw-radius-xs, 4px);
-  font-size: 12px;
-  line-height: 18px;
-}
-
-/* 纯图标按钮 */
-.nui-btn.icon {
-  width: 28px;
-  padding: 0;
-}
-
-.nui-btn.icon.sm {
-  width: 24px;
-  padding: 0;
-}
-
-/* loading：左侧 12px 转圈，文字由业务侧改成「处理中…」 */
-.nui-btn.is-loading::before {
-  content: "";
-  flex: none;
-  width: 12px;
-  height: 12px;
-  border: 1.5px solid currentColor;
-  border-top-color: transparent;
-  border-radius: 50%;
-  animation: nui-rot .7s linear infinite;
-}
-
-/* 独立的小转圈（非按钮内） */
-.nui-spin {
-  display: inline-block;
-  width: 12px;
-  height: 12px;
-  flex: none;
-  border: 1.5px solid currentColor;
-  border-top-color: transparent;
-  border-radius: 50%;
-  animation: nui-rot .7s linear infinite;
-}
-
-@keyframes nui-rot {
-  to {
-    transform: rotate(360deg);
-  }
-}
-
-/* ───────────────────────────── 4. 开关（36×20 + 16px 圆钮） ───────────────────────────── */
-
-.nui-switch {
-  position: relative;
-  flex: none;
-  box-sizing: border-box;
-  width: 36px;
-  height: 20px;
-  padding: 2px;
-  border: 0;
-  border-radius: 999px;
-  background: var(--dsw-alias-border-l3, rgba(0, 0, 0, .12));
-  cursor: pointer;
-  transition: background var(--ds-transition-duration-fast, .1s) var(--ds-ease-in-out, ease);
-}
-
-.nui-switch::after {
-  content: "";
-  display: block;
-  width: 16px;
-  height: 16px;
-  border-radius: 50%;
-  background: var(--dsw-alias-switch-thumb, #fff);
-  box-shadow: 0 1px 2px color-mix(in srgb, var(--dsw-alias-label-primary, #0f1115) 18%, transparent);
-  transition: transform var(--ds-transition-duration-fast, .12s) var(--ds-ease-in-out, ease);
-}
-
-/* 选中：轨道用 label-primary（浅色主题=近黑，深色主题=近白），圆钮用前景反色 */
-.nui-switch[aria-checked="true"],
-.nui-switch.on {
-  background: var(--dsw-alias-label-primary, #0f1115);
-}
-
-.nui-switch[aria-checked="true"]::after,
-.nui-switch.on::after {
-  background: var(--dsw-alias-label-primary-foreground, #fff);
-  transform: translateX(16px);
-}
-
-.nui-switch:hover:not(:disabled) {
-  background: var(--dsw-alias-border-l4, rgba(0, 0, 0, .16));
-}
-
-.nui-switch[aria-checked="true"]:hover:not(:disabled),
-.nui-switch.on:hover:not(:disabled) {
-  background: var(--dsw-alias-label-primary, #0f1115);
-  opacity: .88;
-}
-
-.nui-switch:focus-visible {
-  outline: var(--dsw-focus-ring-width, 2px) solid var(--dsw-focus-ring-color, #4176e6);
-  outline-offset: 2px;
-}
-
-.nui-switch:disabled {
-  opacity: .5;
-  cursor: default;
-}
-
-/* ───────────────────────────── 5. 输入框 / 下拉框 ───────────────────────────── */
-
-.nui-input,
-.nui-select {
-  box-sizing: border-box;
-  height: 30px;
-  min-width: 0;
-  padding: 0 10px;
-  border: .5px solid var(--dsw-alias-border-l3, rgba(0, 0, 0, .12));
-  border-radius: var(--dsw-radius-sm, 8px);
-  background: var(--dsw-alias-bg-module-platform, #f5f6f7);
-  color: var(--dsw-alias-label-primary, #0f1115);
-  font-family: inherit;
-  font-size: 13px;
-  line-height: 18px;
-  transition: border-color var(--ds-transition-duration-fast, .1s) ease,
-    box-shadow var(--ds-transition-duration-fast, .1s) ease;
-}
-
-.nui-input::placeholder {
-  color: var(--dsw-alias-label-tertiary, #81858c);
-}
-
-.nui-input:hover:not(:disabled),
-.nui-select:hover:not(:disabled) {
-  border-color: var(--dsw-alias-border-l4, rgba(0, 0, 0, .16));
-}
-
-.nui-input:focus,
-.nui-select:focus {
-  outline: none;
-  border-color: var(--dsw-focus-ring-color, #4176e6);
-  box-shadow: 0 0 0 2px color-mix(in srgb, var(--dsw-focus-ring-color, #4176e6) 18%, transparent);
-}
-
-.nui-input:disabled,
-.nui-select:disabled {
-  opacity: .5;
-  cursor: default;
-}
-
-/* 下拉框：原生箭头去掉，用包一层 .nui-select-wrap + 边框画的 chevron */
-.nui-select {
-  appearance: none;
-  -webkit-appearance: none;
-  padding-right: 26px;
-  cursor: pointer;
-}
-
-.nui-select-wrap {
-  position: relative;
-  display: inline-flex;
-  align-items: center;
-  min-width: 0;
-  max-width: 100%;
-}
-
-/* 1.9.2：GPU 绑定行的下拉框定宽。
- * 之前这几个框是 inline-flex 按内容自适应，于是「自动」（两字）和
- * 「Vulkan0 · AMD Radeon RX 9070 XT (16304 MiB, ...)」宽度差一大截，
- * 三行摆在一起参差不齐。定宽后三行右对齐、宽度一致。
- * 只加在设备绑定行（.dnp-device-select-wrap），不影响其它 .nui-select。
- * 1.9.5：选项会带 ECC 后缀（「NVIDIA Tesla T10 16G · ECC ON」），
- * 220px 会截断，放宽到 260px。 */
-.dnp-device-select-wrap {
-  display: inline-flex;
-  width: 260px;
-  flex: 0 0 auto;
-}
-
-.dnp-device-select-wrap .nui-select {
-  width: 100%;
-}
-
-.nui-select-wrap::after {
-  content: "";
-  position: absolute;
-  right: 11px;
-  top: 50%;
-  width: 6px;
-  height: 6px;
-  margin-top: -5px;
-  border-right: 1.2px solid var(--dsw-alias-label-tertiary, #81858c);
-  border-bottom: 1.2px solid var(--dsw-alias-label-tertiary, #81858c);
-  transform: rotate(45deg);
-  pointer-events: none;
-}
-
-/* 尺寸修饰：宽输入 / 数字输入 */
-.nui-input.is-wide {
-  width: min(100%, 420px);
-}
-
-.nui-input.is-num {
-  width: 120px;
-  text-align: right;
-  font-variant-numeric: tabular-nums;
-}
-
-.nui-input.is-mini {
-  width: 84px;
-}
-
-/* ───────────────────────────── 6. 徽标 Tag ───────────────────────────── */
-
-.nui-tag {
-  display: inline-flex;
-  align-items: center;
-  gap: 4px;
-  height: 20px;
-  padding: 0 8px;
-  border: 0;
-  border-radius: 999px;
-  background: var(--dsw-alias-bg-module-platform, #f5f6f7);
-  color: var(--dsw-alias-label-secondary, #61666b);
-  font-size: 11px;
-  line-height: 17px;
-  font-weight: 500;
-  white-space: nowrap;
-}
-
-/* 四种语义色：底色 = 状态色 10~12% 混底，文字 = 状态色本身（DSH 真实实现） */
-.nui-tag.ok {
-  background: color-mix(in srgb, var(--dsw-alias-state-success-primary, #22c55e) 10%, transparent);
-  color: var(--dsw-alias-state-success-primary, #22c55e);
-}
-
-.nui-tag.warn {
-  background: color-mix(in srgb, var(--dsw-alias-state-warn-primary, #f59e0b) 12%, transparent);
-  color: var(--dsw-alias-state-warn-label, #dd8629);
-}
-
-.nui-tag.err {
-  background: color-mix(in srgb, var(--dsw-alias-state-error-primary, #ec1313) 10%, transparent);
-  color: var(--dsw-alias-state-error-primary, #ec1313);
-}
-
-.nui-tag.info {
-  background: color-mix(in srgb, var(--dsw-alias-state-business-primary, #4176e6) 10%, transparent);
-  color: var(--dsw-alias-state-business-primary, #4176e6);
-}
-
-/* 中性/描边标签：无底色，只留 .5px 发丝圈 */
-.nui-tag.neutral {
-  background: transparent;
-  box-shadow: inset 0 0 0 .5px var(--dsw-alias-border-l4, rgba(0, 0, 0, .16));
-  color: var(--dsw-alias-label-tertiary, #81858c);
-  font-weight: 400;
-}
-
-/* ───────────────────────────── 7. 状态点 ───────────────────────────── */
-
-.nui-dot {
-  display: inline-block;
-  flex: none;
-  width: 7px;
-  height: 7px;
-  border-radius: 50%;
-  background: var(--dsw-alias-label-caption, #adb2b8);
-}
-
-.nui-dot.ok {
-  background: var(--dsw-alias-state-success-primary, #22c55e);
-  box-shadow: 0 0 0 3px color-mix(in srgb, var(--dsw-alias-state-success-primary, #22c55e) 16%, transparent);
-}
-
-.nui-dot.warn {
-  background: var(--dsw-alias-state-warn-primary, #f59e0b);
-  box-shadow: 0 0 0 3px color-mix(in srgb, var(--dsw-alias-state-warn-primary, #f59e0b) 16%, transparent);
-}
-
-.nui-dot.err {
-  background: var(--dsw-alias-state-error-primary, #ec1313);
-  box-shadow: 0 0 0 3px color-mix(in srgb, var(--dsw-alias-state-error-primary, #ec1313) 18%, transparent);
-}
-
-.nui-dot.idle {
-  background: var(--dsw-alias-state-idle-primary, #d4d4d4);
-  box-shadow: none;
-}
-
-/* 运行中：呼吸圈（唯一允许的"动效"，2.4s，低对比） */
-.nui-dot.is-live::after {
-  content: "";
-  display: block;
-  width: 100%;
-  height: 100%;
-  border-radius: 50%;
-  border: 1.5px solid currentColor;
-  box-sizing: border-box;
-  animation: nui-pulse 2.4s ease-out infinite;
-}
-
-@keyframes nui-pulse {
-  0% {
-    opacity: .8;
-    transform: scale(.6);
-  }
-
-  70%,
-  100% {
-    opacity: 0;
-    transform: scale(1.5);
-  }
-}
-
-/* ─────────────────── 7.5 运行进度灯带（1.9.17） ───────────────────
-   用户要求：启动推理后状态灯显示当前进度——加载框架什么颜色、加载模型什么颜色、
-   开始运行什么颜色、停止后熄灭、异常什么颜色。
-   只用 --dsw-* token，不自造颜色变量（主题纪律有测试盯着）。 */
-.dnp-lamp {
-  display: flex;
-  align-items: center;
-  gap: 10px;
-  margin-bottom: 10px;
-}
-
-.dnp-lamp-track {
-  display: flex;
-  flex: 1;
-  gap: 4px;
-  min-width: 0;
-}
-
-.dnp-lamp-seg {
-  flex: 1;
-  height: 4px;
-  border-radius: 2px;
-  /* 熄灭态：一条淡淡的轨道，表示"这一刻什么都没有在跑" */
-  background: var(--dsw-alias-bg-layer-3, rgba(128, 128, 128, .18));
-  transition: background-color .25s ease;
-}
-
-/* 框架阶段（浅蓝） */
-.dnp-lamp-seg.is-on.info {
-  background: var(--dsw-alias-state-business-primary, #4176e6);
-}
-
-/* 就绪（绿） */
-.dnp-lamp-seg.is-on.ok {
-  background: var(--dsw-alias-state-success-primary, #22c55e);
-}
-
-/* 异常（红）：整条转红，一眼看出不是"没在跑"而是"跑挂了" */
-.dnp-lamp.is-error .dnp-lamp-seg,
-.dnp-lamp.is-error .dnp-lamp-seg.is-fail {
-  background: var(--dsw-alias-state-error-primary, #ec1313);
-}
-
-/* 停止中：整条降透明度，表示正在收回 */
-.dnp-lamp.is-stopping .dnp-lamp-seg {
-  opacity: .45;
-}
-
-/* 当前进行中的那一段呼吸，避免看起来像卡死 */
-.dnp-lamp-seg.is-active {
-  animation: dnp-lamp-breathe 1.6s ease-in-out infinite;
-}
-
-@keyframes dnp-lamp-breathe {
-  0%,
-  100% {
-    opacity: 1;
-  }
-
-  50% {
-    opacity: .42;
-  }
-}
-
-.dnp-lamp-text {
-  flex: none;
-  font-size: 12px;
-  color: var(--dsw-alias-label-caption, #adb2b8);
-  max-width: 42%;
-  overflow: hidden;
-  text-overflow: ellipsis;
-  white-space: nowrap;
-}
-
-.dnp-lamp-text:empty {
-  display: none;
-}
-
-/* ─────────────────── 7.6 统一调用表（1.9.21） ───────────────────
- *
- * 设计变更背景：旧版把「单模型」和「多模型」做成两套入口——
- *   顶部推理框架下拉选单模型，「多模型同时推理」卡片管分流表。
- * 但两者在后端是同一套槽位机制（activeSlots 只按 backend 过滤），
- * 造出「模式」这个概念纯属 UI 自找的复杂度，用户看不懂两张卡的关系。
- *
- * 现在合成一张表：配 1 行就是单模型，配 N 行就是多模型。
- * 这张表既是「当前服务的模型清单」，也是「插件该往 model 字段填什么」的答案。
- */
-
-/* 顶部入口条：端点 + 框架 + 并行上限 */
-.dnp-inlet {
-  display: grid;
-  grid-template-columns: repeat(auto-fit, minmax(170px, 1fr));
-  gap: 10px;
-  padding: 10px 12px;
-  margin: 4px 0 12px;
-  border-radius: 8px;
-  background: var(--dsw-alias-bg-module-platform, #f5f6f7);
-}
-
-.dnp-inlet-cell {
-  display: flex;
-  flex-direction: column;
-  gap: 3px;
-  min-width: 0;
-}
-
-.dnp-inlet-label {
-  font-size: 11px;
-  letter-spacing: .02em;
-  color: var(--dsw-alias-label-caption, #adb2b8);
-}
-
-/* 端点地址要能一键复制，等宽字体 + 允许横向滚 */
-.dnp-inlet-value {
-  font-family: var(--ds-font-family-code, ui-monospace, Consolas, monospace);
-  font-size: 12px;
-  overflow: hidden;
-  text-overflow: ellipsis;
-  white-space: nowrap;
-}
-
-/* 调用表主体 */
-.dnp-calltable {
-  display: flex;
-  flex-direction: column;
-  margin: 6px 0 4px;
-  border-radius: 8px;
-  border: 1px solid var(--dsw-alias-border-l2, rgba(128, 128, 128, .16));
-  overflow: hidden;
-}
-
-/**
- * 1.9.55：列对齐重做（用户要求「对齐项和下属的文字」）。
- *
- * 上一版的列宽是：
- *   16px minmax(96px,1.1fr) 72px minmax(120px,1.6fr) 88px minmax(64px,.7fr) auto
- *
- * 问题出在最后一列的 auto：表头最后是空 span（宽 0），行里是「移除」按钮（宽 46px）。
- * 而前面几列用 fr 分配剩余空间 —— 两行的剩余空间不同，同一个 fr 被拉伸的比例就不同，
- * 于是**每一列都比表头右移一点，越往右偏得越多**。浏览器实测：
- *
- *   表头 grid: 16px | 185.7 | 72 | 270.1 | 88 | 118.2 | 0
- *   数据 grid: 16px | 170.8 | 72 | 248.5 | 88 | 108.7 | 46
- *   → 「用途」列差 12px、「状态」列差 32px、「上下文」列差 37px
- *
- * 修法有两条，都做了：
- *   ① **最后一列给固定宽度**（72px），表头与行的固定列总和一致，fr 才有相同基准；
- *   ② 把可伸缩列从 minmax(96px,1.1fr) 改成 minmax(0,fr) ——
- *      下限写死会让内容撑不动时仍然占住最小值，配合 fr 又放大误差。
- *
- * 另外两条对齐细节：
- *   - 表头与行用**同一套 padding / gap**（同一条规则里定义，不可能漂移）；
- *   - 行内 .dnp-actions 要清掉外层 margin-top:12px，否则「移除」会比同行文字低 12px。
- */
-.dnp-calltable-head,
-.dnp-calltable-row {
-  display: grid;
-  /* 1.9.76：用途列 84px → 132px（要放「用途名 + 能力胶囊」两行）；模型列相应让出一点 */
-  /* 1.9.127：上下文列加宽，容纳「上下文 + 可点击的空闲 CD（分钟）」两行 */
-  grid-template-columns: 14px minmax(0, 1.05fr) 156px minmax(0, 1.35fr) 76px 112px 72px;
-  align-items: center;
-  gap: 12px;
-  padding: 9px 12px;
-  min-width: 0;
-}
-
-.dnp-calltable-head {
-  font-size: 11px;
-  line-height: 16px;
-  letter-spacing: .02em;
-  color: var(--dsw-alias-label-caption, #adb2b8);
-  background: var(--dsw-alias-bg-module-platform, #f5f6f7);
-  border-bottom: 1px solid var(--dsw-alias-border-l2, rgba(128, 128, 128, .16));
-}
-
-/* 表头文字与单元格基线一致：都从列起点开始，不额外缩进 */
-.dnp-calltable-head > span {
-  min-width: 0;
-  overflow: hidden;
-  text-overflow: ellipsis;
-  white-space: nowrap;
-}
-
-/**
- * 1.9.55：「调用名」表头要跟下方 chip 的**文字**对齐，而不是 chip 边框。
- *
- * 行里调用名是个带 6px 内边距的小药丸（.dnp-callid），文字起点比列起点右移 6px。
- * 表头若从列起点开始，就会比 chip 里的字左 6px —— 一眼能看出没对齐。
- * 给这一格补同样的 6px，两处文字就落在同一条竖线上。
- */
-.dnp-calltable-head > span:nth-child(2) {
-  padding-left: 6px;
-}
-
-.dnp-calltable-row {
-  border-bottom: 1px solid var(--dsw-alias-border-l1, rgba(128, 128, 128, .1));
-  font-size: 13px;
-  line-height: 20px;
-}
-
-.dnp-calltable-row:last-child {
-  border-bottom: none;
-}
-
-/* 不属于当前框架的行：弱化但不隐藏（用户需要看到它存在、以及为什么没生效） */
-.dnp-calltable-row[data-off-backend] {
-  opacity: .55;
-}
-
-
-
-/* 调用名——插件唯一需要知道的东西，给足视觉权重 */
-.dnp-callid {
-  font-family: var(--ds-font-family-code, ui-monospace, monospace);
-  font-size: 12px;
-  line-height: 18px;
-  padding: 1px 6px;
-  border-radius: 4px;
-  background: var(--dsw-alias-bg-module-platform, #f5f6f7);
-  overflow: hidden;
-  text-overflow: ellipsis;
-  white-space: nowrap;
-  justify-self: start;
-  max-width: 100%;
-}
-
-/**
- * 模型名：长文件名靠省略号收敛，不允许撑破列宽。
- *
- * 1.9.55：右侧留 2px —— text-overflow 的省略号是画在内容框右边缘内的，
- * 紧贴列边界时省略号和下一列文字几乎叠在一起，看起来像「模型名粘着状态」。
- */
-.dnp-calltable-model {
-  min-width: 0;
-  padding-right: 2px;
-  overflow: hidden;
-  text-overflow: ellipsis;
-  white-space: nowrap;
-}
-
-/* 状态 / 上下文：次要信息，统一字号与颜色，保证两列视觉一致 */
-.dnp-calltable-state {
-  font-size: 12px;
-  line-height: 18px;
-  color: var(--dsw-alias-label-caption, #adb2b8);
-  overflow: hidden;
-  text-overflow: ellipsis;
-  white-space: nowrap;
-}
-/* 1.9.127：上下文 + 空闲 CD 单元格；CD 用可点击小胶囊打开设置窗口（分钟） */
-.dnp-calltable-state.dnp-calltable-ctx {
-  display: flex;
-  flex-direction: column;
-  align-items: flex-start;
-  gap: 2px;
-  overflow: visible;
-  white-space: normal;
-}
-.dnp-idle-chip {
-  display: inline-flex; align-items: center; gap: 3px;
-  margin: 0; padding: 0 6px; height: 18px;
-  border: .5px solid var(--dsw-alias-border-l2, rgba(0,0,0,.10));
-  border-radius: 999px;
-  background: var(--dsw-alias-bg-module-platform, rgba(127,127,127,.06));
-  color: var(--dsw-alias-label-secondary, #61666b);
-  font: inherit; font-size: 11px; line-height: 16px;
-  cursor: pointer; white-space: nowrap;
-}
-.dnp-idle-chip:hover {
-  color: var(--dsw-alias-label-primary, #0f1115);
-  border-color: var(--dsw-alias-border-l1, rgba(0,0,0,.18));
-}
-.dnp-idle-hint { margin: 8px 0 0; font-size: 12px; line-height: 18px; color: var(--dsw-alias-label-tertiary, #81858c); }
-.dnp-idle-error { margin: 8px 0 0; font-size: 12px; line-height: 18px; color: var(--dsw-alias-state-error-primary, #ec1313); }
-.dnp-idle-field { display: block; margin-top: 12px; }
-.dnp-idle-field > .nui-row-title { display: block; margin-bottom: 6px; }
-/* 1.9.128：宽屏左栏里的推理运行时卡片 —— 行纵向排，按钮左对齐换行，避免 ctl 挤压描述 */
-.nui-page [data-testid="dnp-runtimes-card"] .nui-row { row-gap: 6px; }
-.nui-page [data-testid="dnp-runtimes-card"] .nui-row-ctl { justify-content: flex-start; }
-
-/* 用途标注：与模型名同字号，但次要一档颜色 */
-/**
- * 1.9.76：用途列要放得下「用途名 + 能力胶囊 + 入口」三样东西。
- *
- * 原来这里是 nowrap + overflow:hidden：胶囊一多就被裁成「图片… 语音… 改」这种残片
- * （实测截图确认）。现在改成**可换行**，并靠 .dnp-role-extra 的 flex-basis:100%
- * 强制胶囊整行换行——这样用途名与右侧入口能挤在同一行，胶囊在下一行铺开。
- * 列宽也从 84px 放宽到 156px：84px 连「多模态识别」都放不下。
- */
-.dnp-calltable-role {
-  font-size: 13px;
-  line-height: 20px;
-  display: flex;
-  flex-wrap: wrap;
-  align-items: center;
-  gap: 2px 6px;
-  min-width: 0;
-}
-
-/* 1.9.32：统一入口说明行（取代原「按端点分三档」的 tabs） */
-.dnp-mm-base {
-  display: flex;
-  flex-wrap: wrap;
-  align-items: center;
-  gap: 8px;
-  margin: 2px 0 10px;
-  font-size: 12px;
-}
-
-.dnp-mm-base code {
-  padding: 2px 8px;
-  border-radius: 6px;
-  font-size: 12px;
-  background: var(--dsw-alias-bg-module-platform, #f5f6f7);
-}
-
-/* 1.9.23：改名行（把主槽位的模型名改成用途名） */
-.dnp-rename-row {
-  display: flex;
-  flex-wrap: wrap;
-  align-items: flex-end;
-  gap: 10px;
-  padding: 10px 12px;
-  margin: 6px 0 10px;
-  border-radius: 8px;
-  border: 1px solid var(--dsw-alias-border-l2, rgba(0, 0, 0, .1));
-  background: var(--dsw-alias-bg-module-platform, #f5f6f7);
-}
-
-.dnp-rename-row .dnp-mm-field {
-  flex: 1 1 220px;
-}
-
-/* 插件接入指引 */
-.dnp-plugin-hint {
-  display: flex;
-  flex-direction: column;
-  gap: 6px;
-  padding: 10px 12px;
-  margin-top: 12px;
-  border-radius: 8px;
-  border: 1px dashed var(--dsw-alias-border-l2, rgba(0, 0, 0, .1));
-}
-
-.dnp-plugin-hint-row {
-  display: flex;
-  align-items: center;
-  gap: 8px;
-  font-size: 12px;
-  min-width: 0;
-  flex-wrap: wrap;
-}
-
-.dnp-plugin-hint-row code {
-  font-family: var(--ds-font-family-code, ui-monospace, Consolas, monospace);
-  font-size: 11px;
-  padding: 1px 5px;
-  border-radius: 4px;
-  background: var(--dsw-alias-bg-module-platform, #f5f6f7);
-}
-
-@media (max-width: 720px) {
-
-  /* 窄屏：表格退化成两行式，避免每列都挤成省略号 */
-  .dnp-calltable-head {
-    display: none;
-  }
-
-  /**
-   * 1.9.55：列数从 7 列变窄屏 4 列。
-   *
-   * 布局意图：圆点 + 调用名 + 操作按钮一行；
-   * 用途/模型/状态/上下文 折到第二行（span 2 / -1 跨满）。
-   * 原来只处理了 model 一列，其余几列会挤进第一行把调用名压没。
-   */
-  .dnp-calltable-row {
-    grid-template-columns: 14px minmax(0, 1fr) auto;
-    row-gap: 6px;
-    align-items: start;
-  }
-
-  .dnp-calltable-role,
-  .dnp-calltable-model {
-    grid-column: 2 / -1;
-  }
-
-  .dnp-calltable-state {
-    grid-column: 2 / 3;
-  }
-  .dnp-calltable-state.dnp-calltable-ctx {
-    grid-column: 2 / -1;
-    flex-direction: row;
-    align-items: center;
-    flex-wrap: wrap;
-    gap: 6px;
-  }
-
-  .dnp-calltable-row .dnp-actions {
-    grid-column: 3 / 4;
-    grid-row: 1 / 2;
-  }
-}
-
-/* 旧版多模型卡的样式保留给历史 DOM（面板热更新时可能还在页面上），
-   新代码不再生成这些节点，下一版可删。 */
-.dnp-slots {
-  display: flex;
-  flex-direction: column;
-  gap: 2px;
-  margin: 4px 0 10px;
-}
-
-.dnp-slot-row {
-  display: flex;
-  align-items: center;
-  gap: 8px;
-  padding: 7px 0;
-  border-bottom: 1px solid var(--dsw-alias-border-l2, rgba(0, 0, 0, .1));
-  min-width: 0;
-}
-
-.dnp-slot-row:last-child {
-  border-bottom: none;
-}
-
-.dnp-slot-role {
-  flex: none;
-}
-
-.dnp-slot-name {
-  flex: 0 1 auto;
-  min-width: 0;
-  overflow: hidden;
-  text-overflow: ellipsis;
-  white-space: nowrap;
-  font-size: 13px;
-}
-
-.dnp-slot-callas code {
-  font-size: 12px;
-  padding: 1px 6px;
-  border-radius: 4px;
-  background: var(--dsw-alias-bg-module-platform, #f5f6f7);
-}
-
-.dnp-slot-meta {
-  flex: 1;
-  text-align: right;
-  font-size: 12px;
-  color: var(--dsw-alias-label-caption, #adb2b8);
-  overflow: hidden;
-  text-overflow: ellipsis;
-  white-space: nowrap;
-}
-
-.dnp-mm-add {
-  display: grid;
-  grid-template-columns: repeat(auto-fit, minmax(150px, 1fr));
-  gap: 10px;
-  margin-bottom: 10px;
-}
-
-.dnp-mm-field {
-  display: flex;
-  flex-direction: column;
-  gap: 4px;
-  min-width: 0;
-}
-
-.dnp-mm-field .nui-row-title {
-  font-size: 12px;
-  color: var(--dsw-alias-label-caption, #adb2b8);
-}
-
-/* ───────────────────────────── 8. 提示条 ───────────────────────────── */
-
-.nui-note {
-  display: flex;
-  align-items: flex-start;
-  gap: 10px;
-  padding: 12px 14px;
-  border: .5px solid var(--dsw-alias-border-l2, rgba(0, 0, 0, .1));
-  border-radius: var(--dsw-radius-sm, 8px);
-  background: var(--dsw-alias-bg-module-platform, #f5f6f7);
-  font-size: 12px;
-  line-height: 18px;
-  color: var(--dsw-alias-label-secondary, #61666b);
-}
-
-.nui-note-main {
-  flex: 1;
-  min-width: 0;
-}
-
-/* 同类提示条相邻时自动留 8px，不需要业务侧写行内 margin */
-.nui-note + .nui-note {
-  margin-top: 8px;
-}
-
-.nui-note-title {
-  display: flex;
-  align-items: center;
-  gap: 6px;
-  flex-wrap: wrap;
-  font-size: 13px;
-  line-height: 20px;
-  font-weight: 500;
-  color: var(--dsw-alias-label-primary, #0f1115);
-}
-
-.nui-note > svg {
-  display: block;
-  width: 16px;
-  height: 16px;
-  flex: none;
-  margin-top: 1px;
-}
-
-/* 三色语义条：描边 = 状态色 42% + 发丝，底色 = 状态色 9% */
-.nui-note.ok {
-  border-color: color-mix(in srgb, var(--dsw-alias-state-success-primary, #22c55e) 42%, var(--dsw-alias-border-l2, rgba(0, 0, 0, .1)));
-  background: color-mix(in srgb, var(--dsw-alias-state-success-primary, #22c55e) 9%, transparent);
-  color: var(--dsw-alias-label-primary, #0f1115);
-}
-
-.nui-note.warn {
-  border-color: color-mix(in srgb, var(--dsw-alias-state-warn-primary, #f59e0b) 42%, var(--dsw-alias-border-l2, rgba(0, 0, 0, .1)));
-  background: color-mix(in srgb, var(--dsw-alias-state-warn-primary, #f59e0b) 10%, transparent);
-  color: var(--dsw-alias-label-primary, #0f1115);
-}
-
-.nui-note.err {
-  border-color: color-mix(in srgb, var(--dsw-alias-state-error-primary, #ec1313) 46%, var(--dsw-alias-border-l2, rgba(0, 0, 0, .1)));
-  background: color-mix(in srgb, var(--dsw-alias-state-error-primary, #ec1313) 9%, transparent);
-  color: var(--dsw-alias-label-primary, #0f1115);
-}
-
-.nui-note.ok > svg {
-  color: var(--dsw-alias-state-success-primary, #22c55e);
-}
-
-.nui-note.warn > svg {
-  color: var(--dsw-alias-state-warn-primary, #f59e0b);
-}
-
-.nui-note.err > svg {
-  color: var(--dsw-alias-state-error-primary, #ec1313);
-}
-
-/* ───────────────────────────── 9. 空状态 ───────────────────────────── */
-
-.nui-empty {
-  padding: 20px 16px;
-  border-radius: var(--dsw-radius-sm, 8px);
-  text-align: center;
-  font-size: 12.5px;
-  line-height: 18px;
-  color: var(--dsw-alias-label-tertiary, #81858c);
-}
-
-.nui-empty b {
-  display: block;
-  margin-bottom: 3px;
-  font-size: 13px;
-  line-height: 20px;
-  font-weight: 500;
-  color: var(--dsw-alias-label-secondary, #61666b);
-}
-
-/* 虚线框版（"还没有数据"的区块） */
-.nui-empty.is-box {
-  border: .5px dashed var(--dsw-alias-border-l4, rgba(0, 0, 0, .16));
-  border-radius: var(--dsw-radius-md, 12px);
-}
-
-/* ───────────────────────────── 10. 进度条 ───────────────────────────── */
-
-.nui-progress {
-  position: relative;
-  height: 4px;
-  margin: 8px 0 6px;
-  border-radius: 999px;
-  background: var(--dsw-alias-bg-skeleton, rgba(0, 0, 0, .04));
-  overflow: hidden;
-}
-
-.nui-progress > i {
-  display: block;
-  height: 100%;
-  width: 0;
-  border-radius: 999px;
-  background: var(--dsw-alias-state-business-primary, #4176e6);
-  transition: width var(--ds-transition-duration, .2s) var(--ds-ease-in-out, ease);
-}
-
-/* 总量未知（indeterminate）：定宽滑片，绝不假 0% */
-.nui-progress.is-indet > i {
-  width: 38%;
-  animation: nui-slide 1.2s ease-in-out infinite;
-}
-
-@keyframes nui-slide {
-  from {
-    transform: translateX(-100%);
-  }
-
-  to {
-    transform: translateX(320%);
-  }
-}
-
-/* ───────────────────────────── 11. 文本工具 ───────────────────────────── */
-
-.nui-mono {
-  font-family: var(--ds-font-family-code, ui-monospace, Consolas, monospace);
-  font-size: 11.5px;
-  line-height: 17px;
-  font-variant-numeric: tabular-nums;
-  overflow-wrap: anywhere;
-}
-
-.nui-muted {
-  color: var(--dsw-alias-label-secondary, #61666b);
-}
-
-.nui-caption {
-  font-size: 11.5px;
-  line-height: 16px;
-  color: var(--dsw-alias-label-caption, #adb2b8);
-}
-
-.nui-spacer {
-  flex: 1 1 auto;
-  min-width: 0;
-}
-
-.nui-num {
-  font-variant-numeric: tabular-nums;
-}
-
-/* 行内语义文字（错误/成功/警告一句话），替代旧面板的 .dnp-err / .dnp-note */
-.nui-err {
-  color: var(--dsw-alias-state-error-primary, #ec1313);
-}
-
-.nui-ok {
-  color: var(--dsw-alias-state-success-primary, #22c55e);
-}
-
-.nui-warn {
-  color: var(--dsw-alias-state-warn-label, #dd8629);
-}
-
-/* ───────────────────────────── 12. 响应式 ───────────────────────────── */
-
-/* 980 及以下：版心收窄，行距/间距收紧，仍两栏 */
-@media (max-width: 980px) {
-  .nui-page {
-    padding: 18px 20px 48px;
-  }
-
-  .nui-head {
-    gap: 12px;
-  }
-
-  .nui-row {
-    gap: 16px;
-  }
-
-  .nui-tabs {
-    gap: 18px;
-  }
-
-  .nui-grid {
-    gap: 10px;
-  }
-}
-
-/* 760 以下：单列堆叠，行改成上下结构，绝不横向滚动 */
-@media (max-width: 760px) {
-  .nui-page {
-    padding: 16px 16px 40px;
-  }
-
-  .nui-grid {
-    grid-template-columns: 1fr;
-  }
-
-  .nui-grid > .nui-span-2 {
-    grid-column: auto;
-  }
-
-  .nui-head {
-    flex-wrap: wrap;
-  }
-
-  .nui-head-actions {
-    padding-top: 0;
-    margin-left: auto;
-  }
-
-  .nui-row {
-    flex-wrap: wrap;
-    align-items: flex-start;
-    gap: 8px;
-  }
-
-  .nui-row-ctl {
-    margin-left: auto;
-  }
-
-  .nui-input.is-wide {
-    width: 100%;
-  }
-
-  .nui-input.is-num {
-    width: 104px;
-  }
-
-  .nui-footer {
-    flex-wrap: wrap;
-    gap: 4px;
-  }
-}
-
-/* 560 以下：极窄面板，动作条占满一行 */
-@media (max-width: 560px) {
-  .nui-row-ctl {
-    width: 100%;
-    justify-content: flex-start;
-  }
-
-  .nui-head-actions {
-    width: 100%;
-    margin-left: 0;
-  }
-
-  .nui-inline {
-    width: 100%;
-  }
-}
-
-/* 降级动效（无 !important：靠书写顺序覆盖同权重规则） */
-@media (prefers-reduced-motion: reduce) {
-  .nui-page,
-  .nui-page *,
-  .nui-page *::before,
-  .nui-page *::after {
-    animation-duration: .001ms;
-    transition-duration: .001ms;
-  }
-}
-`
-    /* 后段：本面板自己的版式补充，同样只用 --dsw-* token。 */
-    const V2_CSS = String.raw`
-/* ══════════════════════════════════════════════════════════════════════
-   dsh-npu · 2.0 清晰界面（clear-first）
-
-   旧控制台皮肤的覆盖层：保留旧样式给尚未迁走的对话框/弹层使用，
-   新页面只使用正常字号、系统字体与留白，术语和入口按用户任务重排。
-   颜色/圆角仍然只来自宿主 --dsw-* token；不定义私有变量，不写 !important。
-   ══════════════════════════════════════════════════════════════════════ */
-
-.nui-page.dnp-v2{
-  padding:0 24px 56px;
-  background-color:transparent;
-  background-image:none;
-  background-size:auto;
-  background-position:initial;
-  color:var(--dsw-alias-label-primary,#0f1115);
-  font-family:var(--dsw-font-family,-apple-system,BlinkMacSystemFont,"Segoe UI","PingFang SC","Microsoft YaHei",sans-serif);
-  font-size:14px;
-  line-height:1.55;
-}
-.nui-page.dnp-v2 > .dnp-shell{
-  width:100%;
-  max-width:960px;
-  margin-left:auto;
-  margin-right:auto;
-  padding-top:20px;
-  display:flex;
-  flex-direction:column;
-  flex:0 0 auto;
-  min-width:0;
-}
-
-/* ── 顶栏与导航 ─────────────────────────────────────────────── */
-.dnp-v2 .dnp-appbar{display:flex;align-items:center;justify-content:space-between;gap:14px;flex-wrap:wrap;min-width:0}
-.dnp-v2 .dnp-brand{display:flex;align-items:center;gap:12px;min-width:0}
-.dnp-v2 .dnp-brand-icon{width:38px;height:38px;border-radius:11px;display:grid;place-items:center;flex:none;
-  background:var(--dsw-alias-bg-layer-2);border:1px solid var(--dsw-alias-border-l2);color:var(--dsw-alias-label-primary)}
-.dnp-v2 .dnp-brand-icon svg{width:22px;height:22px;display:block}
-.dnp-v2 .dnp-appbar-title{margin:0;font-size:17px;line-height:24px;font-weight:600;letter-spacing:-.01em;color:var(--dsw-alias-label-primary)}
-.dnp-v2 .dnp-appbar-version{display:block;margin-top:1px;font-size:12px;line-height:18px;color:var(--dsw-alias-label-tertiary)}
-.dnp-v2 .dnp-appbar-actions{display:flex;align-items:center;gap:8px;flex-wrap:wrap;justify-content:flex-end}
-
-.dnp-v2 .dnp-status-pill{display:inline-flex;align-items:center;gap:7px;min-height:28px;padding:0 11px;border-radius:999px;
-  border:1px solid var(--dsw-alias-border-l2);background:var(--dsw-alias-bg-layer-1);font-size:12.5px;font-weight:500;color:var(--dsw-alias-label-secondary);white-space:nowrap}
-.dnp-v2 .dnp-status-pill[data-tone="ok"]{color:var(--dsw-alias-state-success-primary);border-color:color-mix(in srgb,var(--dsw-alias-state-success-primary) 35%,transparent);background:color-mix(in srgb,var(--dsw-alias-state-success-primary) 8%,var(--dsw-alias-bg-layer-1))}
-.dnp-v2 .dnp-status-pill[data-tone="warn"]{color:var(--dsw-alias-state-warn-label,var(--dsw-alias-state-warn-primary));border-color:color-mix(in srgb,var(--dsw-alias-state-warn-primary) 38%,transparent);background:color-mix(in srgb,var(--dsw-alias-state-warn-primary) 8%,var(--dsw-alias-bg-layer-1))}
-.dnp-v2 .dnp-status-pill[data-tone="fail"],.dnp-v2 .dnp-status-pill[data-tone="err"]{color:var(--dsw-alias-state-error-primary);border-color:color-mix(in srgb,var(--dsw-alias-state-error-primary) 38%,transparent);background:color-mix(in srgb,var(--dsw-alias-state-error-primary) 8%,var(--dsw-alias-bg-layer-1))}
-
-.dnp-v2 .dnp-tabs{display:flex;align-items:center;gap:2px;flex-wrap:wrap;margin-top:18px;border-bottom:1px solid var(--dsw-alias-border-l1);min-width:0}
-.dnp-v2 .dnp-tab{appearance:none;border:0;border-bottom:2px solid transparent;background:transparent;color:var(--dsw-alias-label-tertiary);
-  display:inline-flex;align-items:center;gap:7px;margin-bottom:-1px;padding:10px 13px 9px;border-radius:8px 8px 0 0;font:inherit;font-size:13.5px;font-weight:500;cursor:pointer;transition:background .15s ease,color .15s ease}
-.dnp-v2 .dnp-tab:hover{color:var(--dsw-alias-label-primary);background:var(--dsw-alias-interactive-bg-hover)}
-.dnp-v2 .dnp-tab[aria-selected="true"]{color:var(--dsw-alias-label-primary);border-bottom-color:var(--dsw-alias-brand-primary);font-weight:600}
-.dnp-v2 .dnp-tab:focus-visible{outline:2px solid var(--dsw-focus-ring-color,#4176e6);outline-offset:-2px}
-.dnp-v2 .dnp-tab-badge{display:inline-flex;align-items:center;justify-content:center;min-width:19px;height:19px;padding:0 5px;border-radius:999px;
-  background:var(--dsw-alias-bg-layer-2);color:var(--dsw-alias-label-secondary);font-size:11px;font-weight:500;line-height:1;white-space:nowrap}
-.dnp-v2 .dnp-tab-badge[data-warn="1"]{color:var(--dsw-alias-state-warn-label,var(--dsw-alias-state-warn-primary));background:color-mix(in srgb,var(--dsw-alias-state-warn-primary) 12%,var(--dsw-alias-bg-layer-1))}
-
-/* ── 主内容与分组选项 ─────────────────────────────────────── */
-.dnp-v2 .dnp-views{display:flex;flex-direction:column;gap:0;min-height:0}
-.dnp-v2 .dnp-view{display:flex;flex-direction:column;gap:18px;min-height:0}
-.dnp-v2 .dnp-screen{display:flex;flex-direction:column;gap:22px;padding-top:20px;min-width:0}
-.dnp-v2 .dnp-subnav-row{display:flex;align-items:center;gap:10px;flex-wrap:wrap;margin-top:18px;min-width:0}
-.dnp-v2 .dnp-subnav{display:inline-flex;align-items:center;gap:3px;flex-wrap:wrap;align-self:flex-start;margin-top:0;padding:4px;
-  border:1px solid var(--dsw-alias-border-l1);border-radius:11px;background:var(--dsw-alias-bg-layer-2);max-width:100%}
-.dnp-v2 .dnp-subnav-btn{appearance:none;border:0;background:transparent;color:var(--dsw-alias-label-secondary);font:inherit;font-size:12.5px;font-weight:500;
-  display:inline-flex;align-items:center;gap:6px;padding:6px 12px;border-radius:8px;cursor:pointer;white-space:nowrap}
-.dnp-v2 .dnp-subnav-btn:hover{color:var(--dsw-alias-label-primary);background:var(--dsw-alias-interactive-bg-hover)}
-.dnp-v2 .dnp-subnav-btn[aria-pressed="true"]{color:var(--dsw-alias-label-primary);background:var(--dsw-alias-bg-base);box-shadow:var(--dsw-shadow-lv1)}
-.dnp-v2 .dnp-subnav-btn:focus-visible{outline:2px solid var(--dsw-focus-ring-color,#4176e6);outline-offset:1px}
-.dnp-v2 .dnp-subnav-count{font-size:11px;font-weight:400;color:var(--dsw-alias-label-tertiary)}
-.dnp-v2 .dnp-settings-dirty{font-size:12px;color:var(--dsw-alias-state-warn-label,var(--dsw-alias-state-warn-primary))}
-.dnp-v2 .dnp-section-heading{display:flex;align-items:baseline;gap:10px;flex-wrap:wrap;min-width:0}
-.dnp-v2 .dnp-slot>.dnp-slot-conn{display:none}
-.dnp-v2 details.dnp-plugin-fold>summary{display:flex;align-items:center;gap:6px;list-style:none;cursor:pointer}
-.dnp-v2 details.dnp-plugin-fold>summary::-webkit-details-marker{display:none}
-.dnp-v2 details.dnp-plugin-fold>summary::after{content:'';margin-left:auto;width:6px;height:6px;flex:none;border-right:1.5px solid var(--dsw-alias-label-tertiary);border-bottom:1.5px solid var(--dsw-alias-label-tertiary);transform:rotate(45deg)}
-.dnp-v2 details.dnp-plugin-fold[open]>summary::after{transform:rotate(-135deg)}
-
-/* ── 服务主卡片（概览） ───────────────────────────────────── */
-.dnp-v2 .dnp-hero-card{background:var(--dsw-alias-settings-card-fill);border:1px solid var(--dsw-alias-settings-card-stroke);border-radius:var(--dsw-radius-lg,16px);padding:22px 24px 20px;min-width:0}
-.dnp-v2 .dnp-hero{display:flex;flex-direction:column;align-items:stretch;gap:0;min-width:0}
-.dnp-v2 .dnp-hero-top{display:flex;align-items:center;gap:12px;flex-wrap:wrap;min-height:24px}
-.dnp-v2 .dnp-hero .dnp-lamp{margin:0;flex:none}
-.dnp-v2 .dnp-hero .dnp-lamp-track{width:64px;height:4px;border-radius:999px;overflow:hidden;display:flex;gap:2px;background:transparent}
-.dnp-v2 .dnp-hero .dnp-lamp-seg{border-radius:999px;min-width:0;height:4px}
-.dnp-v2 .dnp-hero-title{margin:10px 0 0;font-size:24px;line-height:1.3;font-weight:600;letter-spacing:-.02em;color:var(--dsw-alias-label-primary)}
-.dnp-v2 .dnp-hero-desc{margin:6px 0 0;max-width:64ch;font-size:13.5px;line-height:1.65;color:var(--dsw-alias-label-secondary)}
-.dnp-v2 .dnp-hero-actions{margin-top:18px;display:flex;align-items:center;gap:8px;flex-wrap:wrap}
-.dnp-v2 .dnp-hero-actions .nui-btn{min-height:36px;padding-left:15px;padding-right:15px;font-size:13.5px}
-.dnp-v2 .dnp-hero-facts{display:flex;align-items:flex-start;flex-wrap:wrap;gap:8px 28px;margin-top:16px;padding-top:14px;border-top:1px solid var(--dsw-alias-border-l1)}
-.dnp-v2 .dnp-fact{display:flex;flex-direction:column;gap:2px;min-width:0}
-.dnp-v2 .dnp-fact-label{font-size:11.5px;line-height:17px;color:var(--dsw-alias-label-tertiary)}
-.dnp-v2 .dnp-fact-value{font-size:13px;line-height:20px;font-weight:500;color:var(--dsw-alias-label-primary);overflow-wrap:anywhere}
-.dnp-v2 .dnp-hero-card .dnp-reason{margin-top:8px;color:var(--dsw-alias-label-tertiary);font-size:12px;line-height:1.5}
-
-/* ── 普通说明条与基础排版覆盖 ─────────────────────────────── */
-.dnp-v2 .nui-caption{font-family:inherit;font-size:12px;line-height:18px;color:var(--dsw-alias-label-tertiary);letter-spacing:0}
-.dnp-v2 .nui-mono,.dnp-v2 code{font-family:var(--ds-font-family-code,"SF Mono",Consolas,"Microsoft YaHei",monospace)}
-.dnp-v2 .nui-row{display:grid;grid-template-columns:minmax(0,1fr) auto;gap:12px 16px;align-items:center;padding:12px 0;border-bottom:1px solid var(--dsw-alias-border-l1);min-width:0}
-.dnp-v2 .nui-row:last-child{border-bottom:0}
-.dnp-v2 .nui-row:hover{background:transparent}
-.dnp-v2 .nui-row.is-stack{grid-template-columns:minmax(0,1fr)}
-.dnp-v2 .nui-row-title{font-family:inherit;font-size:13.5px;line-height:1.45;font-weight:500;color:var(--dsw-alias-label-primary);display:flex;align-items:center;gap:6px;flex-wrap:wrap;overflow:visible;text-overflow:clip}
-.dnp-v2 .nui-row-desc{font-family:inherit;font-size:12.5px;line-height:1.55;color:var(--dsw-alias-label-secondary);margin-top:2px}
-.dnp-v2 .nui-row-note{font-family:inherit;font-size:12px;line-height:1.55;color:var(--dsw-alias-label-tertiary);margin-top:3px}
-.dnp-v2 .nui-row-ctl{display:flex;align-items:center;justify-content:flex-end;gap:6px;flex-wrap:wrap;min-width:0}
-.dnp-v2 .nui-row.is-stack>.nui-row-ctl{justify-content:flex-start;width:100%}
-.dnp-v2 .nui-row.is-stack>.nui-row-ctl>.nui-input,.dnp-v2 .nui-row.is-stack>.nui-row-ctl>.nui-select{width:100%}
-.dnp-v2 .nui-rows{border-top:0}
-.dnp-v2 .nui-empty{padding:25px 12px;text-align:center;color:var(--dsw-alias-label-tertiary);font-family:inherit;font-size:13px;line-height:1.6}
-.dnp-v2 .nui-empty.is-box{border:1px dashed var(--dsw-alias-border-l2);border-radius:var(--dsw-radius-md)}
-.dnp-v2 .dnp-sect-gap{margin-top:16px}
-.dnp-v2 .dnp-tagline{display:inline-flex;align-items:center;gap:5px;flex-wrap:wrap}
-.dnp-v2 .dnp-actions{display:flex;align-items:center;gap:8px;flex-wrap:wrap;margin-top:12px}
-.dnp-v2 .dnp-confirm{display:flex;align-items:center;gap:8px;flex-wrap:wrap;font-size:12px;line-height:18px;color:var(--dsw-alias-state-error-primary)}
-.dnp-v2 .dnp-reason{margin-top:6px;font-size:12px;line-height:1.5;color:var(--dsw-alias-label-tertiary)}
-.dnp-v2 .dnp-pre{margin:8px 0 0;max-height:300px;overflow:auto;padding:12px 14px;border:1px solid var(--dsw-alias-border-l2);border-radius:12px;background:var(--dsw-alias-bg-layer-1);color:var(--dsw-alias-label-secondary);font-family:var(--ds-font-family-code,Consolas,monospace);font-size:12px;line-height:1.65;white-space:pre-wrap;overflow-wrap:anywhere}
-
-/* ── 卡片 / 说明条 / 控件 ─────────────────────────────────── */
-.dnp-v2 .nui-card{background:var(--dsw-alias-settings-card-fill);border:1px solid var(--dsw-alias-settings-card-stroke);border-radius:var(--dsw-radius-lg,16px);box-shadow:none;overflow:hidden;animation:none}
-.dnp-v2 .nui-card-head{display:flex;align-items:center;gap:8px;white-space:normal;overflow:visible;padding:16px 20px 12px;border-bottom:1px solid var(--dsw-alias-border-l1);font-family:inherit;font-size:14px;font-weight:600;letter-spacing:0;text-transform:none;color:var(--dsw-alias-label-primary);line-height:1.4}
-.dnp-v2 .nui-card-head::before{content:none;display:none}
-.dnp-v2 .nui-card-head svg{width:16px;height:16px;opacity:.8;flex:none}
-.dnp-v2 .nui-card-body{padding:5px 20px 18px;min-height:0}
-.dnp-v2 .nui-spacer{margin-left:auto;display:flex;align-items:center;gap:6px;flex-wrap:wrap}
-.dnp-v2 .nui-note{display:flex;align-items:flex-start;gap:10px;margin:10px 0;padding:12px 14px;border:1px solid var(--dsw-alias-border-l2);border-radius:12px;background:var(--dsw-alias-bg-layer-1);font-size:12.5px;line-height:1.6;color:var(--dsw-alias-label-secondary)}
-.dnp-v2 .nui-note.warn{border-color:color-mix(in srgb,var(--dsw-alias-state-warn-primary) 35%,transparent);background:color-mix(in srgb,var(--dsw-alias-state-warn-primary) 7%,var(--dsw-alias-bg-layer-1))}
-.dnp-v2 .nui-note.ok{border-color:color-mix(in srgb,var(--dsw-alias-state-success-primary) 35%,transparent)}
-.dnp-v2 .nui-note.err{border-color:color-mix(in srgb,var(--dsw-alias-state-error-primary) 40%,transparent);background:color-mix(in srgb,var(--dsw-alias-state-error-primary) 8%,var(--dsw-alias-bg-layer-1))}
-.dnp-v2 .nui-note-title{font-family:inherit;font-size:13px;font-weight:600;color:var(--dsw-alias-label-primary);margin-bottom:2px}
-.dnp-v2 .nui-note-main{min-width:0;flex:1}
-.dnp-v2 .nui-inline{display:flex;align-items:center;gap:6px;flex-wrap:wrap}
-.dnp-v2 .nui-progress{overflow:hidden;border-radius:999px;background:var(--dsw-alias-bg-layer-3);height:6px;min-width:110px}
-.dnp-v2 .nui-progress>i{display:block;height:100%;background:var(--dsw-alias-button-primary-fill);border-radius:999px}
-
-/* Buttons */
-.nui-page.dnp-v2 .nui-btn{appearance:none;display:inline-flex;align-items:center;justify-content:center;gap:6px;min-height:34px;padding:0 13px;white-space:nowrap;cursor:pointer;
-  border:1px solid var(--dsw-alias-border-l3);border-radius:10px;background:var(--dsw-alias-bg-layer-1);color:var(--dsw-alias-label-primary);
-  font:inherit;font-size:13px;line-height:1.2;font-weight:500;box-shadow:none;transform:none;transition:background .15s ease,border-color .15s ease,opacity .15s ease}
-.nui-page.dnp-v2 .nui-btn svg{width:16px;height:16px}
-.nui-page.dnp-v2 .nui-btn:hover:not(:disabled){background:var(--dsw-alias-interactive-bg-hover);border-color:var(--dsw-alias-border-l4)}
-.nui-page.dnp-v2 .nui-btn:active:not(:disabled){transform:none}
-.nui-page.dnp-v2 .nui-btn:focus-visible{outline:2px solid var(--dsw-focus-ring-color,#4176e6);outline-offset:2px}
-.nui-page.dnp-v2 .nui-btn:disabled{opacity:.45;cursor:not-allowed}
-.nui-page.dnp-v2 .nui-btn.primary{background:var(--dsw-alias-button-primary-fill);border-color:transparent;color:var(--dsw-alias-label-primary-inverted)}
-.nui-page.dnp-v2 .nui-btn.primary:hover:not(:disabled){background:var(--dsw-alias-button-primary-hover);border-color:transparent}
-.nui-page.dnp-v2 .nui-btn.secondary{background:var(--dsw-alias-bg-layer-1);border-color:var(--dsw-alias-border-l3);color:var(--dsw-alias-label-primary)}
-.nui-page.dnp-v2 .nui-btn.secondary:hover:not(:disabled){background:var(--dsw-alias-interactive-bg-hover)}
-.nui-page.dnp-v2 .nui-btn.ghost{background:transparent;border-color:transparent;color:var(--dsw-alias-label-secondary);font-weight:400}
-.nui-page.dnp-v2 .nui-btn.ghost:hover:not(:disabled){background:var(--dsw-alias-interactive-bg-hover);color:var(--dsw-alias-label-primary)}
-.nui-page.dnp-v2 .nui-btn.danger{background:transparent;border-color:color-mix(in srgb,var(--dsw-alias-state-error-primary) 40%,transparent);color:var(--dsw-alias-state-error-primary)}
-.nui-page.dnp-v2 .nui-btn.danger:hover:not(:disabled){background:color-mix(in srgb,var(--dsw-alias-state-error-primary) 10%,transparent)}
-.nui-page.dnp-v2 .nui-btn.sm{min-height:28px;padding:0 9px;border-radius:8px;font-size:12px}
-.nui-page.dnp-v2 .nui-btn.sm svg{width:14px;height:14px}
-.nui-page.dnp-v2 .nui-btn.is-loading{opacity:.7}
-.nui-page.dnp-v2 .nui-btn.is-loading::before{content:"";flex:none;width:11px;height:11px;border-radius:50%;border:2px solid color-mix(in srgb,currentColor 25%,transparent);border-top-color:currentColor;animation:hc-spin .7s linear infinite}
-@media (prefers-reduced-motion:reduce){.nui-page.dnp-v2 .nui-btn.is-loading::before{animation:none}}
-
-/* Fields */
-.nui-page.dnp-v2 .nui-input,.nui-page.dnp-v2 .nui-select{background:var(--dsw-alias-bg-base);border:1px solid var(--dsw-alias-border-l3);border-radius:10px;color:var(--dsw-alias-label-primary);
-  font:inherit;font-size:13px;line-height:1.4;padding:7px 10px;min-height:34px;min-width:0;transition:border-color .15s ease}
-.nui-page.dnp-v2 .nui-input::placeholder{color:var(--dsw-alias-label-tertiary)}
-.nui-page.dnp-v2 .nui-input:focus-visible,.nui-page.dnp-v2 .nui-select:focus-visible{outline:2px solid var(--dsw-focus-ring-color,#4176e6);outline-offset:1px;border-color:transparent}
-.nui-page.dnp-v2 .nui-input.is-wide{width:100%}
-.nui-page.dnp-v2 .nui-input:disabled{opacity:.55}
-.nui-page.dnp-v2 .nui-input.nui-mono{font-family:var(--ds-font-family-code,"SF Mono",Consolas,"Microsoft YaHei",monospace);font-size:12.5px}
-.nui-page.dnp-v2 .nui-select-wrap{display:inline-flex;position:relative;min-width:0;max-width:100%}
-.nui-page.dnp-v2 .nui-switch{appearance:none;border:0;padding:0;flex:none;cursor:pointer;width:34px;height:20px;border-radius:999px;position:relative;background:var(--dsw-alias-border-l4);transition:background .15s ease}
-.nui-page.dnp-v2 .nui-switch::after{content:"";position:absolute;top:2px;left:2px;width:16px;height:16px;border-radius:50%;background:var(--dsw-alias-bg-layer-1);box-shadow:var(--dsw-shadow-lv1);transition:transform .15s ease}
-.nui-page.dnp-v2 .nui-switch.on{background:var(--dsw-alias-button-primary-fill)}
-.nui-page.dnp-v2 .nui-switch.on::after{transform:translateX(14px)}
-.nui-page.dnp-v2 .nui-switch:focus-visible{outline:2px solid var(--dsw-focus-ring-color,#4176e6);outline-offset:2px}
-.nui-page.dnp-v2 .nui-switch:disabled{opacity:.45;cursor:not-allowed}
-
-/* Tags and dots */
-.nui-page.dnp-v2 .nui-tag{display:inline-flex;align-items:center;min-height:20px;font-family:inherit;font-size:11px;font-weight:500;line-height:1.35;padding:1px 7px;border-radius:999px;border:1px solid var(--dsw-alias-border-l2);color:var(--dsw-alias-label-secondary);background:var(--dsw-alias-bg-layer-1);white-space:nowrap}
-.nui-page.dnp-v2 .nui-tag.ok{color:var(--dsw-alias-state-success-primary);border-color:color-mix(in srgb,var(--dsw-alias-state-success-primary) 32%,transparent);background:color-mix(in srgb,var(--dsw-alias-state-success-primary) 7%,var(--dsw-alias-bg-layer-1))}
-.nui-page.dnp-v2 .nui-tag.warn{color:var(--dsw-alias-state-warn-label,var(--dsw-alias-state-warn-primary));border-color:color-mix(in srgb,var(--dsw-alias-state-warn-primary) 34%,transparent);background:color-mix(in srgb,var(--dsw-alias-state-warn-primary) 8%,var(--dsw-alias-bg-layer-1))}
-.nui-page.dnp-v2 .nui-tag.err,.nui-page.dnp-v2 .nui-tag.fail{color:var(--dsw-alias-state-error-primary);border-color:color-mix(in srgb,var(--dsw-alias-state-error-primary) 34%,transparent);background:color-mix(in srgb,var(--dsw-alias-state-error-primary) 8%,var(--dsw-alias-bg-layer-1))}
-.nui-page.dnp-v2 .nui-tag.info{color:var(--dsw-alias-state-business-primary);border-color:color-mix(in srgb,var(--dsw-alias-state-business-primary) 34%,transparent);background:color-mix(in srgb,var(--dsw-alias-state-business-primary) 7%,var(--dsw-alias-bg-layer-1))}
-.nui-page.dnp-v2 .nui-dot{display:inline-block;flex:none;width:7px;height:7px;border-radius:50%;background:var(--dsw-alias-label-tertiary)}
-.nui-page.dnp-v2 .nui-dot.ok{background:var(--dsw-alias-state-success-primary)}
-.nui-page.dnp-v2 .nui-dot.warn{background:var(--dsw-alias-state-warn-primary)}
-.nui-page.dnp-v2 .nui-dot.err,.nui-page.dnp-v2 .nui-dot.fail{background:var(--dsw-alias-state-error-primary)}
-.nui-page.dnp-v2 .nui-dot.info{background:var(--dsw-alias-state-business-primary)}
-.nui-page.dnp-v2 .nui-dot.is-live{box-shadow:0 0 0 3px color-mix(in srgb,currentColor 16%,transparent)}
-
-/* ── 概览：舞台灯、槽位、折叠详情 ─────────────────────────── */
-.dnp-v2 .dnp-lamp-track{display:flex;gap:3px;width:64px;height:4px}
-.dnp-v2 .dnp-lamp-seg{flex:1;border-radius:999px;background:var(--dsw-alias-border-l2);height:4px}
-.dnp-v2 .dnp-lamp-seg.is-on.info{background:var(--dsw-alias-state-business-primary);box-shadow:none}
-.dnp-v2 .dnp-lamp-seg.is-on.ok{background:var(--dsw-alias-state-success-primary);box-shadow:none}
-.dnp-v2 .dnp-lamp.is-error .dnp-lamp-seg{background:var(--dsw-alias-state-error-primary);box-shadow:none}
-.dnp-v2 .dnp-status-pill .dnp-lamp{margin-left:2px}
-
-.dnp-v2 .dnp-section-head{display:flex;align-items:baseline;justify-content:space-between;gap:12px;flex-wrap:wrap;margin-bottom:10px;padding:0 2px}
-.dnp-v2 .dnp-section-title{margin:0;font-size:15px;line-height:1.4;font-weight:600;color:var(--dsw-alias-label-primary)}
-.dnp-v2 .dnp-section-meta{font-size:12px;color:var(--dsw-alias-label-tertiary)}
-.dnp-v2 .dnp-section-hint{color:var(--dsw-alias-label-tertiary);font-size:11.5px}
-.dnp-v2 .dnp-slot-grid{display:flex;flex-direction:column;gap:8px;margin-top:0;grid-template-columns:none}
-.nui-page.dnp-v2 .dnp-slot{display:flex;flex-wrap:wrap;align-items:center;gap:5px 9px;padding:12px 14px 11px;border:1px solid var(--dsw-alias-settings-card-stroke);border-radius:12px;background:var(--dsw-alias-settings-card-fill);min-width:0;line-height:1.45;container-type:normal;transform:none}
-.nui-page.dnp-v2 .dnp-slot:hover{border-color:var(--dsw-alias-border-l4);transform:none;background:var(--dsw-alias-settings-card-fill)}
-.nui-page.dnp-v2 .dnp-slot.is-busy{background:color-mix(in srgb,var(--dsw-alias-state-business-primary) 5%,var(--dsw-alias-settings-card-fill));border-color:color-mix(in srgb,var(--dsw-alias-state-business-primary) 30%,var(--dsw-alias-settings-card-stroke))}
-.nui-page.dnp-v2 .dnp-slot.is-busy::before{display:none}
-.nui-page.dnp-v2 .dnp-slot::after{content:none;display:none}
-.nui-page.dnp-v2 .dnp-slot-name{flex:1 1 calc(100% - 24px);max-width:none;min-width:0;gap:7px;align-items:center;overflow:hidden}
-.nui-page.dnp-v2 .dnp-slot-role{font-family:inherit;font-size:12.5px;line-height:20px;font-weight:600;padding:0;margin-right:0;border-radius:0;background:transparent;color:var(--dsw-alias-label-primary);flex:none}
-.nui-page.dnp-v2 .dnp-slot-role::after{content:"·";margin-left:7px;color:var(--dsw-alias-label-tertiary);font-weight:400}
-.nui-page.dnp-v2 .dnp-slot-name-text{flex:0 1 auto;min-width:0;font-family:inherit;font-size:12.5px;line-height:20px;color:var(--dsw-alias-label-secondary);overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
-.nui-page.dnp-v2 .dnp-slot-state-inline{flex:none;font-family:inherit;font-size:12px;line-height:20px;color:var(--dsw-alias-label-tertiary);white-space:nowrap}
-.nui-page.dnp-v2 .dnp-slot-frame{flex:none;font-family:inherit;font-size:11px;line-height:18px;padding:0 6px;border-radius:5px;border:1px solid var(--dsw-alias-border-l2);color:var(--dsw-alias-label-tertiary)}
-.nui-page.dnp-v2 .dnp-slot-secondary{font-family:inherit;font-size:11.5px;line-height:18px;color:var(--dsw-alias-label-tertiary)}
-.nui-page.dnp-v2 .dnp-slot>.nui-tag{order:2;min-height:18px;font-size:10.5px}
-.nui-page.dnp-v2 .dnp-slot>.dnp-slot-secondary,
-.nui-page.dnp-v2 .dnp-slot>.dnp-slot-frame{order:2}
-.nui-page.dnp-v2 .dnp-slot-pin{position:static;margin-left:auto;order:2;flex:none}
-
-.dnp-v2 .dnp-details-stack{display:flex;flex-direction:column;gap:10px;min-width:0}
-.dnp-v2 .dnp-advanced{background:var(--dsw-alias-settings-card-fill);border:1px solid var(--dsw-alias-settings-card-stroke);border-radius:var(--dsw-radius-lg,16px);overflow:hidden;min-width:0}
-.dnp-v2 .dnp-advanced>summary{list-style:none;display:flex;align-items:center;gap:10px;padding:14px 20px;cursor:pointer;color:var(--dsw-alias-label-primary);font-size:13.5px;font-weight:500;line-height:1.5}
-.dnp-v2 .dnp-advanced>summary::-webkit-details-marker{display:none}
-.dnp-v2 .dnp-advanced>summary:hover{background:var(--dsw-alias-interactive-bg-hover)}
-.dnp-v2 .dnp-advanced>summary:focus-visible{outline:2px solid var(--dsw-focus-ring-color,#4176e6);outline-offset:-2px}
-.dnp-v2 .dnp-advanced-caption{margin-left:auto;color:var(--dsw-alias-label-tertiary);font-size:12px;font-weight:400;text-align:right}
-.dnp-v2 .dnp-advanced-caret{flex:none;width:7px;height:7px;margin:0 2px 0 6px;border-right:1.5px solid var(--dsw-alias-label-tertiary);border-bottom:1.5px solid var(--dsw-alias-label-tertiary);transform:rotate(45deg)}
-.dnp-v2 .dnp-advanced[open]>summary{border-bottom:1px solid var(--dsw-alias-border-l1)}
-.dnp-v2 .dnp-advanced[open]>summary>.dnp-advanced-caret{transform:rotate(-135deg)}
-.dnp-v2 .dnp-advanced-body{padding:4px 20px 18px;display:flex;flex-direction:column;gap:14px;min-width:0}
-.dnp-v2 .dnp-advanced-body>.nui-card{background:transparent;border:0;border-radius:0;overflow:visible}
-.dnp-v2 .dnp-advanced-body>.nui-card>.nui-card-head{padding:14px 0 8px;border-bottom:1px solid var(--dsw-alias-border-l1)}
-.dnp-v2 .dnp-advanced-body>.nui-card>.nui-card-body{padding:2px 0 0}
-.dnp-v2 .dnp-advanced .nui-cols[data-layout="start"]{display:flex;flex-direction:column;gap:14px;min-height:0}
-.dnp-v2 .dnp-advanced .dnp-grid2{grid-template-columns:repeat(2,minmax(0,1fr));gap:12px;margin-top:8px}
-.dnp-v2 .dnp-advanced [data-testid="dnp-runtimes-card"] .nui-row{row-gap:6px}
-.dnp-v2 .dnp-advanced [data-testid="dnp-runtimes-card"] .nui-row-ctl{justify-content:flex-start}
-.dnp-v2 .dnp-advanced .dnp-tele{grid-template-columns:repeat(5,minmax(0,1fr))}
-.dnp-v2 .dnp-advanced .dnp-chart{height:96px}
-.dnp-v2 .dnp-advanced .dnp-console-src{max-width:62%;white-space:normal;text-align:right}
-
-/* ── 框架单选：保留原 DOM，去掉终端皮肤 ───────────────────── */
-.nui-page.dnp-v2 .dnp-modes{display:flex;flex-direction:column;gap:6px}
-.nui-page.dnp-v2 .dnp-mode{position:relative;display:flex;align-items:flex-start;gap:10px;min-width:0;padding:10px 12px;border:1px solid var(--dsw-alias-border-l2);border-radius:10px;background:var(--dsw-alias-bg-layer-1);cursor:pointer;transform:none}
-.nui-page.dnp-v2 .dnp-mode:hover{border-color:var(--dsw-alias-border-l4);background:var(--dsw-alias-interactive-bg-hover);transform:none}
-.nui-page.dnp-v2 .dnp-mode::before,.nui-page.dnp-v2 .dnp-mode::after{content:none;display:none}
-.nui-page.dnp-v2 .dnp-mode input{position:static;opacity:1;width:16px;height:16px;flex:none;margin:2px 0 0;pointer-events:auto;accent-color:var(--dsw-alias-button-primary-fill)}
-.nui-page.dnp-v2 .dnp-mode[data-selected="true"]{border-color:var(--dsw-alias-border-l4);background:var(--dsw-alias-interactive-bg-hover);box-shadow:inset 3px 0 0 var(--dsw-alias-button-primary-fill)}
-.nui-page.dnp-v2 .dnp-mode-main{grid-column:auto;grid-row:auto;flex:1;min-width:0;display:flex;flex-direction:column;gap:2px}
-.nui-page.dnp-v2 .dnp-mode-title{font-family:inherit;font-size:13px;line-height:1.45;font-weight:500;color:var(--dsw-alias-label-primary);display:flex;align-items:center;gap:6px;flex-wrap:wrap}
-.nui-page.dnp-v2 .dnp-mode-desc{font-size:12px;line-height:1.55;color:var(--dsw-alias-label-tertiary);overflow:visible;text-overflow:clip;white-space:normal}
-
-/* ── 模型：调用表变成易读的列表 ───────────────────────────── */
-.dnp-v2 .nui-cols{display:flex;flex-direction:column;gap:18px;min-height:0;align-items:stretch;grid-template-columns:none;grid-template-areas:none}
-.nui-page.dnp-v2 .nui-cols[data-layout]{display:flex;flex-direction:column;gap:18px;min-height:0;align-items:stretch;width:100%}
-.nui-page.dnp-v2 .nui-cols[data-layout]>.nui-sect{width:100%;align-self:stretch;min-width:0}
-.nui-page.dnp-v2 .nui-cols[data-layout]>.nui-sect>.nui-card{width:100%;max-width:none}
-.dnp-v2 .nui-cols[data-layout]>.nui-sect{min-width:0}
-.dnp-v2 .dnp-inlet{display:grid;grid-template-columns:repeat(auto-fit,minmax(150px,1fr));gap:12px 20px;padding:12px 16px;margin:8px 0 14px;border:1px solid var(--dsw-alias-border-l1);border-radius:12px;background:var(--dsw-alias-bg-layer-1)}
-.dnp-v2 .dnp-inlet-label{font-family:inherit;font-size:11.5px;line-height:1.4;letter-spacing:0;color:var(--dsw-alias-label-tertiary)}
-.dnp-v2 .dnp-inlet-value{font-family:var(--ds-font-family-code,Consolas,monospace);font-size:12px;line-height:1.6;color:var(--dsw-alias-label-primary)}
-.dnp-v2 .dnp-calltable{display:flex;flex-direction:column;margin:8px 0 2px;border:1px solid var(--dsw-alias-border-l2);border-radius:12px;overflow:hidden}
-.dnp-v2 .dnp-calltable-head{display:none}
-.dnp-v2 .dnp-calltable-row{display:flex;flex-wrap:wrap;align-items:center;gap:4px 8px;padding:13px 14px;border-bottom:1px solid var(--dsw-alias-border-l1);font-size:13px;line-height:1.45;min-width:0}
-.dnp-v2 .dnp-calltable-row:last-child{border-bottom:0}
-.dnp-v2 .dnp-calltable-row>.nui-dot{flex:none}
-.dnp-v2 .dnp-calltable-row>.dnp-callid-cell{order:1;display:flex;align-items:center;gap:5px;flex-wrap:wrap;min-width:0}
-.dnp-v2 .dnp-calltable-row>.dnp-callid-cell>.nui-tag{font-size:10.5px;min-height:18px;white-space:normal;text-align:left}
-.dnp-v2 .dnp-callid{font-family:var(--ds-font-family-code,Consolas,monospace);font-size:12px;line-height:18px;padding:1px 6px;border-radius:6px;background:var(--dsw-alias-bg-module-platform);color:var(--dsw-alias-label-primary);max-width:100%;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;justify-self:auto}
-.dnp-v2 .dnp-calltable-role{order:2;display:flex;flex-wrap:wrap;align-items:center;gap:3px 6px;min-width:0;font-size:12px;line-height:1.45;color:var(--dsw-alias-label-secondary)}
-.dnp-v2 .dnp-calltable-role>.nui-tag{font-size:10.5px;min-height:18px}
-.dnp-v2 .dnp-calltable-state{order:3;flex:none;font-size:12px;line-height:1.45;color:var(--dsw-alias-label-tertiary);white-space:nowrap;overflow:visible;text-overflow:clip}
-.dnp-v2 .dnp-calltable-row>.dnp-actions{order:4;margin-top:0;margin-left:auto;justify-content:flex-end;flex-wrap:wrap;gap:3px}
-.dnp-v2 .dnp-calltable-model{order:5;flex:1 1 100%;min-width:0;padding-left:16px;font-size:12px;line-height:1.5;color:var(--dsw-alias-label-tertiary);overflow:visible;text-overflow:clip;white-space:normal;overflow-wrap:anywhere}
-.dnp-v2 .dnp-calltable-state.dnp-calltable-ctx{order:6;flex:1 1 100%;flex-direction:row;align-items:center;flex-wrap:wrap;gap:4px 8px;padding-left:16px;font-size:11.5px;overflow:visible;white-space:normal}
-.dnp-v2 .dnp-idle-chip{display:inline-flex;align-items:center;margin:0;padding:0 7px;min-height:20px;border:1px solid var(--dsw-alias-border-l2);border-radius:999px;background:var(--dsw-alias-bg-layer-1);color:var(--dsw-alias-label-secondary);font:inherit;font-size:11px;line-height:1.3;cursor:pointer;white-space:nowrap}
-.dnp-v2 .dnp-idle-chip:hover{color:var(--dsw-alias-label-primary);border-color:var(--dsw-alias-border-l4)}
-.dnp-v2 .dnp-role-extra{display:flex;align-items:center;gap:4px;flex-wrap:wrap;min-width:0;flex-basis:100%}
-.dnp-v2 .dnp-role-pill{display:inline-flex;align-items:center;min-height:18px;padding:0 6px;border-radius:999px;border:1px solid var(--dsw-alias-border-l2);background:var(--dsw-alias-bg-layer-1);color:var(--dsw-alias-label-tertiary);font-size:10.5px;line-height:1.3;white-space:nowrap}
-.dnp-v2 .dnp-offbackend-bar{display:flex;align-items:center;gap:8px;flex-wrap:wrap;margin-top:8px;padding:8px 10px;border:1px solid var(--dsw-alias-border-l1);border-radius:10px;background:var(--dsw-alias-bg-layer-1)}
-.dnp-v2 .dnp-offbackend-text{flex:1 1 auto;min-width:0;font-size:12px;line-height:1.5;color:var(--dsw-alias-label-tertiary);overflow-wrap:anywhere}
-.dnp-v2 .dnp-mm-base{display:flex;align-items:center;gap:7px;flex-wrap:wrap;margin:12px 0 10px;padding:9px 12px;border:1px solid var(--dsw-alias-border-l1);border-radius:10px;background:var(--dsw-alias-bg-layer-1);font-size:12px}
-.dnp-v2 .dnp-mm-base code{padding:1px 7px;border-radius:5px;background:var(--dsw-alias-bg-module-platform);font-size:11.5px}
-.dnp-v2 .dnp-mm-add{display:grid;grid-template-columns:repeat(3,minmax(0,1fr));gap:10px 12px;margin:12px 0 8px}
-.dnp-v2 .dnp-mm-field{display:flex;flex-direction:column;gap:5px;min-width:0}
-.dnp-v2 .dnp-mm-field>.nui-row-title{display:block;font-size:12px;font-weight:500;color:var(--dsw-alias-label-secondary)}
-.dnp-v2 .dnp-mm-field>.nui-input,.dnp-v2 .dnp-mm-field>.nui-select{width:100%}
-.dnp-v2 .dnp-rename-row{display:flex;flex-wrap:wrap;align-items:flex-end;gap:10px;margin:8px 0 12px;padding:12px;border:1px solid var(--dsw-alias-border-l2);border-radius:12px;background:var(--dsw-alias-bg-layer-1)}
-.dnp-v2 .dnp-rename-row>.dnp-mm-field{flex:1 1 220px}
-.dnp-v2 .dnp-plugin-hint{display:flex;flex-direction:column;gap:6px;margin-top:12px;padding:12px 14px;border:1px dashed var(--dsw-alias-border-l2);border-radius:12px}
-.dnp-v2 .dnp-plugin-hint-row{display:flex;align-items:center;gap:8px;flex-wrap:wrap;font-size:12px;line-height:1.5;min-width:0}
-.dnp-v2 .dnp-plugin-hint-row code{padding:1px 6px;border-radius:5px;background:var(--dsw-alias-bg-module-platform);font-size:11.5px}
-.dnp-v2 .dnp-task-editor{margin-top:12px;padding:12px;border:1px solid var(--dsw-alias-border-l2);border-radius:12px;background:var(--dsw-alias-bg-layer-1)}
-.dnp-v2 .dnp-task-group{margin-top:10px}
-.dnp-v2 .dnp-task-group-title{font-size:12.5px;font-weight:600;color:var(--dsw-alias-label-primary)}
-.dnp-v2 .dnp-task-chips{display:flex;flex-wrap:wrap;gap:6px;margin-top:6px}
-.dnp-v2 .dnp-task-chip{display:inline-flex;align-items:center;gap:4px;padding:2px 8px;border:1px solid var(--dsw-alias-border-l2);border-radius:999px;background:var(--dsw-alias-bg-layer-1);color:var(--dsw-alias-label-secondary);font-size:12px;line-height:18px;cursor:pointer}
-.dnp-v2 .dnp-task-chip[data-on="1"]{border-color:var(--dsw-alias-border-l4);color:var(--dsw-alias-label-primary);background:var(--dsw-alias-interactive-bg-hover)}
-
-/* 运行时 / 模型库里的行（沿用旧 Row 组件） */
-.dnp-v2 .dnp-advanced-body .dnp-modes{margin-top:4px}
-.dnp-v2 .dnp-gpu-row .nui-row-title{font-weight:500}
-.dnp-v2 .dnp-update-progress{margin-top:10px}
-.dnp-v2 .dnp-settings-oga .nui-row-desc{max-width:none}
-
-/* 表格里的通用标题 */
-.dnp-v2 .nui-sect-title{font-family:inherit;font-size:12.5px;line-height:1.45;font-weight:600;color:var(--dsw-alias-label-primary);letter-spacing:0}
-.dnp-v2 .nui-sect-head{display:flex;align-items:baseline;gap:8px;flex-wrap:wrap;margin-bottom:6px}
-.dnp-v2 .nui-sect-side{margin-left:auto;font-size:11.5px;color:var(--dsw-alias-label-tertiary);text-align:right}
-
-/* 折叠/概要 details */
-.dnp-v2 details.dnp-fold>summary{display:flex;align-items:center;gap:6px;padding:8px 0;cursor:pointer;list-style:none;font-size:12px;line-height:1.5;color:var(--dsw-alias-label-secondary)}
-.dnp-v2 details.dnp-fold>summary::-webkit-details-marker{display:none}
-.dnp-v2 details.dnp-fold>summary::before{content:"";flex:none;width:6px;height:6px;margin-right:2px;border-right:1.5px solid var(--dsw-alias-label-tertiary);border-bottom:1.5px solid var(--dsw-alias-label-tertiary);transform:rotate(-45deg)}
-.dnp-v2 details.dnp-fold[open]>summary::before{transform:rotate(45deg)}
-.dnp-v2 .dnp-details{overflow:hidden}
-.dnp-v2 .dnp-details>summary{list-style:none;cursor:pointer;padding:14px 20px;min-height:0;border-bottom:1px solid var(--dsw-alias-border-l1)}
-.dnp-v2 .dnp-details>summary::-webkit-details-marker{display:none}
-.dnp-v2 .dnp-details>summary .dnp-chev{margin-left:auto;flex:none;width:7px;height:7px;border-right:1.5px solid var(--dsw-alias-label-tertiary);border-bottom:1.5px solid var(--dsw-alias-label-tertiary);transform:rotate(-45deg);transition:transform .15s ease}
-.dnp-v2 .dnp-details[open]>summary .dnp-chev{transform:rotate(45deg)}
-.dnp-v2 .dnp-details-body{padding:8px 20px 16px}
-.dnp-v2 .dnp-kv{display:flex;gap:6px 10px;flex-wrap:wrap;min-width:0;font-size:12px;line-height:1.6;color:var(--dsw-alias-label-secondary)}
-.dnp-v2 .dnp-kv>span{color:var(--dsw-alias-label-tertiary)}
-
-/* ── 模型/设置子面板切换（:has 让旧结构不用拆） ───────────── */
-.dnp-v2 .nui-cols[data-layout="models"]>.nui-sect,
-.dnp-v2 .nui-cols[data-layout="settings"]>.nui-sect{display:none}
-.dnp-v2 .nui-cols[data-layout="models"][data-models-pane="configured"]>.nui-sect:has(.nui-card[data-testid="dnp-calltable-card"]),
-.dnp-v2 .nui-cols[data-layout="models"][data-models-pane="library"]>.nui-sect:has(.nui-card[data-testid="dnp-models-card"]),
-.dnp-v2 .nui-cols[data-layout="models"][data-models-pane="library"]>.nui-sect:has(.nui-card[data-testid="dnp-download-card"]),
-.dnp-v2 .nui-cols[data-layout="models"][data-models-pane="runtimes"]>.nui-sect:has(.nui-card[data-testid="dnp-runtimes-card"]),
-.dnp-v2 .nui-cols[data-layout="settings"][data-settings-pane="connect"]>.nui-sect:has(.nui-card[data-testid="dnp-settings-service"]),
-.dnp-v2 .nui-cols[data-layout="settings"][data-settings-pane="performance"]>.nui-sect:has(.nui-card[data-testid="dnp-settings-lazy"]),
-.dnp-v2 .nui-cols[data-layout="settings"][data-settings-pane="performance"]>.nui-sect:has(.nui-card[data-testid="dnp-settings-device"]),
-.dnp-v2 .nui-cols[data-layout="settings"][data-settings-pane="runtime"]>.nui-sect:has(.nui-card[data-testid="dnp-settings-env"]),
-.dnp-v2 .nui-cols[data-layout="settings"][data-settings-pane="runtime"]>.nui-sect:has(.nui-card[data-testid="dnp-settings-oga"]),
-.dnp-v2 .nui-cols[data-layout="settings"][data-settings-pane="maintenance"]>.nui-sect:has(.nui-card[data-testid="dnp-updates-card"]),
-.dnp-v2 .nui-cols[data-layout="settings"][data-settings-pane="maintenance"]>.nui-sect:has(.nui-card[data-testid="dnp-settings-diag"]){display:block}
-
-/* ── 响应式 ───────────────────────────────────────────────── */
-@media (max-width:700px){
-  .nui-page.dnp-v2{padding-left:14px;padding-right:14px}
-  .dnp-v2 .dnp-hero-card{padding:18px 16px 16px}
-  .dnp-v2 .dnp-hero-title{font-size:21px}
-  .dnp-v2 .nui-card-head{padding:14px 14px 10px}
-  .dnp-v2 .nui-card-body{padding:4px 14px 14px}
-  .dnp-v2 .dnp-advanced>summary{padding:13px 14px}
-  .dnp-v2 .dnp-advanced-body{padding:4px 14px 14px}
-  .dnp-v2 .dnp-mm-add{grid-template-columns:minmax(0,1fr)}
-  .dnp-v2 .dnp-advanced .dnp-grid2{grid-template-columns:minmax(0,1fr)}
-  .dnp-v2 .dnp-advanced .dnp-tele{grid-template-columns:repeat(2,minmax(0,1fr))}
-  .dnp-v2 .dnp-advanced .dnp-console-src{max-width:100%;text-align:left}
-  .dnp-v2 .dnp-appbar-actions{justify-content:flex-start}
-  .dnp-v2 .dnp-calltable-model,.dnp-v2 .dnp-calltable-state.dnp-calltable-ctx{padding-left:15px}
-  .dnp-v2 .dnp-hero-actions .nui-btn{min-height:36px}
-}
-@media (prefers-reduced-motion:reduce){
-  .dnp-v2 .dnp-advanced-caret,.dnp-v2 .dnp-details>summary .dnp-chev,.dnp-v2 .nui-switch::after{transition:none}
-}
-
-/* ══════════════════════════════════════════════════════════════════════
-   2.0.1 · 运行状态与进度动效
-   动效只表达「正在发生的事」：忙碌、加载、下载、切换与就绪心跳。
-   不伪造百分比；不确定进度用滑片，确定的进度条有真实宽度并平滑过渡。
-   ══════════════════════════════════════════════════════════════════════ */
-@keyframes dnp2-activity-slide{0%{transform:translateX(-110%)}100%{transform:translateX(330%)}}
-@keyframes dnp2-spin{to{transform:rotate(360deg)}}
-@keyframes dnp2-breathe{0%,100%{opacity:1}50%{opacity:.55}}
-@keyframes dnp2-ping{0%{transform:scale(.75);opacity:.75}70%,100%{transform:scale(1.9);opacity:0}}
-@keyframes dnp2-view-in{from{opacity:0;transform:translateY(4px)}to{opacity:1;transform:none}}
-@keyframes dnp2-progress-slide{from{transform:translateX(-110%)}to{transform:translateX(320%)}}
-@keyframes dnp2-shimmer{from{transform:translateX(-120%)}to{transform:translateX(320%)}}
-
-.nui-page.dnp-v2 .dnp-hero-card{position:relative;overflow:hidden}
-.nui-page.dnp-v2 .dnp-activity{position:absolute;left:0;right:0;top:0;height:3px;overflow:hidden;background:var(--dsw-alias-bg-layer-2);pointer-events:none}
-.nui-page.dnp-v2 .dnp-activity>i{display:block;width:34%;height:100%;border-radius:999px;background:linear-gradient(90deg,transparent,var(--dsw-alias-state-business-primary),transparent);animation:dnp2-activity-slide 1.3s cubic-bezier(.45,0,.55,1) infinite}
-
-.nui-page.dnp-v2 .nui-dot.is-live{position:relative;overflow:visible;box-shadow:none}
-.nui-page.dnp-v2 .nui-dot.is-live::after{content:"";position:absolute;inset:-3px;display:block;width:auto;height:auto;border-radius:50%;box-sizing:border-box;border:1.5px solid currentColor;animation:dnp2-ping 1.8s ease-out infinite}
-.nui-page.dnp-v2 .dnp-slot[data-busy="1"]{border-color:color-mix(in srgb,var(--dsw-alias-state-business-primary) 35%,var(--dsw-alias-settings-card-stroke));background:color-mix(in srgb,var(--dsw-alias-state-business-primary) 5%,var(--dsw-alias-settings-card-fill))}
-.nui-page.dnp-v2 .dnp-slot[data-busy="1"] .nui-dot{width:12px;height:12px;box-sizing:border-box;background:transparent;border:2px solid color-mix(in srgb,var(--dsw-alias-state-business-primary) 28%,transparent);border-top-color:var(--dsw-alias-state-business-primary);animation:dnp2-spin .8s linear infinite}
-.nui-page.dnp-v2 .dnp-slot[data-busy="1"] .nui-dot::after{display:none;animation:none}
-.nui-page.dnp-v2 .dnp-slot[data-busy="1"] .dnp-slot-state-inline{color:var(--dsw-alias-state-business-primary)}
-
-.nui-page.dnp-v2 .nui-progress{position:relative;height:8px;min-width:110px;border-radius:999px;background:var(--dsw-alias-bg-layer-3);overflow:hidden}
-.nui-page.dnp-v2 .nui-progress>i{position:relative;display:block;width:0;height:100%;border-radius:inherit;background:var(--dsw-alias-state-business-primary);overflow:hidden;transform:none;transition:width .4s cubic-bezier(.2,.8,.2,1);animation:none}
-.nui-page.dnp-v2 .nui-progress>i::after{content:"";position:absolute;top:0;bottom:0;left:-45%;width:45%;background:linear-gradient(90deg,transparent,color-mix(in srgb,var(--dsw-alias-label-primary-inverted) 40%,transparent),transparent);animation:dnp2-shimmer 1.8s linear infinite}
-.nui-page.dnp-v2 .nui-progress.is-indet>i{width:38%;animation:dnp2-progress-slide 1.2s cubic-bezier(.45,0,.55,1) infinite}
-.nui-page.dnp-v2 .nui-progress.is-indet>i::after{display:none}
-
-.nui-page.dnp-v2 .dnp-busy-line{display:flex;align-items:flex-start;gap:8px;min-width:0}
-.nui-page.dnp-v2 .dnp-spinner{flex:none;width:13px;height:13px;margin-top:3px;box-sizing:border-box;border-radius:50%;border:2px solid color-mix(in srgb,var(--dsw-alias-label-tertiary) 35%,transparent);border-top-color:var(--dsw-alias-state-business-primary);animation:dnp2-spin .8s linear infinite}
-
-.nui-page.dnp-v2 .nui-view:not([hidden]){animation:dnp2-view-in .18s ease-out both}
-.nui-page.dnp-v2 .nui-cols[data-layout]>.nui-sect{animation:dnp2-view-in .18s ease-out both}
-
-@media (prefers-reduced-motion:reduce){
-  .nui-page.dnp-v2 .dnp-activity>i,
-  .nui-page.dnp-v2 .nui-dot.is-live::after,
-  .nui-page.dnp-v2 .dnp-slot[data-busy="1"] .nui-dot,
-  .nui-page.dnp-v2 .nui-progress>i::after,
-  .nui-page.dnp-v2 .nui-progress.is-indet>i,
-  .nui-page.dnp-v2 .dnp-spinner,
-  .nui-page.dnp-v2 .nui-view:not([hidden]),
-  .nui-page.dnp-v2 .nui-cols[data-layout]>.nui-sect,
-  .nui-page.dnp-v2 .dnp-lamp-seg.is-active{animation:none}
-  .nui-page.dnp-v2 .nui-progress>i{transition:none}
-}
-`
-    const PANEL_CSS = String.raw`
-/* ── 内容列居中（1.6.1）───────────────────────────────────────────────
-   工具层的 .nui-page > * 已经给了 max-width:860px + 左右 auto 边距，但工具层里
-   后声明的 .nui-body{margin:0}（以及 .nui-tabs 的 margin 简写）会把这些 auto
-   边距清掉 —— 结果页签与页签面板整体贴左（页头因为没被覆盖反而居中），
-   1400 宽下右侧空一大块。这里按"页头 / 页签 / 页签面板 / 页脚"分别补回，
-   只动左右边距，不改它们的上下间距。 */
-.nui-page > .nui-head,
-.nui-page > .nui-tabs,
-.nui-page > .nui-body,
-.nui-page > .nui-footer {
-  max-width: 860px;
-  margin-left: auto;
-  margin-right: auto;
-}
-
-.nui-page [hidden]{display:none}
-.nui-page .dnp-hero{display:flex;align-items:center;gap:10px;flex-wrap:wrap}
-.nui-page .dnp-hero-text{font-size:16px;line-height:24px;font-weight:500;color:var(--dsw-alias-label-primary,#0f1115)}
-.nui-page .dnp-hero-sub{display:flex;align-items:center;gap:6px;flex-wrap:wrap;font-size:12px;line-height:18px;color:var(--dsw-alias-label-tertiary,#81858c)}
-.nui-page .dnp-addr{display:flex;align-items:center;gap:8px;flex-wrap:wrap;min-width:0;margin-top:10px;padding:8px 10px;border:.5px solid var(--dsw-alias-border-l2,rgba(0,0,0,.1));border-radius:var(--dsw-radius-sm,8px);background:var(--dsw-alias-bg-module-platform,#f5f6f7)}
-.nui-page .dnp-addr>code{flex:1 1 200px;min-width:0;color:var(--dsw-alias-label-secondary,#61666b)}
-.nui-page .dnp-modes{display:flex;flex-direction:column;min-width:0}
-.nui-page .dnp-mode{position:relative;display:flex;align-items:flex-start;gap:10px;min-width:0;padding:11px 0;border-bottom:.5px solid var(--dsw-alias-border-l2,rgba(0,0,0,.1));cursor:pointer}
-.nui-page .dnp-mode:last-child{border-bottom:0}
-.nui-page .dnp-mode>input[type="radio"]{flex:none;width:16px;height:16px;margin:3px 0 0;accent-color:var(--dsw-alias-brand-primary,#0f1115)}
-.nui-page .dnp-mode-main{flex:1;min-width:0}
-.nui-page .dnp-mode-title{display:flex;align-items:center;gap:8px;flex-wrap:wrap;font-size:14px;line-height:22px;color:var(--dsw-alias-label-primary,#0f1115)}
-.nui-page .dnp-mode-desc{margin-top:2px;font-size:12px;line-height:18px;color:var(--dsw-alias-label-tertiary,#81858c)}
-/* 1.9.107：灯带移进英雄行后不再占满整行，也不带下边距（原来它自己是一行）。
-   宽度固定 96px：三段的「框架 / 模型 / 就绪」进度，窄了看不出分段，宽了抢主文案的位置。 */
-.dnp-hero .dnp-lamp{margin:0;flex:none}
-.dnp-hero .dnp-lamp-track{flex:none;width:96px}
-/* 1.9.105 / 1.9.118：槽位行。
- *
- * 1.9.105 为了让「常驻」按钮不掉行，把它绝对定位钉在行右侧，并用 padding-right 留位；
- * 1.9.118 改成两行信息层级（第一行名字与状态、第二行端口/pid/框架/常驻）后，
- * 绝对定位与容器查询都撤掉了：
- *   - 绝对定位会吃掉名字格的横向空间，按钮还压在名字上；
- *   - 760px 容器查询会在卡片略窄时把端口/pid 整块隐藏，两行布局下已不需要。
- * 具体行内布局见 PANEL_CSS 末尾的 1.9.118 块。
- */
-.nui-page .dnp-slot{position:relative;display:flex;align-items:center;flex-wrap:wrap;min-width:0;font-size:12px;line-height:18px;color:var(--dsw-alias-label-secondary,#61666b)}
-/* 1.9.76：模型名一格。1.9.118：宽度上限撤掉，名字吃满第一行剩余宽度。 */
-.nui-page .dnp-slot-name{min-width:0;display:flex;align-items:center;overflow:hidden}
-.nui-page .dnp-slot-name-text{min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;color:var(--dsw-alias-label-primary,#0f1115)}
-.nui-page .dnp-slot-state-inline{flex:none;white-space:nowrap;color:var(--dsw-alias-label-tertiary,#81858c)}
-/* 1.9.79：用途标签（role）—— 放在模型名前，让用户一眼分清哪行是翻译/向量/对话。
-   与 .dnp-slot-frame 同一套 token，但更紧凑（它只是名字的定语，不是独立信息）。 */
-.nui-page .dnp-slot-role{flex:none;margin-right:6px;padding:0 5px;border-radius:4px;background:var(--dsw-alias-bg-module-platform,#f5f6f7);color:var(--dsw-alias-label-secondary,#61666b);font-size:11px;line-height:15px;white-space:nowrap}
-.nui-page .dnp-slot-frame{flex:none;padding:0 6px;border-radius:6px;border:.5px solid var(--dsw-alias-border-l2,rgba(0,0,0,.1));background:var(--dsw-alias-bg-module-platform,#f5f6f7);color:var(--dsw-alias-label-secondary,#61666b);font-size:11px;line-height:16px;white-space:nowrap}
-/* 1.9.76：调用表「用途」列里的能力胶囊（role 默认之外的任务） */
-/* flex-basis:100% 强制胶囊整行换行：用途名与右侧入口继续留在第一行 */
-.nui-page .dnp-role-extra{display:flex;align-items:center;gap:4px;flex-wrap:wrap;min-width:0;flex:1 1 100%}
-.nui-page .dnp-role-pill{display:inline-flex;align-items:center;height:16px;padding:0 6px;border-radius:999px;border:.5px solid var(--dsw-alias-border-l2,rgba(0,0,0,.1));background:var(--dsw-alias-bg-module-platform,#f5f6f7);color:var(--dsw-alias-label-secondary,#61666b);font-size:11px;line-height:16px;white-space:nowrap}
-/* 1.9.76：任务勾选面板 */
-.nui-page .dnp-task-editor{margin-top:12px;padding:12px;border:.5px solid var(--dsw-alias-border-l2,rgba(0,0,0,.1));border-radius:var(--dsw-radius-sm,8px);background:var(--dsw-alias-bg-module-platform,#f5f6f7)}
-.nui-page .dnp-task-editor-head{display:flex;align-items:center;justify-content:space-between;gap:8px;flex-wrap:wrap}
-.nui-page .dnp-task-group{margin-top:10px}
-.nui-page .dnp-task-group-head{display:flex;align-items:baseline;gap:8px;flex-wrap:wrap}
-.nui-page .dnp-task-group-title{font-size:12px;line-height:18px;font-weight:600;color:var(--dsw-alias-label-primary,#0f1115)}
-.nui-page .dnp-task-chips{display:flex;align-items:center;gap:6px;flex-wrap:wrap;margin-top:6px}
-/* 1.9.76 修：任务胶囊的底色**不能写字面量**。
- *
- * 我第一版写的是 background:#fff —— 裸白色字面量不随深浅色切换（面板铁律第 2 条），
- * 于是暗色模式下每条胶囊都成了一块白砖，灰字压在白底上几乎读不出来（用户截图确认）。
- * 改成 bg-layer-1（亮 = 白 / 暗 = bluish-875），与面板卡片同源，两种主题都正确。
- *
- * 勾选态：边框用品牌色（亮=近黑 / 暗=近白）+ 低透明度交互底，
- * 这样亮暗两边都是「描边加深 + 微微提亮」，不会出现某一档只剩一块色块。 */
-.nui-page .dnp-task-chip{position:relative;display:inline-flex;align-items:center;gap:4px;padding:2px 8px;border-radius:999px;border:.5px solid var(--dsw-alias-border-l2,rgba(0,0,0,.1));background:var(--dsw-alias-bg-layer-1,#fff);color:var(--dsw-alias-label-secondary,#61666b);font-size:12px;line-height:18px;cursor:pointer}
-.nui-page .dnp-task-chip[data-on="1"]{border-color:var(--dsw-alias-brand-primary,#0f1115);color:var(--dsw-alias-label-primary,#0f1115);background:var(--dsw-alias-interactive-bg-hover,rgba(38,49,72,.06))}
-/* 1.9.76：自绘勾选框。
- *
- * 为什么不用原生 <input type=checkbox> 的外观：它的配色由浏览器的 color-scheme 决定，
- * 而宿主属性与 UA 控件配色可能不同步——暗色模式下那个方块整块发白、勾几乎看不见
- * （用户截图确认）。这里把真正的 input **透明覆盖**在方块上：
- * 键盘、读屏、点击、测试点按全都照旧可用，只是不再由 UA 画那个框。
- * 这也符合面板铁律第五条（图标一律内联 SVG + currentColor）。 */
-.nui-page .dnp-task-box{position:relative;flex:none;display:inline-flex;align-items:center;justify-content:center;width:14px;height:14px;color:var(--dsw-alias-label-tertiary,#81858c)}
-.nui-page .dnp-task-box>svg{display:block}
-.nui-page .dnp-task-chip[data-on="1"] .dnp-task-box{color:var(--dsw-alias-label-primary,#0f1115)}
-.nui-page .dnp-task-chip input{position:absolute;inset:0;width:100%;height:100%;margin:0;opacity:0;cursor:pointer}
-.nui-page .dnp-task-chip:focus-within{outline:var(--dsw-focus-ring-width,2px) solid var(--dsw-focus-ring-color,#4176e6);outline-offset:2px}
-.nui-page .dnp-actions{display:flex;align-items:center;gap:8px;flex-wrap:wrap;margin-top:12px}
-/* 调用名单元格。
-   调用表每一行是 grid（列宽由工具层固定：16px / 调用名 / 用途 / 模型 / 状态 / 上下文 / 操作），
-   所以「调用名 + 同名提示」必须装在**同一个网格单元**里——直接往后插一个兄弟节点，
-   会把用途、模型…整体右移一列，后面的列全部错位。
-   提示在窄列里放不下时折到第二行（flex-wrap），不横向滚动。 */
-.nui-page .dnp-callid-cell{display:flex;align-items:center;gap:6px;flex-wrap:wrap;min-width:0}
-.nui-page .dnp-callid-cell>.nui-tag{height:auto;min-height:18px;padding:0 6px;font-weight:400;line-height:16px;text-align:left;white-space:normal;overflow-wrap:anywhere}
-.nui-page .dnp-reason{margin-top:6px;font-size:11.5px;line-height:16px;color:var(--dsw-alias-label-tertiary,#81858c)}
-.nui-page .dnp-pre{max-height:260px;overflow:auto;margin:8px 0 0;padding:10px 12px;border:.5px solid var(--dsw-alias-border-l2,rgba(0,0,0,.1));border-radius:var(--dsw-radius-sm,8px);background:var(--dsw-alias-markdown-code-block,#fafafa);color:var(--dsw-alias-label-secondary,#61666b);font-family:var(--ds-font-family-code,ui-monospace,Consolas,monospace);font-size:11.5px;line-height:17px;white-space:pre-wrap;overflow-wrap:anywhere}
-.nui-page .dnp-details{overflow:hidden}
-.nui-page .dnp-details>summary{list-style:none;cursor:pointer;padding:13px 16px;min-height:0}
-.nui-page .dnp-details>summary::-webkit-details-marker{display:none}
-.nui-page .dnp-details>summary .dnp-chev{margin-left:auto;flex:none;width:6px;height:6px;border-right:1.2px solid var(--dsw-alias-label-tertiary,#81858c);border-bottom:1.2px solid var(--dsw-alias-label-tertiary,#81858c);transform:rotate(-45deg);transition:transform var(--ds-transition-duration-fast,.1s) var(--ds-ease-in-out,ease)}
-.nui-page .dnp-details[open]>summary .dnp-chev{transform:rotate(45deg)}
-.nui-page .dnp-details-body{padding:0 16px 14px}
-.nui-page details.dnp-fold>summary{display:flex;align-items:center;gap:6px;padding:6px 0;cursor:pointer;list-style:none;font-size:12px;line-height:18px;color:var(--dsw-alias-label-secondary,#61666b)}
-.nui-page details.dnp-fold>summary::-webkit-details-marker{display:none}
-.nui-page details.dnp-fold>summary::before{content:"";flex:none;width:5px;height:5px;margin-right:2px;border-right:1.2px solid var(--dsw-alias-label-tertiary,#81858c);border-bottom:1.2px solid var(--dsw-alias-label-tertiary,#81858c);transform:rotate(-45deg)}
-.nui-page details.dnp-fold[open]>summary::before{transform:rotate(45deg)}
-.nui-page .dnp-grid2{display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:12px;margin-top:16px}
-/* 1.9.9：两列并排的 NPU / GPU 概览不该带行分隔线。
- * .nui-row 自带 border-bottom（列表里靠它分隔），但这里是 grid 的两列：
- * NPU 内容少、GPU 内容多，NPU 列底部那条线会短一截悬在中间，看着像「多了一个横杠」。
- * 只在 .dnp-grid2 里去掉这条线，不影响其它列表行。 */
-.nui-page .dnp-grid2>.nui-row{border-bottom:0;padding-bottom:0}
-.nui-page .dnp-tagline{display:flex;align-items:center;gap:6px;flex-wrap:wrap}
-.nui-page .dnp-confirm{display:flex;align-items:center;gap:8px;flex-wrap:wrap;font-size:12px;line-height:18px;color:var(--dsw-alias-state-error-primary,#ec1313)}
-.nui-page .dnp-kv{display:flex;gap:8px;flex-wrap:wrap;min-width:0;font-size:12px;line-height:18px}
-.nui-page .dnp-kv>span{color:var(--dsw-alias-label-tertiary,#81858c)}
-.nui-page .dnp-sect-gap{margin-top:18px}
-.nui-page .dnp-steps{margin:10px 0 0;padding:0;list-style:none;display:flex;flex-direction:column;gap:6px}
-.nui-page .dnp-steps>li{display:flex;align-items:flex-start;gap:8px;min-width:0;font-size:12px;line-height:18px;color:var(--dsw-alias-label-secondary,#61666b)}
-.nui-page .dnp-steps>li[data-state="running"] .dnp-step-title{color:var(--dsw-alias-label-primary,#0f1115);font-weight:500}
-.nui-page .dnp-step-title{flex:none;max-width:46%;overflow-wrap:anywhere}
-.nui-page .dnp-step-detail{flex:1;min-width:0;color:var(--dsw-alias-label-tertiary,#81858c);overflow-wrap:anywhere}
-.nui-page .dnp-step-detail a{color:inherit;text-decoration:underline}
-/* 1.9.10：操作完成回执改成右下角悬浮 toast（用户要求：不要占顶部一整行，要能自动关闭）。
- * position:fixed 让它脱离文档流浮在内容上；z-index 取较高值但不抢 DSH 自己的弹层。
- * 动画只做「滑入 + 淡出」，prefers-reduced-motion 下关闭动画。 */
-.nui-page .dnp-toast{position:fixed;right:24px;bottom:24px;z-index:60;display:flex;align-items:flex-start;gap:10px;
-max-width:min(420px,calc(100vw - 48px));padding:12px 14px;border-radius:10px;
-/**
-   * 1.9.76 修：原来这里是 var(--dsw-alias-bg-elevated,#1b1f24) —— 宿主**根本没有**这个 token，
-   * 于是永远吃 fallback #1b1f24（一个暗色值），亮色下变成「深底 + 近黑字」，读不出来。
-   * 改成 bg-layer-2（亮 = 白 / 暗 = bluish-850），与卡片同源。
-   * 用 tools/verify-tokens.mjs 全量扫出来的 8 处同类问题之一。
-   */
-  background:var(--dsw-alias-bg-layer-2,#fff);color:var(--dsw-alias-label-primary,#0f1115);
-border:.5px solid color-mix(in srgb,var(--dsw-alias-state-success-primary,#22c55e) 45%,transparent));
-box-shadow:var(--dsw-shadow-lv3,0 12px 32px rgba(0,0,0,.14));animation:dnp-toast-in .18s ease-out}
-.nui-page .dnp-toast-main{flex:1;min-width:0}
-.nui-page .dnp-toast-title{font-size:12px;line-height:18px;font-weight:600;color:var(--dsw-alias-state-success-primary,#16a34a)}
-.nui-page .dnp-toast-body{margin-top:2px;font-size:12px;line-height:18px;overflow-wrap:anywhere}
-.nui-page .dnp-toast-close{flex:none;width:20px;height:20px;padding:0;border:0;border-radius:5px;cursor:pointer;
-font-size:15px;line-height:18px;background:transparent;color:var(--dsw-alias-label-tertiary,#81858c)}
-.nui-page .dnp-toast-close:hover{background:var(--dsw-alias-interactive-bg-hover,rgba(38,49,72,.06));color:var(--dsw-alias-label-primary,#0f1115)}
-@keyframes dnp-toast-in{from{opacity:0;transform:translateY(6px)}to{opacity:1;transform:none}}
-/* 1.9.19：侧边栏负载圆环。NPU 没有利用率百分比时用旋转弧表示"在跑但无数据"。
-   尊重 reduced-motion：关掉旋转，避免前庭敏感用户不适（此时仍能靠弧的静止位置看出在跑）。
-   不用 !important —— 提高选择器特异性即可覆盖，构建脚本会拦 !important。 */
-@keyframes dnp-load-spin{from{transform:rotate(0)}to{transform:rotate(360deg)}}
-/**
- * 1.9.55：调用表行内操作列。
- *
- * 必须写在 PANEL_CSS 里（而不是 TOOLKIT_CSS）——因为 .nui-page .dnp-actions 的
- * margin-top:12px 也在 PANEL_CSS，同权重下后写的赢。
- * 上一版写在 TOOLKIT 里，被后面那条覆盖，于是「移除」按钮比同行文字低 12px。
- *
- * 权重用 .nui-page 前缀保持一致（0,2,0 → 0,3,0），确保胜出。
- */
-.nui-page .dnp-calltable-row .dnp-actions{
-  margin-top:0;
-  gap:4px;
-  flex-wrap:nowrap;
-  justify-content:flex-end;
-}
-
-/** 1.9.58：其他框架槽位的折叠条（主表只显示当前框架） */
-.nui-page .dnp-offbackend-bar{
-  display:flex;align-items:center;gap:10px;
-  margin-top:6px;padding:7px 10px;
-  border:.5px solid var(--dsw-alias-border-l2,rgba(0,0,0,.10));
-  border-radius:var(--dsw-radius-sm,8px);
-  background:var(--dsw-alias-bg-layer-1,rgba(127,127,127,.05));
-}
-.nui-page .dnp-offbackend-text{
-  flex:1 1 auto;min-width:0;
-  font-size:12px;line-height:18px;
-  color:var(--dsw-alias-label-tertiary,#81858c);
-  overflow-wrap:anywhere;
-}
-
-@media (prefers-reduced-motion:reduce){svg[data-testid="dnp-load-ring"][data-load]{animation:none}}
-/**
- * 1.9.55：调用表行内操作列。
- *
- * 必须写在 PANEL_CSS 里（而不是 TOOLKIT_CSS）——因为 .nui-page .dnp-actions 的
- * margin-top:12px 也在 PANEL_CSS，同权重下后写的赢。
- * 上一版写在 TOOLKIT 里，被后面那条覆盖，于是「移除」按钮比同行文字低 12px。
- *
- * 权重用 .nui-page 前缀保持一致（0,2,0 → 0,3,0），确保胜出。
- */
-.nui-page .dnp-calltable-row .dnp-actions{
-  margin-top:0;
-  gap:4px;
-  flex-wrap:nowrap;
-  justify-content:flex-end;
-}
-
-/** 1.9.58：其他框架槽位的折叠条（主表只显示当前框架） */
-.nui-page .dnp-offbackend-bar{
-  display:flex;align-items:center;gap:10px;
-  margin-top:6px;padding:7px 10px;
-  border:.5px solid var(--dsw-alias-border-l2,rgba(0,0,0,.10));
-  border-radius:var(--dsw-radius-sm,8px);
-  background:var(--dsw-alias-bg-layer-1,rgba(127,127,127,.05));
-}
-.nui-page .dnp-offbackend-text{
-  flex:1 1 auto;min-width:0;
-  font-size:12px;line-height:18px;
-  color:var(--dsw-alias-label-tertiary,#81858c);
-  overflow-wrap:anywhere;
-}
-
-@media (prefers-reduced-motion:reduce){.nui-page .dnp-toast{animation:none}}
-@media (max-width:760px){.nui-page .dnp-toast{right:12px;bottom:12px;left:12px;max-width:none}}
-@media (max-width:760px){.nui-page .dnp-grid2{grid-template-columns:1fr}.nui-page .dnp-addr>code{flex:1 1 100%}}
-/* ---------------------------------------------------------------------------
- * 1.9.47：框架切换确认弹窗 —— 对齐 DSH 原生对话框视觉。
- *
- * 用户反馈上一版「太丑」，要求「贴近 DSH 原生风格」。上一版的问题：
- *   - 圆角 12px + 大阴影 + 18px 内边距 → 像独立 App 的卡片，不像 DSH 的对话框；
- *   - 事实行用「·」手打项目符号，排版层级靠标点硬凑；
- *   - 「当前是 X，要换成 Y 吗」把两件事塞一句话，读起来绕；
- *   - 取消用 ghost（无描边裸文字）、确认用实心黑，视觉重量差太大。
- *
- * 这一版按 DSH 对话框的三条规律重做：
- *   1. **壳**：小圆角（radius-md 10px）、1px 发丝描边、极轻双层投影。
- *      DSH 的浮层靠「描边 + 遮罩」分层，不靠重投影。
- *   2. **层级**：头部（标题 14/600 + 副标 12 tertiary）→ 主体（「从 → 到」结构化两行）
- *      → 说明（图标 + 文本，不用标点凑）→ 底栏（发丝上边框 + 右对齐按钮）。
- *  3. **操作**：取消在前且**有描边**（secondary），确认在后用 DSH 黑白对比主按钮，
- *      两者重量相当，不再让裸文字和实心黑并排。
- *
- * 约束（client-contract 测试逐条断言，见 test/client-contract.test.mjs）：
- *   - 只用宿主 --dsw-* token，不定义面板私有变量（--dnp-*），不写 !important；
- *   - 不用 prefers-color-scheme 自己判断深浅色；
- *   - z-index 高于 toast(60)，但要低于 DSH 自己的顶层菜单，取 80。
- *
- * 用到的 token 都已在本机 app.asar 里核对过确实存在（括号内为命中次数）：
- *   --dsw-alias-bg-mask-1(7) / -bg-overlay(7) / -bg-layer-1(57) / -bg-layer-2(31)
- *   --dsw-alias-border-l2(112) / -border-l3(63) / -label-primary(417)
- *   --dsw-alias-label-secondary(270) / -label-tertiary(349) / -brand-primary(44)
- *   --dsw-radius-md(86) / -radius-sm(106) / -radius-xs(25)
- *   --dsw-focus-ring-color(106)
- * 注意 --dsw-alias-state-warning-primary **不存在**（0 次），别用；
- * 真正的警告色 token 是 --dsw-alias-state-warn-primary(22)（少一个 ing）。
- * ------------------------------------------------------------------------- */
-
-/* 遮罩：DSH 是「压暗」分层，不加额外模糊 */
-.nui-page .dnp-modal-mask{
-  position:fixed;inset:0;z-index:80;display:flex;align-items:center;justify-content:center;
-  padding:32px 24px;background:var(--dsw-alias-bg-mask-1,rgba(15,17,21,.42));
-  animation:dnp-modal-fade .12s ease-out;
-}
-@keyframes dnp-modal-fade{from{opacity:0}to{opacity:1}}
-
-/**
- * 对话框本体。
- *
- * 1.9.50 修**暗色主题下弹窗变中灰块**：
- *   上一版背景写的是 「--dsw-alias-bg-overlay「，我按名字以为是「浮层底色」，
- *   它在**亮色**下确实接近白（bluish-150 #e9ecf2），但**暗色**下是
- *   bluish-700 = **#61666b**——一块明显发亮的中灰，配上白色文字勉强能读、
- *   整体像糊了一层灰膜。用户截图实测像素 rgb(97,102,107)，与该值完全吻合。
- *
- *   正确做法是用 DSH 自己给「卡片/面板」的那组 token：
- *     fill   → --dsw-alias-settings-card-fill  (= bg-layer-2：亮 #fff / 暗 #2c2c2e)
- *     stroke → --dsw-alias-settings-card-stroke (= border-l4)
- *   这也正是本面板 「.nui-card「 用的那两枚——弹窗因此和面板卡片同色阶，
- *   在遮罩之上自然读作「浮起来的一张卡」，而不是一块异色板。
- *
- * 教训：「bg-overlay「 是**遮罩/覆盖层**语义（半透明压暗），不是**承载内容的面**。
- * 以后凡是要「一块可读内容的底」，用 card-fill / bg-layer-*，别用 overlay。
- */
-.nui-page .dnp-modal{
-  width:min(408px,100%);max-height:calc(100vh - 64px);overflow:auto;
-  padding:0;border-radius:var(--dsw-radius-md,10px);
-  background:var(--dsw-alias-settings-card-fill,var(--dsw-alias-bg-layer-2,#fff));  border:1px solid var(--dsw-alias-settings-card-stroke,rgba(0,0,0,.16));
-  box-shadow:var(--dsw-shadow-lv3,0 12px 32px rgba(0,0,0,.14));
-  animation:dnp-modal-in .14s cubic-bezier(.2,.8,.3,1);
-}
-@keyframes dnp-modal-in{from{opacity:0;transform:translateY(6px) scale(.995)}to{opacity:1;transform:none}}
-
-/* 头部：标题 + 副标题 */
-.nui-page .dnp-modal-head{padding:16px 18px 12px}
-.nui-page .dnp-modal-title{
-  font-size:14px;line-height:22px;font-weight:600;
-  color:var(--dsw-alias-label-primary,#0f1115);
-}
-.nui-page .dnp-modal-sub{
-  margin-top:2px;font-size:12px;line-height:18px;
-  color:var(--dsw-alias-label-tertiary,#81858c);
-}
-
-/* 主体：「从 → 到」结构化两行，靠布局表达语义而不是靠标点 */
-.nui-page .dnp-modal-body{padding:0 18px 14px}
-.nui-page .dnp-modal-route{
-  border:1px solid var(--dsw-alias-border-l2,rgba(0,0,0,.1));
-  border-radius:var(--dsw-radius-sm,8px);overflow:hidden;
-}
-.nui-page .dnp-modal-line{
-  display:flex;align-items:center;gap:10px;padding:9px 12px;
-  background:var(--dsw-alias-bg-layer-1,rgba(127,127,127,.04));
-}
-.nui-page .dnp-modal-line + .dnp-modal-line{
-  border-top:1px solid var(--dsw-alias-border-l2,rgba(0,0,0,.1));
-}
-/* 目标行加重：卡面已是 layer-2，这里必须再亮一档（layer-3）才看得出区分 */
-.nui-page .dnp-modal-line.is-to{background:var(--dsw-alias-bg-layer-3,rgba(127,127,127,.10))}
-.nui-page .dnp-modal-line-label{
-  flex:none;width:32px;font-size:12px;line-height:18px;
-  color:var(--dsw-alias-label-tertiary,#81858c);
-}
-.nui-page .dnp-modal-line-name{
-  flex:1 1 auto;min-width:0;font-size:13px;line-height:20px;font-weight:500;
-  color:var(--dsw-alias-label-primary,#0f1115);
-  overflow:hidden;text-overflow:ellipsis;white-space:nowrap;
-}
-.nui-page .dnp-modal-line.is-to .dnp-modal-line-name{font-weight:600}
-/* 箭头不走独立居中行（会撑出大片空白），做成两行之间的紧凑竖向连接符，右对齐 */
-.nui-page .dnp-modal-arrow{
-  display:flex;align-items:center;justify-content:flex-end;flex:none;
-  height:14px;padding-right:13px;color:var(--dsw-alias-label-tertiary,#81858c);
-}
-.nui-page .dnp-modal-arrow svg{display:block;width:11px;height:11px}
-
-/* 说明：图标 + 文本，不用「·」手打 */
-.nui-page .dnp-modal-facts{
-  margin-top:10px;display:flex;flex-direction:column;gap:5px;
-  font-size:12px;line-height:18px;color:var(--dsw-alias-label-secondary,#61666b);
-}
-.nui-page .dnp-modal-fact{display:flex;align-items:flex-start;gap:7px}
-.nui-page .dnp-modal-fact svg{
-  flex:none;display:block;width:13px;height:13px;margin-top:2.5px;
-  color:var(--dsw-alias-label-tertiary,#81858c);
-}
-.nui-page .dnp-modal-fact > span{flex:1 1 auto;min-width:0;overflow-wrap:anywhere}
-
-/* 提醒（运行时未就绪）：品牌色强调，不用不存在的 warning token */
-.nui-page .dnp-modal-warn{
-  margin-top:10px;display:flex;align-items:flex-start;gap:7px;
-  padding:8px 10px;border-radius:var(--dsw-radius-xs,4px);
-  background:var(--dsw-alias-bg-layer-1,rgba(127,127,127,.04));
-  border:1px solid var(--dsw-alias-border-l2,rgba(0,0,0,.1));
-  font-size:12px;line-height:18px;color:var(--dsw-alias-label-secondary,#61666b);
-}
-.nui-page .dnp-modal-warn svg{
-  flex:none;display:block;width:13px;height:13px;margin-top:2.5px;
-  color:var(--dsw-alias-state-warn-primary,#d97706);
-}
-.nui-page .dnp-modal-warn > span{flex:1 1 auto;min-width:0;overflow-wrap:anywhere}
-
-/* 底栏：发丝上边框 + 右对齐；取消有描边、确认是黑白对比主按钮 */
-.nui-page .dnp-modal-actions{
-  display:flex;align-items:center;justify-content:flex-end;gap:8px;flex-wrap:wrap;
-  padding:12px 18px;border-top:1px solid var(--dsw-alias-border-l2,rgba(0,0,0,.1));
-  background:var(--dsw-alias-bg-layer-1,rgba(127,127,127,.04));
-}
-.nui-page .dnp-modal-actions .nui-btn{height:30px;padding:0 14px}
-/* 取消键：与主按钮同重量的描边按钮。底用 layer-1（比卡面暗一档），不要再用 overlay。 */
-.nui-page .dnp-modal-actions .nui-btn.secondary{
-  border:.5px solid var(--dsw-alias-border-l3,rgba(0,0,0,.12));
-  background:var(--dsw-alias-bg-layer-1,rgba(127,127,127,.06));
-}
-
-/**
- * 1.9.52：参数弹窗是**宽卡**（760px），因为里面是表单而不是一句话确认。
- *
- * 为什么不做成「加宽所有弹窗」：切换框架那个弹窗内容很少（两行 + 两条说明），
- * 加宽会显得空；而参数表单挤在 408px 里每个控件只剩 180px，数值和下拉都放不下。
- * 所以用 is-wide 修饰符按需加宽。
- */
-.nui-page .dnp-modal.is-wide{width:min(760px,100%)}
-
-/* 参数表单区：内部滚动，避免整页被撑高后底部按钮跑出屏幕 */
-.nui-page .dnp-args-body{
-  max-height:min(60vh,520px);overflow-y:auto;overscroll-behavior:contain;
-  padding-top:12px;
-}
-
-/* 常用 / 高级 切换：做成分段控件，不是页签（它控制显示密度，不是并列内容） */
-.nui-page .dnp-args-modes{
-  display:flex;align-items:center;gap:6px;
-  padding:3px;border-radius:var(--dsw-radius-sm,8px);
-  background:var(--dsw-alias-bg-layer-1,rgba(127,127,127,.06));
-}
-.nui-page .dnp-args-mode{
-  appearance:none;flex:none;height:26px;padding:0 14px;
-  border:0;border-radius:calc(var(--dsw-radius-sm,8px) - 2px);
-  background:transparent;color:var(--dsw-alias-label-secondary,#61666b);
-  font-family:inherit;font-size:12px;line-height:26px;cursor:pointer;
-  transition:background var(--ds-transition-duration-fast,.1s) var(--ds-ease-in-out,ease),
-    color var(--ds-transition-duration-fast,.1s) var(--ds-ease-in-out,ease);
-}
-.nui-page .dnp-args-mode:hover{color:var(--dsw-alias-label-primary,#0f1115)}
-.nui-page .dnp-args-mode.is-on{
-  background:var(--dsw-alias-settings-card-fill,var(--dsw-alias-bg-layer-2,#fff));
-  color:var(--dsw-alias-label-primary,#0f1115);font-weight:500;
-  box-shadow:var(--dsw-shadow-lv1,0 2px 4px rgba(0,0,0,.05));
-}
-.nui-page .dnp-args-mode:focus-visible{
-  outline:var(--dsw-focus-ring-width,2px) solid var(--dsw-focus-ring-color,#4176e6);
-  outline-offset:1px;
-}
-.nui-page .dnp-args-modehint{
-  margin-left:auto;padding-right:4px;font-size:12px;line-height:18px;
-  color:var(--dsw-alias-label-tertiary,#81858c);
-}
-
-/* 参数分组 */
-.nui-page .dnp-param-group{margin-top:16px}
-.nui-page .dnp-param-group:first-of-type{margin-top:12px}
-.nui-page .dnp-param-group-head{display:flex;align-items:baseline;gap:8px;flex-wrap:wrap;margin-bottom:4px}
-.nui-page .dnp-param-group-title{
-  font-size:12px;line-height:18px;font-weight:600;letter-spacing:.02em;
-  color:var(--dsw-alias-label-secondary,#61666b);
-}
-.nui-page .dnp-param-group-desc{font-size:11.5px;line-height:17px;color:var(--dsw-alias-label-tertiary,#81858c)}
-
-/* 单行参数：左边说明、右边控件 */
-.nui-page .dnp-param-row{
-  display:flex;align-items:center;gap:16px;min-width:0;
-  padding:8px 0;border-bottom:.5px solid var(--dsw-alias-border-l2,rgba(0,0,0,.10));
-}
-.nui-page .dnp-param-row:last-child{border-bottom:0}
-.nui-page .dnp-param-main{flex:1 1 auto;min-width:0}
-.nui-page .dnp-param-label{
-  display:flex;align-items:center;gap:6px;
-  font-size:13px;line-height:20px;font-weight:500;
-  color:var(--dsw-alias-label-primary,#0f1115);
-}
-/* 已设值的小圆点：让用户一眼扫出"我改过哪些" */
-.nui-page .dnp-param-dot{
-  flex:none;width:5px;height:5px;border-radius:50%;
-  background:var(--dsw-alias-brand-primary,#4176e6);
-}
-.nui-page .dnp-param-hint{
-  margin-top:1px;font-size:11.5px;line-height:17px;
-  color:var(--dsw-alias-label-tertiary,#81858c);overflow-wrap:anywhere;
-}
-.nui-page .dnp-param-ctlwrap{flex:none;display:flex;align-items:center;gap:6px}
-.nui-page .dnp-param-ctl{width:168px}
-.nui-page .dnp-param-ctl.nui-select{width:168px}
-
-/**
- * 1.9.53：未设置的控件显示灰色「无」。
- *
- * 只给 select 用：文本框有原生 placeholder（「自动」「2048」这类提示更有信息量），
- * 而 select 的空值项必须显示点什么，否则看起来像控件坏了。
- * 用 data-empty 驱动 color，而不是塞一个假的 placeholder option ——
- * 那样会让展开列表里也出现一个不可选项。
- */
-.nui-page .dnp-param-ctl[data-empty="1"]{
-  color:var(--dsw-alias-label-tertiary,#81858c);
-}
-/* 展开列表里的「无」也要是灰的（select 内的 option 在部分平台上继承不了上面那条） */
-.nui-page .dnp-param-ctl option[value=""]{
-  color:var(--dsw-alias-label-tertiary,#81858c);
-}
-
-/**
- * 1.9.53：叉号放在输入框**左边**（用户要求）。
- *
- * 位置变化带来的两个调整：
- *   ① 它现在是「清除这个字段」的语义，不再跟在值后面像删除按钮，
- *      所以默认就要有可见的淡色底，不能只在 hover 时才出现；
- *   ② 未设置时它没有意义（没有值可清），直接隐藏但**保留占位**
- *      （visibility 而不是 display），否则控件会左右跳动。
- */
-.nui-page .dnp-param-clear{
-  appearance:none;flex:none;width:22px;height:22px;padding:0;
-  border:0;border-radius:var(--dsw-radius-xs,4px);background:transparent;
-  color:var(--dsw-alias-label-tertiary,#81858c);
-  font-size:15px;line-height:22px;cursor:pointer;
-  transition:background var(--ds-transition-duration-fast,.1s) var(--ds-ease-in-out,ease),
-    color var(--ds-transition-duration-fast,.1s) var(--ds-ease-in-out,ease);
-}
-.nui-page .dnp-param-clear.is-off{visibility:hidden;pointer-events:none}
-.nui-page .dnp-param-clear:hover{
-  background:var(--dsw-alias-interactive-bg-hover,rgba(38,49,72,.06));
-  color:var(--dsw-alias-label-primary,#0f1115);
-}
-.nui-page .dnp-param-clear:focus-visible{
-  outline:var(--dsw-focus-ring-width,2px) solid var(--dsw-focus-ring-color,#4176e6);
-  outline-offset:1px;
-}
-
-/**
- * 1.9.54：滑杆行（用户要求「参考 LM Studio 那样做滑块」）。
- *
- * 布局与其它行不同：说明在上、滑轨在下**占满整行宽度**。
- * 左右布局不行——右侧控制列只有 168px，滑轨塞进去基本没法拖。
- * 所以滑杆行用 is-slider 修饰，改成上下结构。
- */
-.nui-page .dnp-param-row.is-slider{
-  flex-direction:column;align-items:stretch;gap:8px;
-  padding:12px 0 14px;
-}
-.nui-page .dnp-param-slider{display:flex;align-items:center;gap:8px}
-.nui-page .dnp-param-range{
-  flex:1 1 auto;min-width:0;height:20px;margin:0;
-  appearance:none;background:transparent;cursor:pointer;
-}
-/* 轨道：用 layer-2 做底，DSH 的重音色做已填充段 */
-.nui-page .dnp-param-range::-webkit-slider-runnable-track{
-  height:4px;border-radius:2px;
-  background:var(--dsw-alias-border-l3,rgba(0,0,0,.12));
-}
-.nui-page .dnp-param-range::-moz-range-track{
-  height:4px;border-radius:2px;
-  background:var(--dsw-alias-border-l3,rgba(0,0,0,.12));
-}
-.nui-page .dnp-param-range::-webkit-slider-thumb{
-  appearance:none;width:14px;height:14px;margin-top:-5px;
-  border-radius:50%;border:1px solid var(--dsw-alias-border-l4,rgba(0,0,0,.16));
-  background:var(--dsw-alias-settings-card-fill,#fff);
-  box-shadow:var(--dsw-shadow-lv1,0 2px 4px rgba(0,0,0,.05));
-  transition:transform var(--ds-transition-duration-fast,.1s) var(--ds-ease-in-out,ease);
-}
-.nui-page .dnp-param-range::-moz-range-thumb{
-  width:14px;height:14px;border-radius:50%;
-  border:1px solid var(--dsw-alias-border-l4,rgba(0,0,0,.16));
-  background:var(--dsw-alias-settings-card-fill,#fff);
-  box-shadow:var(--dsw-shadow-lv1,0 2px 4px rgba(0,0,0,.05));
-}
-.nui-page .dnp-param-range:hover::-webkit-slider-thumb{transform:scale(1.1)}
-.nui-page .dnp-param-range:focus-visible{
-  outline:var(--dsw-focus-ring-width,2px) solid var(--dsw-focus-ring-color,#4176e6);
-  outline-offset:2px;border-radius:2px;
-}
-/* 数值框：滑轨右侧，既显示当前值也可直接敲精确值 */
-.nui-page .dnp-param-numwrap{display:flex;align-items:center;gap:6px;flex:none}
-.nui-page .dnp-param-num{width:96px;height:26px;font-size:12px;text-align:right}
-.nui-page .dnp-param-num:disabled{opacity:.55}
-/* 「全部」按钮：n-gpu-layers 专用 —— all 与"拖到最大"是两回事 */
-.nui-page .dnp-param-all{
-  appearance:none;flex:none;height:26px;padding:0 9px;
-  border:.5px solid var(--dsw-alias-border-l3,rgba(0,0,0,.12));
-  border-radius:var(--dsw-radius-sm,8px);
-  background:var(--dsw-alias-settings-card-fill,#fff);
-  color:var(--dsw-alias-label-secondary,#61666b);
-  font-family:inherit;font-size:12px;line-height:24px;cursor:pointer;
-}
-.nui-page .dnp-param-all.is-on{
-  border-color:var(--dsw-alias-brand-primary,#4176e6);
-  color:var(--dsw-alias-brand-primary,#4176e6);font-weight:500;
-}
-.nui-page .dnp-param-all:hover{
-  background:var(--dsw-alias-interactive-bg-hover,rgba(38,49,72,.06));
-}
-/* 两端刻度：让用户知道滑轨的两头各是什么值 */
-.nui-page .dnp-param-scale{
-  display:flex;justify-content:space-between;
-  font-size:11px;line-height:14px;
-  color:var(--dsw-alias-label-tertiary,#81858c);
-}
-
-/* 底栏左侧的改动摘要：告诉用户"这次保存到底改了什么" */
-.nui-page .dnp-args-dirty{
-  margin-right:auto;font-size:12px;line-height:18px;
-  color:var(--dsw-alias-state-warn-primary,#d97706);
-}
-.nui-page .dnp-args-dirty.is-clean{color:var(--dsw-alias-label-tertiary,#81858c)}
-
-@media (max-width:900px){
-  .nui-page .dnp-param-row{flex-wrap:wrap;gap:8px}
-  .nui-page .dnp-param-ctlwrap{width:100%;justify-content:flex-start}
-  .nui-page .dnp-param-ctl{width:100%}
-}
-
-/* 1.9.49：模型启动参数弹窗的输入区（复用同一套弹窗外壳，只补字段样式） */
-.nui-page .dnp-modal-field{display:flex;flex-direction:column;gap:6px}
-.nui-page .dnp-modal-field-label{
-  font-size:12px;line-height:18px;color:var(--dsw-alias-label-secondary,#61666b);
-}
-.nui-page .dnp-modal-textarea{
-  width:100%;box-sizing:border-box;resize:vertical;min-height:64px;
-  padding:8px 10px;font-size:12px;line-height:18px;
-  color:var(--dsw-alias-label-primary,#0f1115);
-  background:var(--dsw-alias-bg-layer-1,rgba(127,127,127,.04));
-  border:.5px solid var(--dsw-alias-border-l2,rgba(0,0,0,.10));
-  border-radius:var(--dsw-radius-sm,8px);
-  font-family:ui-monospace,SFMono-Regular,Menlo,Consolas,monospace;
-}
-.nui-page .dnp-modal-textarea::placeholder{color:var(--dsw-alias-label-tertiary,#81858c)}
-.nui-page .dnp-modal-textarea:focus{
-  outline:var(--dsw-focus-ring-width,2px) solid var(--dsw-focus-ring-color,#4176e6);
-  outline-offset:0;border-color:transparent;
-}
-/* 已保存参数对照里的 code 要能换行，长参数不该撑破弹窗 */
-.nui-page .dnp-modal-warn code{
-  display:inline-block;max-width:100%;overflow-wrap:anywhere;
-  font-size:11.5px;line-height:17px;
-}
-
-/**
- * 1.9.55：调用表行内操作列。
- *
- * 必须写在 PANEL_CSS 里（而不是 TOOLKIT_CSS）——因为 .nui-page .dnp-actions 的
- * margin-top:12px 也在 PANEL_CSS，同权重下后写的赢。
- * 上一版写在 TOOLKIT 里，被后面那条覆盖，于是「移除」按钮比同行文字低 12px。
- *
- * 权重用 .nui-page 前缀保持一致（0,2,0 → 0,3,0），确保胜出。
- */
-.nui-page .dnp-calltable-row .dnp-actions{
-  margin-top:0;
-  gap:4px;
-  flex-wrap:nowrap;
-  justify-content:flex-end;
-}
-
-/** 1.9.58：其他框架槽位的折叠条（主表只显示当前框架） */
-.nui-page .dnp-offbackend-bar{
-  display:flex;align-items:center;gap:10px;
-  margin-top:6px;padding:7px 10px;
-  border:.5px solid var(--dsw-alias-border-l2,rgba(0,0,0,.10));
-  border-radius:var(--dsw-radius-sm,8px);
-  background:var(--dsw-alias-bg-layer-1,rgba(127,127,127,.05));
-}
-.nui-page .dnp-offbackend-text{
-  flex:1 1 auto;min-width:0;
-  font-size:12px;line-height:18px;
-  color:var(--dsw-alias-label-tertiary,#81858c);
-  overflow-wrap:anywhere;
-}
-
-@media (prefers-reduced-motion:reduce){
-  .nui-page .dnp-modal-mask{animation:none}
-  .nui-page .dnp-modal{animation:none}
-}
-@media (max-width:560px){
-  .nui-page .dnp-modal-mask{padding:16px 12px;align-items:flex-end}
-  .nui-page .dnp-modal{width:100%}
-  .nui-page .dnp-modal-actions{flex-direction:column-reverse;align-items:stretch}
-  .nui-page .dnp-modal-actions .nui-btn{width:100%}
-}
-
-/* ═══════════════════ 1.9.114 实时遥测控制台 ═══════════════════
-   放在 PANEL_CSS 末尾（不是 TOOLKIT_CSS）：与 .nui-page .dnp-* 其余规则同权重，
-   后写者胜，新块不会被前面的老规则压住。
-
-   颜色一律走宿主 --dsw-* token —— 面板铁律：颜色字面量只许出现在 var() 的 fallback 里，
-   不用 !important，不自造 --dnp-* 变量，不写 prefers-color-scheme。
-   深浅色由宿主的 ui-theme 偏好决定（默认 system），面板不介入。 */
-
-.nui-page .dnp-tele{
-  display:grid;
-  grid-template-columns:repeat(auto-fit,minmax(126px,1fr));
-  gap:8px;
-}
-
-.nui-page .dnp-tile{
-  position:relative;
-  overflow:hidden;
-  padding:9px 10px 8px 12px;
-  border:.5px solid var(--dsw-alias-border-l2,rgba(0,0,0,.10));
-  border-radius:var(--dsw-radius-sm,8px);
-  background:var(--dsw-alias-bg-layer-1,rgba(127,127,127,.05));
-  transition:border-color var(--ds-transition-duration,.2s) var(--ds-ease-in-out,ease);
-}
-/* 左侧色条：这一格现在是什么状态（与侧边栏负载圆环同一套语义色） */
-.nui-page .dnp-tile::before{
-  content:"";
-  position:absolute;left:0;top:0;bottom:0;width:2px;
-  background:var(--dsw-alias-border-l3,rgba(0,0,0,.12));
-  transition:background var(--ds-transition-duration,.2s) var(--ds-ease-in-out,ease);
-}
-.nui-page .dnp-tile[data-tone="ok"]::before{background:var(--dsw-alias-state-success-primary,#22c55e)}
-.nui-page .dnp-tile[data-tone="warn"]::before{background:var(--dsw-alias-state-warn-primary,#f59e0b)}
-.nui-page .dnp-tile[data-tone="fail"]::before{background:var(--dsw-alias-state-error-primary,#ec1313)}
-.nui-page .dnp-tile[data-tone="info"]::before{background:var(--dsw-alias-state-business-primary,#4176e6)}
-
-.nui-page .dnp-tile-top{display:flex;align-items:baseline;gap:4px;min-width:0}
-.nui-page .dnp-tile-val{
-  font-family:var(--ds-font-family-code,monospace);
-  font-size:19px;line-height:24px;font-weight:600;
-  color:var(--dsw-alias-label-primary,#1a1c1e);
-  font-variant-numeric:tabular-nums;
-}
-.nui-page .dnp-tile-val.is-empty{color:var(--dsw-alias-label-tertiary,#81858c);font-weight:500}
-.nui-page .dnp-tile-unit{font-size:11px;line-height:16px;color:var(--dsw-alias-label-tertiary,#81858c)}
-.nui-page .dnp-tile-label{
-  margin-top:1px;
-  font-size:11px;line-height:15px;
-  color:var(--dsw-alias-label-tertiary,#81858c);
-  white-space:nowrap;overflow:hidden;text-overflow:ellipsis;
-}
-.nui-page .dnp-tile-note{
-  font-size:10px;line-height:13px;
-  color:var(--dsw-alias-label-caption,#adb2b8);
-  white-space:nowrap;overflow:hidden;text-overflow:ellipsis;
-}
-
-.nui-page .dnp-spark{display:block;width:100%;height:20px;margin-top:4px;overflow:visible}
-.nui-page .dnp-spark-line{
-  fill:none;stroke-width:1.4;stroke-linecap:round;stroke-linejoin:round;
-  vector-effect:non-scaling-stroke;
-  stroke:var(--dsw-alias-border-l4,rgba(0,0,0,.16));
-}
-.nui-page .dnp-spark-line[data-tone="ok"]{stroke:var(--dsw-alias-state-success-primary,#22c55e)}
-.nui-page .dnp-spark-line[data-tone="warn"]{stroke:var(--dsw-alias-state-warn-primary,#f59e0b)}
-.nui-page .dnp-spark-line[data-tone="fail"]{stroke:var(--dsw-alias-state-error-primary,#ec1313)}
-.nui-page .dnp-spark-line[data-tone="info"]{stroke:var(--dsw-alias-state-business-primary,#4176e6)}
-
-/* ── 拓扑：模型 → 推理后端 → OpenAI 端点 ──
-   用 flex 行 + 连接线，而不是绝对定位的 SVG 节点：绝对坐标在窄栏下必然错位，
-   flex 天然跟着容器收缩，永远不会把右侧节点挤出面板。 */
-.nui-page .dnp-flow{display:flex;align-items:stretch;gap:6px;margin-top:12px;min-width:0}
-.nui-page .dnp-flow-node{
-  flex:0 1 auto;min-width:0;
-  display:flex;flex-direction:column;justify-content:center;gap:1px;
-  padding:7px 10px;
-  border:.5px solid var(--dsw-alias-border-l2,rgba(0,0,0,.10));
-  border-radius:var(--dsw-radius-sm,8px);
-  background:var(--dsw-alias-bg-layer-1,rgba(127,127,127,.05));
-  transition:border-color var(--ds-transition-duration,.2s) var(--ds-ease-in-out,ease),
-             background var(--ds-transition-duration,.2s) var(--ds-ease-in-out,ease),
-             box-shadow var(--ds-transition-duration,.2s) var(--ds-ease-in-out,ease);
-}
-.nui-page .dnp-flow-node.is-on{
-  border-color:var(--dsw-alias-state-business-primary,#4176e6);
-  background:var(--dsw-alias-interactive-bg-hover,rgba(127,127,127,.08));
-  box-shadow:0 0 14px -8px var(--dsw-alias-state-business-primary,#4176e6);
-}
-.nui-page .dnp-flow-node.is-on[data-tone="ok"]{
-  border-color:var(--dsw-alias-state-success-primary,#22c55e);
-  box-shadow:0 0 14px -8px var(--dsw-alias-state-success-primary,#22c55e);
-}
-.nui-page .dnp-flow-name{
-  font-size:11.5px;line-height:16px;
-  color:var(--dsw-alias-label-primary,#1a1c1e);
-  white-space:nowrap;overflow:hidden;text-overflow:ellipsis;
-}
-.nui-page .dnp-flow-node.is-on .dnp-flow-name{color:var(--dsw-alias-label-primary,#1a1c1e)}
-.nui-page .dnp-flow-sub{
-  font-family:var(--ds-font-family-code,monospace);
-  font-size:10px;line-height:13px;
-  color:var(--dsw-alias-label-tertiary,#81858c);
-  white-space:nowrap;overflow:hidden;text-overflow:ellipsis;
-}
-.nui-page .dnp-flow-link{
-  position:relative;flex:1 1 18px;min-width:12px;
-  align-self:center;height:2px;border-radius:1px;overflow:hidden;
-  background:var(--dsw-alias-border-l3,rgba(0,0,0,.12));
-}
-.nui-page .dnp-flow-link>i{
-  position:absolute;top:0;left:0;width:36%;height:100%;border-radius:1px;
-  background:var(--dsw-alias-state-business-primary,#4176e6);
-  opacity:0;
-}
-.nui-page .dnp-flow.is-live .dnp-flow-link>i{opacity:1;animation:dnp-flow-run 1.3s var(--ds-ease-in-out,ease) infinite}
-.nui-page .dnp-flow.is-live .dnp-flow-link:nth-of-type(2)>i{animation-delay:.3s}
-@keyframes dnp-flow-run{
-  from{transform:translateX(-110%)}
-  to{transform:translateX(300%)}
-}
-
-/* ── 实时曲线 ── */
-.nui-page .dnp-chart-head{
-  display:flex;align-items:center;gap:10px;flex-wrap:wrap;
-  margin-top:12px;
-  font-size:11px;line-height:16px;
-  color:var(--dsw-alias-label-tertiary,#81858c);
-}
-.nui-page .dnp-chart-key{display:inline-flex;align-items:center;gap:5px}
-.nui-page .dnp-chart-key>i{width:10px;height:2px;border-radius:1px;background:var(--dsw-alias-border-l4,rgba(0,0,0,.16))}
-.nui-page .dnp-chart-key.is-util>i{background:var(--dsw-alias-state-business-primary,#4176e6)}
-.nui-page .dnp-chart-key.is-vram>i{background:var(--dsw-alias-state-success-primary,#22c55e)}
-.nui-page .dnp-chart-key b{
-  font-family:var(--ds-font-family-code,monospace);
-  font-weight:600;color:var(--dsw-alias-label-secondary,#61666b);
-  font-variant-numeric:tabular-nums;
-}
-.nui-page .dnp-chart{display:block;width:100%;height:92px;margin-top:6px;overflow:visible}
-.nui-page .dnp-chart-grid{
-  stroke:var(--dsw-alias-border-l1,rgba(0,0,0,.04));
-  stroke-width:1;vector-effect:non-scaling-stroke;
-}
-.nui-page .dnp-chart-line{
-  fill:none;stroke-width:1.6;stroke-linecap:round;stroke-linejoin:round;
-  vector-effect:non-scaling-stroke;
-}
-.nui-page .dnp-chart-line.is-util{stroke:var(--dsw-alias-state-business-primary,#4176e6)}
-.nui-page .dnp-chart-line.is-vram{stroke:var(--dsw-alias-state-success-primary,#22c55e)}
-.nui-page .dnp-chart-dot.is-util{fill:var(--dsw-alias-state-business-primary,#4176e6)}
-.nui-page .dnp-chart-dot.is-vram{fill:var(--dsw-alias-state-success-primary,#22c55e)}
-.nui-page .dnp-chart-empty{
-  font-size:11px;line-height:16px;
-  color:var(--dsw-alias-label-tertiary,#81858c);
-}
-
-.nui-page .dnp-console-src{
-  display:inline-flex;align-items:center;gap:6px;
-  font-size:11px;line-height:16px;
-  color:var(--dsw-alias-label-tertiary,#81858c);
-}
-
-/* ── 槽位行 ──
-   1.9.116：原来这里的 .dnp-slot.is-busy::after 顶部扫光已被 1.9.115 的
-   ::before 流光取代，两条同时跑是重复绘制（同一张卡上两条动画、两次合成）。
-   这里只保留背景过渡，扫光交给 1.9.115 那一条。 */
-.nui-page .dnp-slot{
-  transition:background var(--ds-transition-duration,.2s) var(--ds-ease-in-out,ease);
-}
-
-/* ── 阶段灯带：点亮段带辉光，进行中段加穿梭 ── */
-.nui-page .dnp-lamp-seg{
-  transition:background-color var(--ds-transition-duration,.2s) var(--ds-ease-in-out,ease),
-             box-shadow var(--ds-transition-duration,.2s) var(--ds-ease-in-out,ease);
-}
-.nui-page .dnp-lamp-seg.is-on.info{box-shadow:0 0 10px -3px var(--dsw-alias-state-business-primary,#4176e6)}
-.nui-page .dnp-lamp-seg.is-on.ok{box-shadow:0 0 10px -3px var(--dsw-alias-state-success-primary,#22c55e)}
-.nui-page .dnp-lamp.is-error .dnp-lamp-seg{box-shadow:0 0 10px -3px var(--dsw-alias-state-error-primary,#ec1313)}
-
-/* 关闭动效：用户要求或系统开启「减少动态效果」时，全部退回静态。 */
-@media (prefers-reduced-motion:reduce){
-  .nui-page .dnp-flow.is-live .dnp-flow-link>i{animation:none;opacity:1;width:100%}
-  .nui-page .dnp-lamp-seg.is-active{animation:none}
-}
-
-/* ══════════════════════════════════════════════════════════════════════
-   1.9.115 · 控制台外观（terminal-first）
-   以 hearthcore-console 为基准：顶栏 + 模块导航 + 三栏面板 + 紧凑终端排版。
-   纪律：颜色全部来自宿主 --dsw-* token（带字面色兜底），不新增全局变量前缀，
-   不用 !important，不接管宿主深浅色。
-   ══════════════════════════════════════════════════════════════════════ */
-
-/* 控制台铺满可用宽度：工具层原来把每个直接子元素压到 860px 版心，三栏放不进去。 */
-.nui-page > :not(.dnp-toast):not(.dnp-modal-mask){
-  max-width:none;
-  width:100%;
-  margin-left:0;
-  margin-right:0;
-}
+    const TOOLKIT_CSS = String.raw``
+    const PANEL_CSS = String.raw`/* ═══════════════════════════════════════════════════════════════════════
+   燧心 · Hearthcore 4.0 — PRTS / 终末地工业化视觉主题系统
+   铁律：100% 派生自宿主 --dsw-* token · 零裸色 · 零 !important · 深浅色原生跟随
+   ═══════════════════════════════════════════════════════════════════════ */
 
 .nui-page{
-  --hc-bg0:var(--dsw-alias-bg-module-platform,#07090d);
-  --hc-bg1:var(--dsw-alias-settings-card-fill,#0c1016);
-  --hc-bg2:var(--dsw-alias-bg-layer-2,#121822);
-  --hc-bg3:var(--dsw-alias-bg-layer-3,#1a2230);
-  --hc-line:var(--dsw-alias-border-l1,#1f2937);
-  --hc-line2:var(--dsw-alias-border-l2,#2a3647);
-  --hc-fg0:var(--dsw-alias-label-primary,#e8edf5);
-  --hc-fg1:var(--dsw-alias-label-secondary,#a9b4c4);
-  --hc-fg2:var(--dsw-alias-label-tertiary,#6f7c8f);
-  --hc-fg3:var(--dsw-alias-label-caption,#4a5565);
-  --hc-acc:var(--dsw-alias-state-success-primary,#3ddc97);
-  --hc-cyan:var(--dsw-alias-state-business-primary,#4cc9f0);
-  --hc-amber:var(--dsw-alias-state-warn-primary,#f5a524);
-  --hc-red:var(--dsw-alias-state-error-primary,#ff5d5d);
-  --hc-violet:color-mix(in srgb,var(--dsw-alias-state-business-primary,#4cc9f0) 55%,var(--dsw-alias-state-error-primary,#ff5d5d));
-  --hc-mono:var(--ds-font-family-code,ui-monospace,"Cascadia Code","JetBrains Mono",Consolas,"Microsoft YaHei",monospace);
-  --hc-radius:10px;
-  --hc-radius-sm:6px;
-  --hc-ease:cubic-bezier(.22,.8,.28,1);
-  --hc-dur:220ms;
-  font-family:var(--dsw-font-family,inherit);
-  font-size:13px;
+  --hc-surface:var(--dsw-alias-settings-card-fill,var(--dsw-alias-bg-layer-2));
+  --hc-surface-soft:color-mix(in srgb,var(--dsw-alias-bg-layer-2) 68%,transparent);
+  --hc-elevated:var(--dsw-alias-bg-layer-3);
+  --hc-inset:var(--dsw-alias-bg-layer-1);
+  --hc-line:var(--dsw-alias-border-l2);
+  --hc-line-strong:var(--dsw-alias-border-l3);
+  --hc-ink:var(--dsw-alias-label-primary);
+  --hc-ink-2:var(--dsw-alias-label-secondary);
+  --hc-ink-3:var(--dsw-alias-label-tertiary);
+  --hc-accent:var(--dsw-alias-state-business-primary);
+  --hc-hazard:var(--dsw-alias-state-warn-primary);
+  --hc-ok:var(--dsw-alias-state-success-primary);
+  --hc-warn:var(--dsw-alias-state-warn-primary);
+  --hc-err:var(--dsw-alias-state-error-primary);
+  --hc-done:var(--dsw-alias-state-done-primary);
+  --hc-inv:var(--dsw-alias-label-primary-inverted);
+  --hc-radius-sm:2px;
+  --hc-radius-md:2px;
+  --hc-radius-lg:0px;
+  --hc-ease:cubic-bezier(.22,1,.36,1);
+
+  color:var(--hc-ink);
+  font-family:var(--dsw-font-family,system-ui,-apple-system,sans-serif);
+  font-size:13.5px;
   line-height:1.5;
-  color:var(--hc-fg0);
-  display:flex;
-  flex-direction:column;
-  gap:10px;
-  min-width:0;
+  padding:16px 22px 64px;
+  box-sizing:border-box;
+  min-height:100%;
+  width:100%;
+  overflow-x:hidden;
+  background-image:
+    radial-gradient(color-mix(in srgb,var(--hc-ink) 7%,transparent) 1px,transparent 1px),
+    linear-gradient(180deg,color-mix(in srgb,var(--hc-hazard) 5%,transparent) 0%,transparent 220px);
+  background-size:20px 20px,100% 220px;
+  background-position:0 0,0 0;
 }
 
-/* ───────── 顶栏 ───────── */
-.nui-page .nui-top{
-  display:flex;align-items:center;gap:12px;
-  padding:8px 12px;min-width:0;
-  background:color-mix(in srgb,var(--hc-bg1) 88%,transparent);
+.nui-page *,.nui-page *::before,.nui-page *::after{box-sizing:border-box}
+.nui-mono{font-family:var(--ds-font-family-code,ui-monospace,Consolas,monospace);font-variant-numeric:tabular-nums}
+
+/* ── 动画关键帧 ── */
+@keyframes hc-aurora{0%{background-position:0 0}100%{background-position:48px 0}}
+@keyframes hc-ambient{0%,100%{opacity:.45;transform:scale(1)}50%{opacity:.85;transform:scale(1.06)}}
+@keyframes hc-orbit{from{transform:rotate(0deg)}to{transform:rotate(360deg)}}
+@keyframes hc-spin{to{transform:rotate(360deg)}}
+@keyframes hc-ping{0%{transform:scale(.8);opacity:.9}75%,100%{transform:scale(2.1);opacity:0}}
+@keyframes hc-breathe{0%,100%{opacity:1}50%{opacity:.48}}
+@keyframes hc-beam{0%{transform:translateX(-22px);opacity:0}18%{opacity:1}82%{opacity:1}100%{transform:translateX(calc(100% + 22px));opacity:0}}
+@keyframes hc-beacon{0%{transform:scale(.6);opacity:.9}75%,100%{transform:scale(2.2);opacity:0}}
+@keyframes hc-view-in{from{opacity:0;transform:translateY(6px)}to{opacity:1;transform:translateY(0)}}
+@keyframes hc-card-in{from{opacity:0;transform:translateY(8px)}to{opacity:1;transform:translateY(0)}}
+@keyframes hc-shine{0%{transform:translateX(-140%)}100%{transform:translateX(230%)}}
+@keyframes hc-slide{0%{transform:translateX(-110%)}100%{transform:translateX(330%)}}
+@keyframes hc-shimmer{from{transform:translateX(-120%)}to{transform:translateX(320%)}}
+@keyframes hc-toast-in{from{opacity:0;transform:translateY(14px)}to{opacity:1;transform:translateY(0)}}
+@keyframes hc-dock-in{from{opacity:0;transform:translate(-50%,14px)}to{opacity:1;transform:translate(-50%,0)}}
+@keyframes hc-modal-in{from{opacity:0;transform:translateY(10px) scale(.98)}to{opacity:1;transform:translateY(0) scale(1)}}
+@keyframes hc-mask-in{from{opacity:0}to{opacity:1}}
+@keyframes hc-eq{0%,100%{transform:scaleY(.35)}50%{transform:scaleY(1)}}
+
+/* ── 主容器与 PRTS 顶部遥测条 ── */
+.hc-shell{max-width:1180px;margin:0 auto;display:flex;flex-direction:column;gap:14px;min-width:0}
+
+.hc-sys-strip{
+  display:flex;align-items:center;justify-content:space-between;gap:12px;flex-wrap:wrap;
+  padding:4px 2px 7px;
+  border-bottom:1px solid color-mix(in srgb,var(--hc-line-strong) 72%,transparent);
+  font-size:10.5px;letter-spacing:.08em;text-transform:uppercase;color:var(--hc-ink-3);
+}
+.hc-sys-strip-l{display:inline-flex;align-items:center;gap:9px;min-width:0;flex-wrap:wrap}
+.hc-sys-tag{
+  display:inline-flex;align-items:center;
+  padding:1px 7px;border-radius:2px;font-weight:700;
+  color:var(--hc-hazard);
+  background:color-mix(in srgb,var(--hc-hazard) 12%,transparent);
+  border:1px solid color-mix(in srgb,var(--hc-hazard) 42%,transparent);
+}
+.hc-sys-hazard{
+  display:inline-block;width:44px;height:8px;flex:none;
+  background:repeating-linear-gradient(-45deg,var(--hc-hazard) 0 4px,transparent 4px 8px);
+  opacity:.78;
+}
+.hc-sys-meta{color:var(--hc-ink-3);font-weight:600}
+.hc-sys-strip-r{display:inline-flex;align-items:center;gap:8px}
+.hc-sys-state{
+  display:inline-flex;align-items:center;gap:6px;
+  font-weight:700;color:var(--hc-ink-2);
+  padding:1px 7px;border-radius:2px;
   border:1px solid var(--hc-line);
-  border-radius:var(--hc-radius);
+  background:var(--hc-inset);
 }
-.nui-page .nui-brand{display:flex;align-items:center;gap:10px;min-width:0}
-.nui-page .nui-brand-mark{
-  width:26px;height:26px;border-radius:7px;flex:none;
-  display:grid;place-items:center;
-  color:var(--hc-acc);
-  background:linear-gradient(135deg,color-mix(in srgb,var(--hc-acc) 26%,transparent),color-mix(in srgb,var(--hc-violet) 22%,transparent));
-  border:1px solid color-mix(in srgb,var(--hc-acc) 40%,transparent);
+.hc-sys-state::before{
+  content:"";width:5px;height:5px;border-radius:1px;background:var(--hc-ink-3);
+}
+.hc-sys-state.is-live{
+  color:var(--hc-ok);
+  border-color:color-mix(in srgb,var(--hc-ok) 45%,transparent);
+  background:color-mix(in srgb,var(--hc-ok) 10%,transparent);
+}
+.hc-sys-state.is-live::before{background:var(--hc-ok);animation:hc-breathe 1.6s ease-in-out infinite}
+.hc-sys-state.is-err{
+  color:var(--hc-err);
+  border-color:color-mix(in srgb,var(--hc-err) 45%,transparent);
+  background:color-mix(in srgb,var(--hc-err) 10%,transparent);
+}
+.hc-sys-state.is-err::before{background:var(--hc-err);animation:hc-breathe 1.1s ease-in-out infinite}
+
+/* ── 顶部战术指挥栏 ── */
+.hc-topbar{
   position:relative;overflow:hidden;
+  display:flex;align-items:center;justify-content:space-between;gap:14px;flex-wrap:wrap;
+  padding:12px 18px;
+  background:linear-gradient(135deg,color-mix(in srgb,var(--hc-elevated) 36%,var(--hc-surface)) 0%,var(--hc-surface) 100%);
+  border:1px solid var(--hc-line-strong);
+  border-left:4px solid var(--hc-hazard);
+  clip-path:polygon(0 0,calc(100% - 14px) 0,100% 14px,100% 100%,14px 100%,0 calc(100% - 14px));
 }
-.nui-page .nui-brand-mark::after{
-  content:"";position:absolute;inset:-40%;
-  background:linear-gradient(90deg,transparent,color-mix(in srgb,var(--hc-acc) 45%,transparent),transparent);
-  transform:translateX(-120%);
-  animation:hc-sweep 5.5s var(--hc-ease) infinite;
+.hc-brand{display:flex;align-items:center;gap:12px;min-width:0}
+.hc-brand-badge{
+  width:40px;height:40px;flex:none;border-radius:0;
+  display:grid;place-items:center;
+  color:var(--hc-accent);
+  background:linear-gradient(140deg,color-mix(in srgb,var(--hc-accent) 18%,var(--hc-inset)),color-mix(in srgb,var(--hc-hazard) 10%,var(--hc-surface)));
+  border:1px solid color-mix(in srgb,var(--hc-accent) 44%,var(--hc-line-strong));
+  clip-path:polygon(0 0,calc(100% - 9px) 0,100% 9px,100% 100%,9px 100%,0 calc(100% - 9px));
+  transition:border-color .2s ease,color .2s ease,background-color .2s ease;
 }
-@keyframes hc-sweep{0%,70%{transform:translateX(-120%)}100%{transform:translateX(120%)}}
-.nui-page .nui-brand-name{font-family:var(--hc-mono);font-weight:600;letter-spacing:.04em;font-size:13px;color:var(--hc-fg0);display:block;white-space:nowrap}
-.nui-page .nui-brand-sub{font-family:var(--hc-mono);font-size:10.5px;color:var(--hc-fg2);display:block;white-space:nowrap}
-.nui-page .nui-top-sep{width:1px;align-self:stretch;background:var(--hc-line);flex:none}
-.nui-page .nui-top-stats{display:flex;align-items:center;gap:14px;flex-wrap:wrap;min-width:0}
-.nui-page .nui-kv{display:flex;align-items:baseline;gap:6px;font-family:var(--hc-mono);font-size:11px;white-space:nowrap}
-.nui-page .nui-kv-k{color:var(--hc-fg3);text-transform:uppercase;letter-spacing:.08em;font-size:10px}
-.nui-page .nui-kv-v{color:var(--hc-fg1)}
-.nui-page .nui-kv-v.is-ok{color:var(--hc-acc)}
-.nui-page .nui-kv-v.is-warn{color:var(--hc-amber)}
-.nui-page .nui-top-right{margin-left:auto;display:flex;align-items:center;gap:8px;flex:none}
-.nui-page .nui-pill{
+.hc-brand-badge.is-live{
+  color:var(--hc-ok);
+  border-color:color-mix(in srgb,var(--hc-ok) 60%,transparent);
+  background:linear-gradient(140deg,color-mix(in srgb,var(--hc-ok) 22%,var(--hc-inset)),color-mix(in srgb,var(--hc-accent) 10%,var(--hc-surface)));
+}
+.hc-brand:hover .hc-brand-badge{border-color:var(--hc-hazard)}
+.hc-brand-meta{display:flex;flex-direction:column;gap:2px;min-width:0}
+.hc-brand-row{display:flex;align-items:center;gap:8px;flex-wrap:wrap}
+.hc-brand-title{margin:0;font-size:18px;font-weight:760;letter-spacing:.01em;line-height:1.2}
+.hc-ver-chip{
+  font-family:var(--ds-font-family-code,ui-monospace,Consolas,monospace);
+  font-size:10.5px;font-weight:700;padding:1px 7px;border-radius:2px;
+  font-variant-numeric:tabular-nums;letter-spacing:.04em;
+  color:var(--hc-hazard);
+  background:color-mix(in srgb,var(--hc-hazard) 14%,transparent);
+  border:1px solid color-mix(in srgb,var(--hc-hazard) 44%,transparent);
+}
+.hc-brand-sub{font-size:11px;color:var(--hc-ink-3);letter-spacing:.04em}
+
+.hc-topbar-right{display:flex;align-items:center;gap:8px;flex-wrap:wrap}
+.hc-addr-chip{
   display:inline-flex;align-items:center;gap:7px;
-  padding:3px 10px 3px 8px;border-radius:999px;
-  border:1px solid var(--hc-line2);background:var(--hc-bg2);
-  font-family:var(--hc-mono);font-size:11px;color:var(--hc-fg1);
+  padding:4px 5px 4px 10px;border-radius:2px;
+  border:1px solid var(--hc-line-strong);background:var(--hc-inset);
+  font-size:11.5px;color:var(--hc-ink-2);
+  transition:border-color .2s ease;
+}
+.hc-addr-chip:hover{border-color:color-mix(in srgb,var(--hc-hazard) 55%,var(--hc-line-strong))}
+.hc-addr-chip code{font-family:var(--ds-font-family-code,ui-monospace,Consolas,monospace);color:var(--hc-ink);font-size:11.5px}
+
+/* ── 编号分段工业导航栏 ── */
+.hc-nav-bar{display:flex;align-items:stretch;justify-content:space-between;gap:12px;flex-wrap:wrap}
+.hc-tabs{
+  display:flex;width:100%;align-items:stretch;gap:0;flex-wrap:wrap;
+  padding:0;border-radius:0;
+  border:1px solid var(--hc-line-strong);
+  background:var(--hc-surface);
+}
+.hc-tab{
+  display:inline-flex;align-items:center;justify-content:center;gap:8px;
+  padding:10px 16px;border-radius:0;border:0;
+  border-right:1px solid var(--hc-line);
+  background:transparent;color:var(--hc-ink-2);
+  font-size:12.5px;font-weight:580;letter-spacing:.02em;cursor:pointer;
+  transition:color .16s ease,background-color .16s ease,box-shadow .16s ease;
+}
+.hc-tab:last-child{border-right:0}
+.hc-tab:hover{color:var(--hc-ink);background:color-mix(in srgb,var(--hc-elevated) 55%,transparent)}
+.hc-tab:active{background:var(--hc-elevated)}
+.hc-tab-num{
+  font-size:10px;font-weight:700;padding:1px 5px;border-radius:2px;line-height:1.35;
+  border:1px solid var(--hc-line-strong);
+  color:var(--hc-ink-3);
+  background:var(--hc-inset);
+  transition:background-color .16s ease,color .16s ease,border-color .16s ease;
+}
+.hc-tab[aria-selected="true"]{
+  color:var(--hc-ink);font-weight:700;
+  background:var(--hc-elevated);
+  box-shadow:inset 0 -3px 0 var(--hc-hazard);
+}
+.hc-tab[aria-selected="true"] .hc-tab-num{
+  background:var(--hc-hazard);color:var(--hc-inv);border-color:var(--hc-hazard);
+}
+.hc-tab[aria-selected="true"] .hc-tab-ico{color:var(--hc-hazard)}
+.hc-tab-ico{display:inline-flex;opacity:.85;transition:color .16s ease}
+.hc-tab-badge{
+  font-family:var(--ds-font-family-code,ui-monospace,Consolas,monospace);
+  font-size:10px;font-weight:700;padding:1px 5px;border-radius:2px;
+  font-variant-numeric:tabular-nums;
+  background:color-mix(in srgb,var(--hc-accent) 16%,transparent);
+  color:var(--hc-accent);
+  border:1px solid color-mix(in srgb,var(--hc-accent) 36%,transparent);
+}
+.hc-tab-badge[data-warn="1"]{
+  background:color-mix(in srgb,var(--hc-warn) 18%,transparent);
+  color:var(--hc-warn);
+  border-color:color-mix(in srgb,var(--hc-warn) 42%,transparent);
+}
+
+/* ── 通用视图过渡 ── */
+.hc-view{animation:hc-view-in .2s var(--hc-ease) both;display:flex;flex-direction:column;gap:18px;min-width:0}
+.hc-view[hidden]{display:none}
+
+/* ── 工业按钮体系 ── */
+.hc-btn{
+  display:inline-flex;align-items:center;justify-content:center;gap:6px;
+  padding:8px 14px;border-radius:var(--hc-radius-sm);
+  border:1px solid var(--hc-line-strong);
+  background:var(--hc-inset);color:var(--hc-ink);
+  font-size:12.5px;font-weight:600;line-height:1.2;letter-spacing:.02em;
+  cursor:pointer;white-space:nowrap;position:relative;overflow:hidden;
+  transition:transform .12s var(--hc-ease),background-color .16s ease,border-color .16s ease,color .16s ease,opacity .16s ease;
+}
+.hc-btn:hover:not(:disabled){border-color:color-mix(in srgb,var(--hc-hazard) 60%,var(--hc-line-strong));background:var(--hc-elevated)}
+.hc-btn:active:not(:disabled){transform:translateY(1px)}
+.hc-btn:disabled{opacity:.46;cursor:not-allowed}
+.hc-btn.is-sm{padding:5px 10px;font-size:11.5px;border-radius:2px;gap:5px}
+.hc-btn.is-icon{padding:6px;border-radius:2px}
+.hc-btn.is-primary{
+  background:var(--hc-accent);color:var(--hc-inv);border-color:transparent;font-weight:700;
+  border-radius:0;
+  clip-path:polygon(0 0,calc(100% - 8px) 0,100% 8px,100% 100%,0 100%);
+}
+.hc-btn.is-primary::after{
+  content:"";position:absolute;inset:0;width:45%;pointer-events:none;
+  background:linear-gradient(90deg,transparent,color-mix(in srgb,var(--hc-inv) 28%,transparent),transparent);
+  transform:translateX(-140%);
+}
+.hc-btn.is-primary:hover:not(:disabled){background:color-mix(in srgb,var(--hc-accent) 88%,var(--hc-inv));color:var(--hc-inv);border-color:transparent}
+.hc-btn.is-primary:hover:not(:disabled)::after{animation:hc-shine .7s ease forwards}
+.hc-btn.is-ghost{background:transparent;border-color:transparent;color:var(--hc-ink-2)}
+.hc-btn.is-ghost:hover:not(:disabled){background:color-mix(in srgb,var(--hc-elevated) 70%,transparent);color:var(--hc-ink);border-color:var(--hc-line)}
+.hc-btn.is-danger{
+  color:var(--hc-err);
+  border-color:color-mix(in srgb,var(--hc-err) 42%,transparent);
+  background:repeating-linear-gradient(-45deg,color-mix(in srgb,var(--hc-err) 10%,transparent) 0 6px,color-mix(in srgb,var(--hc-err) 5%,transparent) 6px 12px);
+}
+.hc-btn.is-danger:hover:not(:disabled){background:color-mix(in srgb,var(--hc-err) 20%,transparent);border-color:color-mix(in srgb,var(--hc-err) 68%,transparent)}
+.hc-btn.is-ok{color:var(--hc-ok);border-color:color-mix(in srgb,var(--hc-ok) 44%,transparent);background:color-mix(in srgb,var(--hc-ok) 12%,transparent)}
+.hc-btn.is-ok:hover:not(:disabled){background:color-mix(in srgb,var(--hc-ok) 22%,transparent);border-color:color-mix(in srgb,var(--hc-ok) 64%,transparent);color:var(--hc-ok)}
+.hc-spin{
+  width:13px;height:13px;border-radius:50%;flex:none;
+  border:2px solid color-mix(in srgb,currentColor 28%,transparent);
+  border-top-color:currentColor;
+  animation:hc-spin .75s linear infinite;
+}
+
+/* ── 锐角徽章 / 方块 LED 指示灯 / 阶段条 ── */
+.hc-pill{
+  display:inline-flex;align-items:center;gap:6px;
+  padding:2px 8px;border-radius:2px;font-size:11px;font-weight:650;line-height:1.45;
+  letter-spacing:.02em;
+  border:1px solid var(--hc-line-strong);background:var(--hc-inset);color:var(--hc-ink-2);
   white-space:nowrap;
 }
-.nui-page .nui-pill .nui-dot{width:7px;height:7px;border-radius:50%;background:var(--hc-fg3);position:relative;flex:none}
-.nui-page .nui-pill.is-ok{border-color:color-mix(in srgb,var(--hc-acc) 45%,transparent);color:var(--hc-acc)}
-.nui-page .nui-pill.is-ok .nui-dot{background:var(--hc-acc)}
-.nui-page .nui-pill.is-ok .nui-dot::after{content:"";position:absolute;inset:-3px;border-radius:50%;border:1px solid var(--hc-acc);animation:hc-ping 1.8s var(--hc-ease) infinite}
-.nui-page .nui-pill.is-warn{border-color:color-mix(in srgb,var(--hc-amber) 50%,transparent);color:var(--hc-amber)}
-.nui-page .nui-pill.is-warn .nui-dot{background:var(--hc-amber);animation:hc-blink .9s steps(2) infinite}
-.nui-page .nui-pill.is-err{border-color:color-mix(in srgb,var(--hc-red) 50%,transparent);color:var(--hc-red)}
-.nui-page .nui-pill.is-err .nui-dot{background:var(--hc-red)}
-@keyframes hc-ping{0%{transform:scale(.6);opacity:.9}100%{transform:scale(2.4);opacity:0}}
-@keyframes hc-blink{50%{opacity:.25}}
+.hc-pill.is-ok{color:var(--hc-ok);background:color-mix(in srgb,var(--hc-ok) 12%,transparent);border-color:color-mix(in srgb,var(--hc-ok) 40%,transparent)}
+.hc-pill.is-warn{color:var(--hc-warn);background:color-mix(in srgb,var(--hc-warn) 12%,transparent);border-color:color-mix(in srgb,var(--hc-warn) 40%,transparent)}
+.hc-pill.is-err,.hc-pill.is-fail{color:var(--hc-err);background:color-mix(in srgb,var(--hc-err) 12%,transparent);border-color:color-mix(in srgb,var(--hc-err) 40%,transparent)}
+.hc-pill.is-info,.hc-pill.is-live{color:var(--hc-accent);background:color-mix(in srgb,var(--hc-accent) 12%,transparent);border-color:color-mix(in srgb,var(--hc-accent) 40%,transparent)}
+.hc-pill.is-done{color:var(--hc-done);background:color-mix(in srgb,var(--hc-done) 12%,transparent);border-color:color-mix(in srgb,var(--hc-done) 40%,transparent)}
 
-/* ───────── 模块导航 ───────── */
-.nui-page .nui-tabs{
-  display:flex;align-items:center;gap:10px;
-  padding:6px 8px;margin:0;
-  background:color-mix(in srgb,var(--hc-bg1) 88%,transparent);
-  border:1px solid var(--hc-line);border-radius:var(--hc-radius);
-  overflow:visible;
+.hc-dot{
+  width:7px;height:7px;border-radius:1px;flex:none;position:relative;
+  background:var(--hc-ink-3);color:var(--hc-ink-3);
 }
-.nui-page .nui-tab-list{display:flex;gap:6px;flex-wrap:wrap;min-width:0}
-.nui-page .nui-tab{
-  appearance:none;border:1px solid transparent;background:transparent;color:var(--hc-fg2);
-  font:inherit;cursor:pointer;position:relative;overflow:hidden;
-  display:flex;align-items:center;gap:9px;
-  padding:5px 12px;border-radius:var(--hc-radius-sm);
-  transition:background var(--hc-dur) var(--hc-ease),color var(--hc-dur) var(--hc-ease),border-color var(--hc-dur) var(--hc-ease);
-}
-.nui-page .nui-tab:hover{background:var(--hc-bg2);color:var(--hc-fg0)}
-.nui-page .nui-tab[aria-selected="true"]{background:var(--hc-bg2);color:var(--hc-fg0);border-color:var(--hc-line2)}
-.nui-page .nui-tab[aria-selected="true"]::before{
-  content:"";position:absolute;left:0;top:0;bottom:0;width:2px;
-  background:var(--hc-acc);box-shadow:0 0 10px var(--hc-acc);
-}
-.nui-page .nui-tab-ico{width:16px;height:16px;flex:none;color:var(--hc-fg3);transition:color var(--hc-dur) var(--hc-ease)}
-.nui-page .nui-tab[aria-selected="true"] .nui-tab-ico{color:var(--hc-acc)}
-.nui-page .nui-tab-text{display:flex;flex-direction:column;align-items:flex-start;line-height:1.2}
-.nui-page .nui-tab-label{font-family:var(--hc-mono);font-size:12.5px}
-.nui-page .nui-tab-sub{font-size:10px;color:var(--hc-fg3);white-space:nowrap}
-.nui-page .nui-tab-badge{
-  font-family:var(--hc-mono);font-size:10px;padding:1px 6px;border-radius:999px;
-  background:var(--hc-bg3);color:var(--hc-fg2);border:1px solid var(--hc-line2);white-space:nowrap;
-}
-.nui-page .nui-tab-badge.is-warn{color:var(--hc-amber);border-color:color-mix(in srgb,var(--hc-amber) 50%,transparent);background:color-mix(in srgb,var(--hc-amber) 12%,var(--hc-bg2))}
-.nui-page .nui-tab-badge[hidden]{display:none}
-.nui-page .nui-nav-actions{margin-left:auto;display:flex;gap:6px;align-items:center;flex:none}
-
-/* ───────── 视图容器 ───────── */
-.nui-page .nui-views{display:flex;flex-direction:column;min-height:0;gap:10px}
-.nui-page .nui-view{display:flex;flex-direction:column;gap:10px;min-height:0}
-.nui-page .nui-view[hidden]{display:none}
-.nui-page .nui-cols{
-  display:grid;gap:10px;min-height:0;
-  grid-template-columns:300px minmax(0,1fr) 380px;
-  grid-template-areas:"frames hero console" "engines hero console";
-  align-items:start;
-}
-.nui-page .nui-col{display:flex;flex-direction:column;gap:10px;min-width:0;min-height:0}
-.nui-page .nui-cols[data-layout="start"]>.nui-sect:nth-child(1){grid-area:console}
-.nui-page .nui-cols[data-layout="start"]>.nui-sect:nth-child(2){grid-area:hero}
-.nui-page .nui-cols[data-layout="start"]>.nui-sect:nth-child(3){grid-area:engines}
-.nui-page .nui-cols[data-layout="start"]>.nui-sect:nth-child(4){grid-area:frames}
-.nui-page .nui-cols[data-layout="models"]{
-  grid-template-columns:minmax(0,1fr) 440px;
-  grid-template-areas:"m-call m-call" "m-lib m-dl" "m-lib m-rt";
-}
-.nui-page .nui-cols[data-layout="models"]>.nui-sect:nth-child(1){grid-area:m-call}
-.nui-page .nui-cols[data-layout="models"]>.nui-sect:nth-child(2){grid-area:m-lib}
-.nui-page .nui-cols[data-layout="models"]>.nui-sect:nth-child(3){grid-area:m-dl}
-.nui-page .nui-cols[data-layout="models"]>.nui-sect:nth-child(4){grid-area:m-rt}
-.nui-page .nui-cols[data-layout="settings"]{
-  /* 两列自动流：OGA 之类的卡片会按硬件门控隐藏，写死区域名会让顺序错位 */
-  grid-template-columns:minmax(0,1fr) minmax(0,1fr);
-  grid-auto-flow:row;
-  align-items:start;
-}
-@media (max-width:1100px){
-  .nui-page .nui-cols[data-layout="models"],
-  .nui-page .nui-cols[data-layout="settings"]{grid-template-columns:minmax(0,1fr);grid-template-areas:none}
-}
-.nui-page .nui-cols[data-layout="diag"]{grid-template-columns:minmax(0,1fr) 360px;grid-template-areas:"diag-main diag-side"}
-.nui-page .nui-cols[data-layout="diag"]>.nui-sect:nth-child(1){grid-area:diag-side}
-.nui-page .nui-cols[data-layout="diag"]>.nui-sect:nth-child(2){grid-area:diag-main}
-
-/* ───────── 卡片 / 面板 ───────── */
-.nui-page .nui-card{
-  background:color-mix(in srgb,var(--hc-bg1) 92%,transparent);
-  border:1px solid var(--hc-line);border-radius:var(--hc-radius);
-  box-shadow:none;overflow:hidden;
-  animation:hc-panel-in 460ms var(--hc-ease) both;
-}
-@keyframes hc-panel-in{from{transform:translateY(8px)}}
-.nui-page .nui-card-head{
-  display:flex;align-items:center;gap:8px;white-space:nowrap;
-  overflow:hidden;
-  padding:8px 12px;border-bottom:1px solid var(--hc-line);
-  font-family:var(--hc-mono);font-size:11px;font-weight:500;
-  letter-spacing:.1em;text-transform:uppercase;color:var(--hc-fg2);
-  flex:none;
-}
-.nui-page .nui-card-head svg{width:13px;height:13px;opacity:.75}
-.nui-page .nui-card-body{padding:10px 12px;min-height:0}
-.nui-page .nui-spacer{margin-left:auto;display:flex;align-items:center;gap:6px}
-.nui-page .nui-caption{font-family:var(--hc-mono);font-size:10.5px;color:var(--hc-fg3)}
-.nui-page .nui-sect{min-width:0}
-.nui-page .nui-sect-head{display:flex;align-items:baseline;gap:8px;margin-bottom:6px}
-.nui-page .nui-sect-title{font-family:var(--hc-mono);font-size:11.5px;color:var(--hc-fg0);letter-spacing:.04em}
-.nui-page .nui-sect-side{margin-left:auto;font-size:10.5px;color:var(--hc-fg3)}
-.nui-page .dnp-sect-gap{margin-top:10px}
-
-/* ───────── 行 / 字段 ───────── */
-.nui-page .nui-rows{border-top:1px solid transparent}
-.nui-page .nui-row{
-  display:grid;grid-template-columns:minmax(0,1fr) auto;gap:10px;align-items:center;
-  padding:8px 12px;border-bottom:1px solid var(--hc-line);
-  transition:background var(--hc-dur) var(--hc-ease);
-}
-.nui-page .nui-row:last-child{border-bottom:0}
-.nui-page .nui-row:hover{background:color-mix(in srgb,var(--hc-bg3) 55%,transparent)}
-.nui-page .nui-row.is-stack{grid-template-columns:minmax(0,1fr)}
-.nui-page .nui-row-main{min-width:0}
-.nui-page .nui-row-title{
-  font-family:var(--hc-mono);font-size:12px;color:var(--hc-fg0);
-  display:flex;align-items:center;gap:6px;flex-wrap:wrap;
-  overflow:hidden;text-overflow:ellipsis;
-}
-.nui-page .nui-row-desc{font-family:var(--hc-mono);font-size:10.5px;color:var(--hc-fg2);margin-top:2px;overflow-wrap:anywhere}
-.nui-page .nui-row-note{font-size:10.5px;color:var(--hc-fg3);margin-top:2px;overflow-wrap:anywhere}
-.nui-page .nui-row-ctl{display:flex;gap:6px;align-items:center;flex-wrap:wrap;justify-content:flex-end}
-.nui-page .nui-empty{padding:20px 12px;text-align:center;color:var(--hc-fg3);font-family:var(--hc-mono);font-size:11.5px}
-.nui-page .dnp-tagline{display:inline-flex;gap:4px;flex-wrap:wrap}
-
-/* ───────── 按钮 ───────── */
-.nui-page .nui-btn{
-  appearance:none;border:1px solid var(--hc-line2);background:var(--hc-bg2);color:var(--hc-fg0);
-  font:inherit;font-family:var(--hc-mono);font-size:11.5px;
-  padding:5px 11px;border-radius:var(--hc-radius-sm);
-  display:inline-flex;align-items:center;gap:6px;cursor:pointer;white-space:nowrap;
-  transition:background var(--hc-dur) var(--hc-ease),border-color var(--hc-dur) var(--hc-ease),color var(--hc-dur) var(--hc-ease),transform 120ms var(--hc-ease);
-}
-.nui-page .nui-btn svg{width:13px;height:13px}
-.nui-page .nui-btn:hover:not(:disabled){background:var(--hc-bg3);border-color:var(--hc-fg3)}
-.nui-page .nui-btn:active:not(:disabled){transform:translateY(1px)}
-.nui-page .nui-btn:disabled{opacity:.42;cursor:not-allowed}
-.nui-page .nui-btn:focus-visible{outline:2px solid var(--hc-acc);outline-offset:2px}
-.nui-page .nui-btn.primary{
-  background:linear-gradient(180deg,color-mix(in srgb,var(--hc-acc) 24%,var(--hc-bg2)),color-mix(in srgb,var(--hc-acc) 12%,var(--hc-bg2)));
-  border-color:color-mix(in srgb,var(--hc-acc) 55%,transparent);color:var(--hc-acc);
-}
-.nui-page .nui-btn.primary:hover:not(:disabled){background:linear-gradient(180deg,color-mix(in srgb,var(--hc-acc) 34%,var(--hc-bg2)),color-mix(in srgb,var(--hc-acc) 18%,var(--hc-bg2)))}
-.nui-page .nui-btn.secondary{background:var(--hc-bg2);border-color:var(--hc-line2);color:var(--hc-fg0)}
-.nui-page .nui-btn.secondary:hover:not(:disabled){border-color:var(--hc-fg3)}
-.nui-page .nui-btn.ghost{background:transparent;border-color:transparent;color:var(--hc-fg1)}
-.nui-page .nui-btn.ghost:hover:not(:disabled){background:var(--hc-bg3);color:var(--hc-fg0)}
-.nui-page .nui-btn.danger{color:var(--hc-red);border-color:color-mix(in srgb,var(--hc-red) 45%,transparent)}
-.nui-page .nui-btn.danger:hover:not(:disabled){background:color-mix(in srgb,var(--hc-red) 12%,var(--hc-bg2))}
-.nui-page .nui-btn.sm{padding:2px 8px;font-size:10.5px;border-radius:5px}
-.nui-page .nui-btn.is-loading{opacity:.7}
-.nui-page .nui-btn.is-loading::before{
-  content:"";width:10px;height:10px;border-radius:50%;flex:none;
-  border:2px solid color-mix(in srgb,currentColor 25%,transparent);border-top-color:currentColor;
-  animation:hc-spin .7s linear infinite;
-}
-@keyframes hc-spin{to{transform:rotate(360deg)}}
-
-/* ───────── 输入 / 下拉 ───────── */
-.nui-page .nui-input,.nui-page .nui-select{
-  background:var(--hc-bg2);border:1px solid var(--hc-line2);border-radius:var(--hc-radius-sm);
-  color:var(--hc-fg0);font:inherit;font-family:var(--hc-mono);font-size:11.5px;
-  padding:5px 9px;min-width:0;
-  transition:border-color var(--hc-dur) var(--hc-ease);
-}
-.nui-page .nui-input:focus-visible,.nui-page .nui-select:focus-visible{outline:2px solid var(--hc-acc);outline-offset:1px}
-.nui-page .nui-input.is-wide{width:100%}
-.nui-page .nui-input:disabled{opacity:.55}
-.nui-page .nui-mono{font-family:var(--hc-mono)}
-.nui-page .nui-label{font-family:var(--hc-mono);font-size:10.5px;color:var(--hc-fg2);letter-spacing:.04em}
-
-/* ───────── 开关 ───────── */
-.nui-page .nui-switch{
-  appearance:none;border:0;background:var(--hc-line2);cursor:pointer;padding:0;flex:none;
-  width:30px;height:17px;border-radius:999px;position:relative;
-  transition:background var(--hc-dur) var(--hc-ease);
-}
-.nui-page .nui-switch::after{
-  content:"";position:absolute;top:2px;left:2px;width:13px;height:13px;border-radius:50%;
-  background:var(--hc-fg1);transition:transform var(--hc-dur) var(--hc-ease),background var(--hc-dur) var(--hc-ease);
-}
-.nui-page .nui-switch.on{background:color-mix(in srgb,var(--hc-acc) 55%,transparent)}
-.nui-page .nui-switch.on::after{transform:translateX(13px);background:var(--hc-acc)}
-.nui-page .nui-switch:focus-visible{outline:2px solid var(--hc-acc);outline-offset:2px}
-.nui-page .nui-switch:disabled{opacity:.45;cursor:not-allowed}
-
-/* ───────── 标签 / 圆点 / 提示条 ───────── */
-.nui-page .nui-tag{
-  font-family:var(--hc-mono);font-size:9.5px;padding:1px 6px;border-radius:4px;
-  border:1px solid var(--hc-line2);color:var(--hc-fg2);white-space:nowrap;line-height:1.5;
-}
-.nui-page .nui-tag.ok{color:var(--hc-acc);border-color:color-mix(in srgb,var(--hc-acc) 40%,transparent)}
-.nui-page .nui-tag.warn{color:var(--hc-amber);border-color:color-mix(in srgb,var(--hc-amber) 45%,transparent)}
-.nui-page .nui-tag.err,.nui-page .nui-tag.fail{color:var(--hc-red);border-color:color-mix(in srgb,var(--hc-red) 45%,transparent)}
-.nui-page .nui-tag.info{color:var(--hc-cyan);border-color:color-mix(in srgb,var(--hc-cyan) 40%,transparent)}
-.nui-page .nui-dot{width:7px;height:7px;border-radius:50%;background:var(--hc-fg3);flex:none;display:inline-block}
-.nui-page .nui-dot.ok{background:var(--hc-acc)}
-.nui-page .nui-dot.warn{background:var(--hc-amber)}
-.nui-page .nui-dot.err,.nui-page .nui-dot.fail{background:var(--hc-red)}
-.nui-page .nui-dot.info{background:var(--hc-cyan)}
-.nui-page .nui-dot.is-live{box-shadow:0 0 0 3px color-mix(in srgb,currentColor 16%,transparent)}
-
-.nui-page .nui-note{
-  display:flex;gap:8px;align-items:flex-start;
-  margin:8px 0;padding:8px 10px;border-radius:var(--hc-radius-sm);
-  border:1px solid var(--hc-line2);background:var(--hc-bg2);
-  font-size:11.5px;color:var(--hc-fg1);
-}
-.nui-page .nui-note.warn{border-color:color-mix(in srgb,var(--hc-amber) 45%,transparent);background:color-mix(in srgb,var(--hc-amber) 8%,var(--hc-bg1))}
-.nui-page .nui-note.ok{border-color:color-mix(in srgb,var(--hc-acc) 40%,transparent)}
-.nui-page .nui-note.err{border-color:color-mix(in srgb,var(--hc-red) 45%,transparent);background:color-mix(in srgb,var(--hc-red) 8%,var(--hc-bg1))}
-.nui-page .nui-note-title{font-family:var(--hc-mono);font-size:11.5px;color:var(--hc-fg0);margin-bottom:2px}
-.nui-page .nui-note-main{min-width:0}
-.nui-page .nui-inline{display:flex;gap:6px;align-items:center}
-
-/* ───────── 框架列表（radiogroup） ───────── */
-.nui-page .dnp-modes{display:flex;flex-direction:column;gap:6px}
-.nui-page .dnp-mode{
-  --c:var(--hc-fg2);
-  position:relative;display:grid;grid-template-columns:auto minmax(0,1fr);align-items:center;gap:9px;
-  padding:8px 10px;border:1px solid var(--hc-line);border-radius:var(--hc-radius-sm);
-  background:var(--hc-bg2);cursor:pointer;
-  transition:border-color var(--hc-dur) var(--hc-ease),background var(--hc-dur) var(--hc-ease),transform 160ms var(--hc-ease);
-}
-.nui-page .dnp-mode:hover{border-color:var(--hc-line2);background:var(--hc-bg3);transform:translateX(2px)}
-.nui-page .dnp-mode input{position:absolute;opacity:0;width:1px;height:1px;pointer-events:none}
-.nui-page .dnp-mode[data-selected="true"]{border-color:color-mix(in srgb,var(--hc-acc) 55%,transparent);background:color-mix(in srgb,var(--hc-acc) 8%,var(--hc-bg2))}
-.nui-page .dnp-mode[data-selected="true"]::before{
-  content:"";position:absolute;left:-1px;top:18%;bottom:18%;width:2px;border-radius:2px;
-  background:var(--hc-acc);box-shadow:0 0 10px var(--hc-acc);
-}
-.nui-page .dnp-mode::after{
-  content:"";width:22px;height:22px;border-radius:6px;flex:none;
-  background:color-mix(in srgb,var(--hc-acc) 14%,transparent);
-  grid-column:1;grid-row:1;justify-self:start;
-}
-.nui-page .dnp-mode-main{grid-column:2;grid-row:1;min-width:0;display:flex;flex-direction:column;gap:1px}
-.nui-page .dnp-mode-title{font-family:var(--hc-mono);font-size:11.5px;color:var(--hc-fg0);display:flex;align-items:center;gap:6px;flex-wrap:wrap}
-.nui-page .dnp-mode-desc{font-size:10px;color:var(--hc-fg2);overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
-
-/* ───────── 英雄区 ───────── */
-.nui-page .dnp-hero{display:block}
-.nui-page .dnp-hero-top{display:grid;grid-template-columns:auto minmax(0,1fr);gap:16px;align-items:center}
-.nui-page .dnp-hero-main{min-width:0;display:flex;flex-direction:column;gap:8px}
-.nui-page .dnp-hero-text{min-width:0;font-size:15px;font-weight:600;letter-spacing:-.01em;color:var(--hc-fg0);display:flex;flex-direction:column;gap:6px}
-.nui-page .dnp-hero-sub{
-  display:flex;gap:8px;flex-wrap:wrap;align-items:center;
-  font-family:var(--hc-mono);font-size:10.5px;font-weight:400;color:var(--hc-fg2);
-}
-.nui-page .dnp-hero-sub span[aria-hidden]{color:var(--hc-fg3)}
-.nui-page .dnp-gauge{position:relative;width:104px;height:104px;flex:none}
-.nui-page .dnp-gauge svg{width:100%;height:100%;transform:rotate(-90deg)}
-.nui-page .dnp-gauge .track{fill:none;stroke:var(--hc-line2);stroke-width:8}
-.nui-page .dnp-gauge .arc{fill:none;stroke:var(--hc-acc);stroke-width:8;stroke-linecap:round;transition:stroke-dashoffset 520ms var(--hc-ease),stroke 300ms var(--hc-ease)}
-.nui-page .dnp-gauge-center{position:absolute;inset:0;display:grid;place-content:center;text-align:center}
-.nui-page .dnp-gauge-num{font-family:var(--hc-mono);font-size:23px;font-weight:600;line-height:1;letter-spacing:-.02em}
-.nui-page .dnp-gauge-unit{font-family:var(--hc-mono);font-size:9px;color:var(--hc-fg2);margin-top:3px;letter-spacing:.1em}
-
-/* 启动阶段 */
-.nui-page .dnp-stage{display:flex;gap:6px;margin-top:10px}
-.nui-page .dnp-stage-seg{flex:1;height:4px;border-radius:2px;background:var(--hc-line2);position:relative;overflow:hidden}
-.nui-page .dnp-stage-seg.done{background:var(--hc-acc)}
-.nui-page .dnp-stage-seg.active{background:color-mix(in srgb,var(--hc-amber) 30%,var(--hc-line2))}
-.nui-page .dnp-stage-seg.active::after{content:"";position:absolute;inset:0;background:linear-gradient(90deg,transparent,var(--hc-amber),transparent);animation:hc-shuttle 1.15s var(--hc-ease) infinite}
-@keyframes hc-shuttle{from{transform:translateX(-100%)}to{transform:translateX(100%)}}
-
-/* 接入地址 */
-.nui-page .dnp-addr{
-  margin-top:10px;display:flex;align-items:center;gap:10px;flex-wrap:wrap;
-  padding:7px 10px;border:1px dashed var(--hc-line2);border-radius:var(--hc-radius-sm);
-  background:color-mix(in srgb,var(--hc-bg2) 70%,transparent);
-  font-family:var(--hc-mono);font-size:11px;color:var(--hc-fg1);
-}
-.nui-page .dnp-addr .nui-label{color:var(--hc-fg3)}
-.nui-page .dnp-addr .nui-mono{color:var(--hc-cyan);overflow-wrap:anywhere}
-
-/* ───────── 槽位矩阵 ───────── */
-.nui-page .dnp-slot-head{
-  display:flex;align-items:center;gap:8px;margin-top:14px;padding-top:12px;
-  border-top:1px solid var(--hc-line);
-  font-family:var(--hc-mono);font-size:10.5px;letter-spacing:.1em;text-transform:uppercase;color:var(--hc-fg2);
-}
-.nui-page .dnp-slot-head-side{margin-left:auto;color:var(--hc-fg3);letter-spacing:0;text-transform:none}
-.nui-page .dnp-slot-grid{
-  display:grid;grid-template-columns:repeat(auto-fill,minmax(244px,1fr));gap:8px;
-  margin-top:8px;
-}
-.nui-page .dnp-slot{
-  --c:var(--hc-fg3);
-  position:relative;overflow:hidden;
-  border:1px solid var(--hc-line);border-radius:var(--hc-radius-sm);
-  background:var(--hc-bg2);padding:9px 10px;
-  display:flex;flex-wrap:wrap;align-items:center;gap:7px;
-  transition:border-color var(--hc-dur) var(--hc-ease),background var(--hc-dur) var(--hc-ease),transform 200ms var(--hc-ease);
-}
-.nui-page .dnp-slot:hover{border-color:var(--hc-line2);transform:translateY(-2px)}
-.nui-page .dnp-slot.is-busy{border-color:color-mix(in srgb,var(--hc-cyan) 40%,var(--hc-line));background:color-mix(in srgb,var(--hc-cyan) 6%,var(--hc-bg2))}
-.nui-page .dnp-slot.is-busy::before{content:"";position:absolute;top:0;left:0;right:0;height:2px;background:linear-gradient(90deg,transparent,var(--hc-cyan),transparent);animation:hc-shuttle 1.4s var(--hc-ease) infinite}
-.nui-page .dnp-slot-name{flex:1 1 100%;min-width:0;display:flex;align-items:center;gap:6px;overflow:hidden}
-.nui-page .dnp-slot-role{font-family:var(--hc-mono);font-size:9.5px;padding:1px 6px;border-radius:4px;background:color-mix(in srgb,var(--hc-acc) 14%,transparent);color:var(--hc-acc);flex:none}
-.nui-page .dnp-slot-name-text{flex:1 1 auto;min-width:0;font-family:var(--hc-mono);font-size:11.5px;color:var(--hc-fg0);overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
-.nui-page .dnp-slot-state-inline{font-family:var(--hc-mono);font-size:10px;color:var(--hc-fg2);flex:none}
-.nui-page .dnp-slot-frame{font-family:var(--hc-mono);font-size:9.5px;color:var(--hc-fg3);border:1px solid var(--hc-line2);border-radius:4px;padding:0 5px;flex:none}
-.nui-page .dnp-slot-secondary{font-family:var(--hc-mono);font-size:10px;color:var(--hc-fg3)}
-.nui-page .dnp-slot-pin{margin-left:auto}
-
-/* ───────── 遥测 ───────── */
-.nui-page .dnp-console-src{max-width:62%;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
-.nui-page .dnp-tele{display:grid;grid-template-columns:1fr 1fr;gap:8px}
-.nui-page .dnp-tile{border:1px solid var(--hc-line);border-radius:var(--hc-radius-sm);background:var(--hc-bg2);padding:8px 9px;position:relative;overflow:hidden}
-.nui-page .dnp-tile-label{font-family:var(--hc-mono);font-size:9.5px;color:var(--hc-fg3);letter-spacing:.08em;text-transform:uppercase}
-.nui-page .dnp-tile-top{display:flex;align-items:baseline;gap:4px}
-.nui-page .dnp-tile-val{font-family:var(--hc-mono);font-size:19px;font-weight:600;letter-spacing:-.02em}
-.nui-page .dnp-tile-val.is-empty{color:var(--hc-fg3)}
-.nui-page .dnp-tile-unit{font-family:var(--hc-mono);font-size:10px;color:var(--hc-fg2)}
-.nui-page .dnp-tile-note{font-family:var(--hc-mono);font-size:9.5px;color:var(--hc-fg3);margin-top:2px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
-.nui-page .dnp-tile[data-tone="fail"] .dnp-tile-val{color:var(--hc-red)}
-.nui-page .dnp-tile[data-tone="warn"] .dnp-tile-val{color:var(--hc-amber)}
-.nui-page .dnp-tile[data-tone="ok"] .dnp-tile-val{color:var(--hc-acc)}
-.nui-page .dnp-spark{position:absolute;right:0;bottom:0;width:58px;height:24px;opacity:.7}
-.nui-page .dnp-spark-line{fill:none;stroke:var(--hc-acc);stroke-width:1.6}
-.nui-page .dnp-spark-line[data-tone="warn"]{stroke:var(--hc-amber)}
-.nui-page .dnp-spark-line[data-tone="fail"]{stroke:var(--hc-red)}
-.nui-page .dnp-chart-wrap{position:relative;height:96px;margin-top:8px}
-.nui-page .dnp-chart{width:100%;height:96px;display:block}
-.nui-page .dnp-chart-grid{stroke:var(--hc-line);stroke-width:1}
-.nui-page .dnp-chart-line{fill:none;stroke-width:1.6}
-.nui-page .dnp-chart-line.is-util{stroke:var(--hc-acc)}
-.nui-page .dnp-chart-line.is-vram{stroke:var(--hc-cyan)}
-.nui-page .dnp-flow{display:flex;align-items:center;gap:6px;flex-wrap:nowrap;overflow:hidden;margin-top:8px}
-.nui-page .dnp-flow-node{
-  flex:1 1 0;min-width:0;border:1px solid var(--hc-line2);border-radius:var(--hc-radius-sm);
-  background:var(--hc-bg2);padding:6px 8px;display:flex;flex-direction:column;gap:1px;
-}
-.nui-page .dnp-flow-node.is-on{border-color:color-mix(in srgb,var(--hc-acc) 45%,transparent);background:color-mix(in srgb,var(--hc-acc) 8%,var(--hc-bg2))}
-.nui-page .dnp-flow-name{font-family:var(--hc-mono);font-size:10.5px;color:var(--hc-fg0);overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
-.nui-page .dnp-flow-sub{font-family:var(--hc-mono);font-size:9px;color:var(--hc-fg3);overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
-.nui-page .dnp-flow-link{flex:none;width:18px;height:1px;background:var(--hc-line2);position:relative;display:flex;align-items:center;justify-content:center}
-.nui-page .dnp-flow.is-live .dnp-flow-link>i{content:"";width:5px;height:5px;border-radius:50%;background:var(--hc-cyan);animation:hc-flow 1.1s linear infinite}
-.nui-page .dnp-flow-link>i{display:block;width:5px;height:5px;border-radius:50%;background:var(--hc-line2)}
-@keyframes hc-flow{from{transform:translateX(-9px);opacity:0}50%{opacity:1}to{transform:translateX(9px);opacity:0}}
-
-/* ───────── 日志 / 诊断 ───────── */
-.nui-page .dnp-pre{
-  margin:0;padding:9px 11px;font-family:var(--hc-mono);font-size:10.5px;line-height:1.65;color:var(--hc-fg1);
-  overflow:auto;max-height:280px;background:color-mix(in srgb,var(--hc-bg0) 55%,transparent);
-  border:1px solid var(--hc-line);border-radius:var(--hc-radius-sm);white-space:pre-wrap;overflow-wrap:anywhere;
-}
-.nui-page .dnp-kv{display:flex;gap:8px;flex-wrap:wrap;font-family:var(--hc-mono);font-size:10.5px;color:var(--hc-fg2);padding:6px 0}
-.nui-page .dnp-kv .nui-mono{color:var(--hc-fg1)}
-.nui-page .dnp-details-body{padding:8px 0 0}
-.nui-page .dnp-chev{width:8px;height:8px;border-right:1px solid var(--hc-fg3);border-bottom:1px solid var(--hc-fg3);transform:rotate(45deg);margin-left:auto}
-.nui-page .dnp-fold{font-size:11px}
-.nui-page .dnp-fold summary{cursor:pointer;color:var(--hc-fg2);font-family:var(--hc-mono);font-size:10.5px;padding:6px 0}
-
-/* ───────── Toast / 模态 ───────── */
-.nui-page .dnp-toast{
-  position:fixed;right:16px;bottom:64px;z-index:40;pointer-events:auto;
-  min-width:240px;max-width:360px;padding:9px 12px;border-radius:var(--hc-radius-sm);
-  background:var(--hc-bg2);border:1px solid var(--hc-line2);border-left:3px solid var(--hc-acc);
-  font-family:var(--hc-mono);font-size:11px;color:var(--hc-fg1);
-  box-shadow:var(--dsw-shadow-lv3,0 12px 32px -12px rgba(0,0,0,.6));
-  animation:hc-toast-in 300ms var(--hc-ease) both;
-}
-@keyframes hc-toast-in{from{opacity:0;transform:translateX(24px) scale(.96)}}
-.nui-page .dnp-toast-title{color:var(--hc-fg0);font-weight:600;margin-bottom:2px}
-.nui-page .dnp-toast-main{display:block}
-.nui-page .dnp-toast-close{position:absolute;right:6px;top:4px;border:0;background:none;color:var(--hc-fg3);cursor:pointer;font-size:14px;line-height:1}
-.nui-page .dnp-toast{position:fixed}
-.nui-page .dnp-toast .dnp-toast-close{position:absolute}
-.nui-page .dnp-note{}
-
-/* 弹窗沿用旧结构，仅换色 */
-.nui-page .dnp-modal-mask{background:color-mix(in srgb,var(--hc-bg0) 72%,transparent);backdrop-filter:blur(3px)}
-.nui-page .dnp-modal{background:var(--hc-bg1);border:1px solid var(--hc-line2)}
-.nui-page .dnp-modal-head{border-bottom:1px solid var(--hc-line);font-family:var(--hc-mono);font-size:11px;letter-spacing:.1em;text-transform:uppercase;color:var(--hc-fg2)}
-
-/* ───────── 页脚命令栏 ───────── */
-.nui-page .nui-cmdbar{
-  display:flex;align-items:center;gap:10px;padding:7px 12px;
-  background:color-mix(in srgb,var(--hc-bg1) 92%,transparent);
-  border:1px solid var(--hc-line);border-radius:var(--hc-radius);
-  font-family:var(--hc-mono);
-}
-.nui-page .nui-cmd-prompt{color:var(--hc-acc);font-size:11.5px;white-space:nowrap;display:flex;align-items:center;gap:6px}
-.nui-page .nui-cmd-prompt span:last-child{color:var(--hc-fg3)}
-.nui-page .nui-cmd-input{
-  flex:1;min-width:0;background:transparent;border:0;outline:0;color:var(--hc-fg0);
-  font:inherit;font-family:var(--hc-mono);font-size:11.5px;
-}
-.nui-page .nui-cmd-input::placeholder{color:var(--hc-fg3)}
-.nui-page .nui-cmd-hints{display:flex;gap:6px;flex-wrap:wrap}
-.nui-page .nui-chip{
-  appearance:none;border:1px solid var(--hc-line2);background:var(--hc-bg2);color:var(--hc-fg2);
-  font:inherit;font-family:var(--hc-mono);font-size:10px;padding:1px 7px;border-radius:4px;cursor:pointer;
-  transition:color var(--hc-dur) var(--hc-ease),border-color var(--hc-dur) var(--hc-ease),background var(--hc-dur) var(--hc-ease);
-}
-.nui-page .nui-chip:hover{color:var(--hc-acc);border-color:color-mix(in srgb,var(--hc-acc) 50%,transparent);background:color-mix(in srgb,var(--hc-acc) 8%,var(--hc-bg2))}
-
-/* ───────── 窄屏 ───────── */
-@media (max-width:1360px){
-  .nui-page .nui-cols{grid-template-columns:260px minmax(0,1fr) 340px}
-}
-@media (max-width:1180px){
-  .nui-page .nui-top{gap:10px}
-  .nui-page .nui-top-stats{gap:10px}
-  .nui-page .nui-tab-sub{display:none}
-}
-@media (max-width:1100px){
-  .nui-page .nui-cols{
-    grid-template-columns:minmax(0,1fr);
-    grid-template-areas:"hero" "frames" "engines" "console";
-  }
-}
-@media (max-width:840px){
-  .nui-page .nui-top{flex-wrap:wrap;row-gap:6px}
-  .nui-page .nui-top-sep{display:none}
-  .nui-page .nui-top-stats{order:3;width:100%;gap:8px 12px}
-  .nui-page .nui-tabs{flex-wrap:wrap;row-gap:6px}
-  .nui-page .nui-tab-list{flex-wrap:nowrap;overflow-x:auto;width:100%;scrollbar-width:none}
-  .nui-page .nui-tab-list::-webkit-scrollbar{display:none}
-  .nui-page .nui-tab{flex:none}
-  .nui-page .nui-nav-actions{margin-left:0;width:100%}
-  .nui-page .nui-nav-actions .nui-btn{flex:1;justify-content:center}
-  .nui-page .dnp-hero{grid-template-columns:1fr;gap:12px}
-  .nui-page .dnp-gauge{margin:0 auto}
-  .nui-page .dnp-slot-grid{grid-template-columns:repeat(auto-fill,minmax(min(340px,100%),1fr))}
-  .nui-page .nui-cmdbar{flex-wrap:wrap}
-  .nui-page .nui-cmd-hints{display:none}
-}
-@media (max-width:560px){
-  .nui-page .dnp-tele{grid-template-columns:1fr}
-  .nui-page .dnp-flow{flex-wrap:wrap}
-  .nui-page .nui-row{grid-template-columns:minmax(0,1fr)}
-  .nui-page .nui-row-ctl{justify-content:flex-start}
-}
-@media (prefers-reduced-motion:reduce){
-  .nui-page .nui-brand-mark::after,
-  .nui-page .nui-pill.is-ok .nui-dot::after,
-  .nui-page .nui-pill.is-warn .nui-dot,
-  .nui-page .dnp-stage-seg.active::after,
-  .nui-page .dnp-slot.is-busy::before,
-  .nui-page .dnp-flow.is-live .dnp-flow-link>i,
-  .nui-page .nui-card{animation:none}
+.hc-dot.is-ok{background:var(--hc-ok);color:var(--hc-ok)}
+.hc-dot.is-warn{background:var(--hc-warn);color:var(--hc-warn)}
+.hc-dot.is-err,.hc-dot.is-fail{background:var(--hc-err);color:var(--hc-err)}
+.hc-dot.is-info{background:var(--hc-accent);color:var(--hc-accent)}
+.hc-dot.is-live::after{
+  content:"";position:absolute;inset:-3px;border-radius:1px;
+  border:1.5px solid currentColor;
+  animation:hc-ping 1.8s ease-out infinite;
 }
 
-/* ══════════════════════════════════════════════════════════════════════
-   1.9.116 · 向演示版（hearthcore-console）观感对齐 —— 纯皮肤，不动结构
+.hc-stage-rail{display:inline-flex;align-items:center;gap:4px}
+.hc-stage-seg{width:20px;height:5px;border-radius:1px;background:color-mix(in srgb,var(--hc-ink-3) 28%,transparent);transition:background-color .25s ease,width .25s ease}
+.hc-stage-seg.is-done{background:var(--hc-ok)}
+.hc-stage-seg.is-active{width:28px;background:var(--hc-hazard);animation:hc-breathe 1.5s ease-in-out infinite}
 
-   只做四件事：页面底终端网格、卡片头分节方块、框架列表按框架上色并把空方块
-   画成芯片、槽位卡左侧状态色条。结构、DOM、data-testid 一律不动。
-
-   纪律不变：颜色全部派生自宿主 --dsw-* token（经 --hc-* 中转），
-   不用 !important，不接管宿主深浅色 —— 深浅色仍由宿主 ui-theme 决定（默认随系统）。
-   ══════════════════════════════════════════════════════════════════════ */
-
-.nui-page{
-  --hc-grid:color-mix(in srgb,var(--hc-line) 42%,transparent);
-  --hc-glow-acc:color-mix(in srgb,var(--hc-acc) 45%,transparent);
-}
-
-/* 页面底：极淡的终端网格。只在卡片之间的缝隙露出来，卡片本身不透明所以看不见。 */
-.nui-page{
-  background-color:var(--hc-bg0);
-  background-image:
-    linear-gradient(var(--hc-grid) 1px,transparent 1px),
-    linear-gradient(90deg,var(--hc-grid) 1px,transparent 1px);
-  background-size:28px 28px;
-  background-position:-1px -1px;
-}
-
-/* 卡片头：左侧一枚发光小方块，卡片之间靠它分节（终端里常见的段落标记）。 */
-.nui-page .nui-card-head::before{
-  content:"";width:5px;height:5px;border-radius:1px;flex:none;
-  background:var(--hc-acc);box-shadow:0 0 8px var(--hc-glow-acc);
-}
-
-/* 框架列表：每个框架一个色相。按 data-testid 命中，不改 DOM。 */
-.nui-page .dnp-mode[data-testid="dnp-mode-flm"]{--c:var(--hc-violet)}
-.nui-page .dnp-mode[data-testid="dnp-mode-llamacpp-cuda"]{--c:var(--hc-acc)}
-.nui-page .dnp-mode[data-testid="dnp-mode-llamacpp-vulkan"]{--c:var(--hc-amber)}
-.nui-page .dnp-mode[data-testid="dnp-mode-llamacpp-rocm"]{--c:var(--hc-red)}
-.nui-page .dnp-mode[data-testid="dnp-mode-strata"]{--c:var(--hc-cyan)}
-.nui-page .dnp-mode[data-testid="dnp-mode-amd-hybrid"]{--c:var(--hc-cyan)}
-
-/* 1.9.115 留的图标位是个空方块；这里画成芯片：外框 + 中心方核 + 柔光。 */
-.nui-page .dnp-mode::after{
-  border:1px solid color-mix(in srgb,var(--c) 38%,transparent);
-  background:
-    linear-gradient(var(--c),var(--c)) center/7px 7px no-repeat,
-    color-mix(in srgb,var(--c) 14%,transparent);
-  box-shadow:0 0 12px -6px var(--c);
-}
-.nui-page .dnp-mode[data-selected="true"]{
-  border-color:color-mix(in srgb,var(--c) 60%,transparent);
-  background:color-mix(in srgb,var(--c) 9%,var(--hc-bg2));
-}
-.nui-page .dnp-mode[data-selected="true"]::before{background:var(--c);box-shadow:0 0 10px var(--c)}
-
-/* 槽位卡：左侧状态色条。空闲是一条暗线，忙碌时转成数据蓝。 */
-.nui-page .dnp-slot::after{
-  content:"";position:absolute;left:0;top:9px;bottom:9px;width:2px;border-radius:2px;
-  background:color-mix(in srgb,var(--hc-line2) 90%,transparent);
-}
-.nui-page .dnp-slot.is-busy::after{background:var(--hc-cyan)}
-
-/* 遥测瓦片：数字再大一号，单位继续弱化 —— 一眼能读到量级。 */
-.nui-page .dnp-tile-val{font-size:22px;line-height:26px}
-.nui-page .dnp-tile-unit{font-size:10.5px}
-
-@media (prefers-reduced-motion:reduce){
-  .nui-page .nui-card-head::before{box-shadow:none}
-}
-
-/* ══════════════════════════════════════════════════════════════════════
-   1.9.117 · 宽屏整屏矩形：三栏等高铺满，每栏自己滚
-
-   问题（用户反馈）：右下角空出一大块很难看。
-   实测（1416x908 视口）：左栏 1122px、中栏 478px、右栏 396px —— 差 700 多像素，
-   页面被撑到 scrollHeight 1431，右下角就是页面底色。
-
-   修法三层：
-     ① 四个区块收进三根 .nui-col（见 renderStart），列高各算各的 → 改成三根等高列；
-     ② 宽屏下视图区吃掉剩余高度，页面不再整体滚动，每根列自己 overflow-y:auto；
-     ③ 每根列的最后一张卡 flex:1 撑到列底 —— 栏内不留空白，整页就是一个完整矩形。
-        遥测卡的曲线额外吃掉卡片剩余高度，短数据时也不会显得空。
-
-   窄屏（<=1100px）退回单列 + 页面滚动，不套用上面任何一条。
-   ══════════════════════════════════════════════════════════════════════ */
-
-/* 区域分配：所有宽度都生效。DOM 顺序是 遥测 / 运行状态 / 引擎与硬件 + 推理框架，
-   视觉顺序是 左（推理框架 + 引擎与硬件）/ 中（运行状态）/ 右（实时遥测）。 */
-.nui-page .nui-cols[data-layout="start"]{
-  grid-template-columns:300px minmax(0,1fr) 380px;
-  grid-template-rows:minmax(0,1fr);
-  grid-template-areas:"left hero console";
-  align-items:stretch;
-}
-.nui-page .nui-cols[data-layout="start"] > .nui-col{
-  display:flex;flex-direction:column;gap:10px;min-width:0;min-height:0;
-}
-.nui-page .nui-cols[data-layout="start"] > .nui-col:nth-child(1){grid-area:console}
-.nui-page .nui-cols[data-layout="start"] > .nui-col:nth-child(2){grid-area:hero}
-.nui-page .nui-cols[data-layout="start"] > .nui-col:nth-child(3){grid-area:left}
-/* 左栏 DOM 是「引擎与硬件 → 推理框架」，视觉上要推理框架在上 */
-.nui-page .nui-cols[data-layout="start"] > .nui-col:nth-child(3) > .nui-sect:nth-child(1){order:2}
-.nui-page .nui-cols[data-layout="start"] > .nui-col:nth-child(3) > .nui-sect:nth-child(2){order:1}
-/* 列内首尾不留 .nui-sect 的 26px 外边距（原来第一个子元素恰好被 :first-child 免掉，
-   于是右栏比其它两栏高 26px，三栏顶边对不齐） */
-.nui-page .nui-cols[data-layout="start"] > .nui-col > .nui-sect{margin-top:0}
-
-@media (min-width:1101px){
-  /* 视图区吃掉剩余高度：页面不再整体滚动 */
-  .nui-page > .nui-views{flex:1 1 auto;min-height:0}
-  .nui-page .nui-view{flex:1 1 auto;min-height:0;overflow-y:auto}
-  .nui-page [data-testid="dnp-panel-start"]{overflow:hidden}
-  .nui-page [data-testid="dnp-panel-start"] > .nui-cols{flex:1 1 auto;min-height:0}
-
-  .nui-page .nui-cols[data-layout="start"] > .nui-col{overflow-y:auto;scrollbar-gutter:stable}
-  /* 列内滚动条跟面板配色走：宿主默认轨道在暗色下是一条亮带，很抢眼 */
-  .nui-page .nui-cols[data-layout="start"] > .nui-col{
-    scrollbar-width:thin;
-    scrollbar-color:var(--hc-line2) transparent;
-  }
-  .nui-page .nui-cols[data-layout="start"] > .nui-col::-webkit-scrollbar{width:8px}
-  .nui-page .nui-cols[data-layout="start"] > .nui-col::-webkit-scrollbar-track{background:transparent}
-  .nui-page .nui-cols[data-layout="start"] > .nui-col::-webkit-scrollbar-thumb{
-    background:var(--hc-line2);border-radius:4px;
-    border:2px solid transparent;background-clip:content-box;
-  }
-  .nui-page .nui-cols[data-layout="start"] > .nui-col::-webkit-scrollbar-thumb:hover{background-color:var(--hc-fg3)}
-
-  /* 每根列的最后一张卡撑到列底。flex-shrink:0 —— 内容比列高时绝不压缩，交给列滚动。 */
-  .nui-page .nui-cols[data-layout="start"] > .nui-col > .nui-sect:last-child{
-    flex:1 0 auto;min-height:0;display:flex;flex-direction:column;
-  }
-  .nui-page .nui-cols[data-layout="start"] > .nui-col > .nui-sect:last-child > .nui-card{
-    flex:1 1 auto;min-height:0;display:flex;flex-direction:column;
-  }
-  .nui-page .nui-cols[data-layout="start"] > .nui-col > .nui-sect:last-child > .nui-card > .nui-card-body{
-    flex:1 1 auto;min-height:0;display:flex;flex-direction:column;
-  }
-  /* 遥测卡的曲线吃掉卡片剩余高度 */
-  .nui-page [data-testid="dnp-console-card"] > .nui-card-body > .dnp-chart{
-    flex:1 1 auto;min-height:92px;height:auto;
-  }
-}
-
-@media (max-width:1360px){
-  .nui-page .nui-cols[data-layout="start"]{grid-template-columns:260px minmax(0,1fr) 340px}
-}
-@media (max-width:1100px){
-  .nui-page .nui-cols[data-layout="start"]{
-    grid-template-columns:minmax(0,1fr);
-    grid-template-rows:auto;
-    grid-template-areas:"hero" "left" "console";
-  }
-}
-
-/* ══════════════════════════════════════════════════════════════════════
-   1.9.118 · 模型槽位：两行信息层级，不再把五项信息压进一行
-
-   问题（用户截图）：五张槽位卡并排时每张只有约 200px。名字被压成
-   “WeM… / LFM…”，“translate”那张连模型名都看不见；常驻按钮用绝对定位
-   钉在右上角，而卡片右内边距只有 10px，按钮直接压在名字格上。
-
-   修法（只改 CSS，DOM 与 data-testid 一律不动）：
-     ① 网格最小列宽 244 → 340，间距 8 → 10；窄屏也用同一档，
-        不再退回 228（那会让窄窗口重新出现一排挤成一条的卡片）；
-     ② 第一行：状态点 + 用途标签 + 模型名 + 状态。名字吃满该行剩余宽，
-        长名字只在自己的格子里省略，不再被框架和按钮抢宽度；
-     ③ 第二行：端口 / pid / 共享 / 处理中 / 落卡 / 框架 + 常驻按钮。
-        常驻按钮退出绝对定位、跟随第二行贴右，不再和名字抢同一块空间；
-     ④ 撤掉 1.9.105 的 760px 容器查询：两行布局下端口/pid 有地方放，
-        不该因为卡片“略窄”就整块消失。
-   ══════════════════════════════════════════════════════════════════════ */
-.nui-page .dnp-slot-grid{
-  grid-template-columns:repeat(auto-fill,minmax(min(340px,100%),1fr));
-  gap:10px;
-}
-.nui-page .dnp-slot{
-  container-type:normal;
-  padding:10px 12px 10px 14px;
-  gap:7px 9px;
-  align-content:flex-start;
-  line-height:1.45;
-}
-/* 第一行：名字吃满，后续元素自然落到第二行 */
-.nui-page .dnp-slot-name{
-  flex:1 1 calc(100% - 24px);
-  max-width:none;
-  min-width:0;
-  gap:7px;
-}
-.nui-page .dnp-slot-role{
-  margin-right:0;
-  padding:1px 6px;
-  font-size:10.5px;
-  line-height:16px;
-}
-.nui-page .dnp-slot-name-text{
-  flex:0 1 auto;
+/* ── 提示横幅 ── */
+.hc-banner{
+  display:flex;align-items:flex-start;gap:11px;padding:11px 14px;border-radius:2px;
+  border:1px solid var(--hc-line-strong);border-left:3px solid var(--hc-accent);
+  background:var(--hc-surface);
   font-size:12.5px;
-  line-height:19px;
 }
-.nui-page .dnp-slot-state-inline{
-  font-size:10.5px;
-  line-height:19px;
+.hc-banner.is-err{border-color:color-mix(in srgb,var(--hc-err) 38%,transparent);border-left-color:var(--hc-err);background:color-mix(in srgb,var(--hc-err) 8%,var(--hc-surface))}
+.hc-banner.is-warn{border-color:color-mix(in srgb,var(--hc-warn) 38%,transparent);border-left-color:var(--hc-warn);background:color-mix(in srgb,var(--hc-warn) 8%,var(--hc-surface))}
+.hc-banner.is-ok{border-color:color-mix(in srgb,var(--hc-ok) 38%,transparent);border-left-color:var(--hc-ok);background:color-mix(in srgb,var(--hc-ok) 8%,var(--hc-surface))}
+.hc-banner-icon{margin-top:2px;flex:none}
+.hc-banner.is-err .hc-banner-icon{color:var(--hc-err)}
+.hc-banner.is-warn .hc-banner-icon{color:var(--hc-warn)}
+.hc-banner.is-ok .hc-banner-icon{color:var(--hc-ok)}
+.hc-banner.is-info .hc-banner-icon{color:var(--hc-accent)}
+.hc-banner-body{flex:1;min-width:0}
+.hc-banner-title{font-weight:700;color:var(--hc-ink)}
+.hc-banner-text{color:var(--hc-ink-2);margin-top:2px;overflow-wrap:anywhere}
+.hc-banner-actions{display:flex;gap:6px;flex:none;flex-wrap:wrap}
+
+/* ── 战术拨片开关 ── */
+.hc-switch{position:relative;display:inline-flex;align-items:center;cursor:pointer;flex:none}
+.hc-switch input{position:absolute;opacity:0;inset:0;margin:0;cursor:pointer}
+.hc-switch-track{
+  width:38px;height:20px;border-radius:2px;padding:2px;
+  background:color-mix(in srgb,var(--hc-ink-3) 26%,var(--hc-inset));
+  border:1px solid var(--hc-line-strong);
+  transition:background-color .2s ease,border-color .2s ease;
+  display:flex;align-items:center;
 }
-/* 第二行：元数据与常驻按钮。按钮 margin-left:auto 贴右，不再绝对定位。 */
-.nui-page .dnp-slot > .nui-tag,
-.nui-page .dnp-slot-secondary,
-.nui-page .dnp-slot-frame,
-.nui-page .dnp-slot-pin{
-  order:2;
+.hc-switch-thumb{
+  width:14px;height:14px;border-radius:1px;
+  background:var(--dsw-alias-switch-thumb,var(--hc-inv));
+  border:1px solid color-mix(in srgb,var(--hc-ink) 18%,transparent);
+  transition:transform .2s var(--hc-ease);
 }
-.nui-page .dnp-slot-frame{
-  font-size:10px;
-  line-height:17px;
-  padding:0 6px;
+.hc-switch.is-on .hc-switch-track{background:var(--hc-hazard);border-color:var(--hc-hazard)}
+.hc-switch.is-on .hc-switch-thumb{transform:translateX(18px)}
+.hc-switch.is-disabled{opacity:.5;cursor:not-allowed}
+
+/* ── 概览首屏双栏工业指挥舱 ── */
+.hc-hero-grid{display:grid;grid-template-columns:minmax(0,1.65fr) minmax(270px,1fr);gap:14px;align-items:stretch}
+
+.hc-launchpad{
+  position:relative;overflow:hidden;border-radius:0;
+  padding:20px 22px;display:flex;flex-direction:column;justify-content:space-between;gap:14px;
+  border:1px solid var(--hc-line-strong);
+  background:linear-gradient(160deg,color-mix(in srgb,var(--hc-hazard) 5%,var(--hc-surface)) 0%,var(--hc-surface) 44%,color-mix(in srgb,var(--hc-elevated) 48%,var(--hc-surface)) 100%);
+  clip-path:polygon(0 0,calc(100% - 16px) 0,100% 16px,100% 100%,16px 100%,0 calc(100% - 16px));
+  transition:border-color .24s var(--hc-ease);
 }
-.nui-page .dnp-slot-secondary{
-  font-size:10px;
-  line-height:17px;
+.hc-launchpad.is-live{border-color:color-mix(in srgb,var(--hc-ok) 48%,var(--hc-line-strong))}
+.hc-launchpad.is-paused{border-color:color-mix(in srgb,var(--hc-warn) 52%,var(--hc-line-strong))}
+.hc-aurora{
+  position:absolute;left:0;right:0;top:0;height:4px;z-index:2;
+  background:repeating-linear-gradient(-45deg,var(--hc-hazard) 0 8px,color-mix(in srgb,var(--hc-hazard) 18%,transparent) 8px 16px);
+  background-size:48px 100%;
 }
-.nui-page .dnp-slot-pin{
-  position:static;
-  margin-left:auto;
-  flex:none;
+.hc-launchpad.is-live .hc-aurora{
+  background:repeating-linear-gradient(-45deg,var(--hc-ok) 0 8px,color-mix(in srgb,var(--hc-ok) 22%,transparent) 8px 16px);
+  background-size:48px 100%;
+  animation:hc-aurora 2.8s linear infinite;
+}
+.hc-activity{
+  position:absolute;left:0;right:0;top:0;height:4px;z-index:3;overflow:hidden;
+  background:var(--hc-inset);pointer-events:none;
+}
+.hc-activity>i{
+  display:block;width:34%;height:100%;border-radius:0;
+  background:linear-gradient(90deg,transparent,var(--hc-hazard),var(--hc-accent),transparent);
+  animation:hc-slide 1.2s cubic-bezier(.45,0,.55,1) infinite;
+}
+.hc-ambient{
+  position:absolute;right:-64px;top:-74px;width:280px;height:280px;border-radius:50%;pointer-events:none;
+  background:radial-gradient(closest-side,color-mix(in srgb,var(--hc-hazard) 10%,transparent),transparent 100%);
+  opacity:.6;
+}
+.hc-launchpad.is-live .hc-ambient{
+  background:radial-gradient(closest-side,color-mix(in srgb,var(--hc-ok) 15%,transparent),color-mix(in srgb,var(--hc-accent) 7%,transparent) 58%,transparent 100%);
+  animation:hc-ambient 4.8s ease-in-out infinite;
+}
+.hc-deck-head{
+  position:relative;z-index:1;
+  display:flex;align-items:flex-start;justify-content:space-between;gap:16px;flex-wrap:wrap;
+}
+.hc-deck-head-left{display:flex;flex-direction:column;gap:7px;min-width:0;flex:1 1 320px}
+.hc-launch-top{position:relative;z-index:1;display:flex;align-items:center;gap:10px;flex-wrap:wrap}
+.hc-launch-main{position:relative;z-index:1;display:flex;flex-direction:column;gap:4px}
+.hc-launch-title{margin:0;font-size:21px;font-weight:760;letter-spacing:-.015em;line-height:1.2}
+.hc-launch-desc{margin:0;font-size:12.5px;color:var(--hc-ink-2);max-width:640px}
+.hc-launch-actions{position:relative;z-index:1;display:flex;align-items:center;gap:8px;flex-wrap:wrap}
+.hc-deck-actions{align-self:center;justify-content:flex-end}
+.hc-launch-actions .hc-btn.is-primary{padding:8px 16px;font-size:12.5px}
+
+/* 融合指挥舱内嵌管线与实时遥测 Bento */
+.hc-deck-console{
+  position:relative;z-index:1;
+  display:flex;flex-direction:column;gap:12px;
+  padding-top:14px;
+  border-top:1px solid color-mix(in srgb,var(--hc-line-strong) 72%,transparent);
+}
+.hc-deck-flow-bar{
+  padding:11px 13px 12px;border-radius:2px;
+  border:1px solid var(--hc-line);
+  background:var(--hc-inset);
+}
+.hc-deck-flow-bar .dnp-flow{padding:0}
+.hc-deck-subhead{
+  display:flex;align-items:center;justify-content:space-between;gap:10px;flex-wrap:wrap;
+}
+.hc-deck-subhead-left{display:flex;align-items:center;gap:10px;flex-wrap:wrap;min-width:0}
+.hc-deck-subhead-left .dnp-gpu-strip{margin-bottom:0}
+.hc-deck-label{
+  display:inline-flex;align-items:center;gap:6px;
+  font-size:11px;font-weight:700;letter-spacing:.04em;color:var(--hc-hazard);
+  padding:2px 8px;border-radius:2px;
+  background:color-mix(in srgb,var(--hc-hazard) 11%,var(--hc-inset));
+  border:1px solid color-mix(in srgb,var(--hc-hazard) 38%,var(--hc-line));
+}
+.hc-deck-bento{
+  display:grid;
+  grid-template-columns:minmax(0,1.25fr) minmax(300px,1fr);
+  gap:12px;align-items:stretch;
+}
+.hc-deck-bento .dnp-tele{
+  grid-template-columns:repeat(auto-fit,minmax(122px,1fr));
+  align-content:stretch;
+}
+.hc-deck-chart{
+  display:flex;flex-direction:column;justify-content:flex-start;gap:10px;
+  padding:12px 13px;border-radius:2px;
+  border:1px solid var(--hc-line);
+  background:var(--hc-inset);
+  min-width:0;
+}
+.hc-deck-chart .dnp-chart-wrap{flex:1;min-height:156px}
+.hc-deck-chart .dnp-chart-stage{height:100%;min-height:156px}
+.hc-deck-chart .dnp-chart-empty{flex:1;display:grid;place-items:center;min-height:156px}
+.hc-chart-samples{margin-left:auto;font-variant-numeric:tabular-nums}
+@media (max-width:960px){
+  .hc-deck-bento{grid-template-columns:1fr}
+}
+
+/* 内联快捷引擎切换条 */
+.hc-engine-strip{
+  position:relative;z-index:1;
+  display:flex;align-items:center;gap:7px;flex-wrap:wrap;
+  padding-top:12px;border-top:1px solid color-mix(in srgb,var(--hc-line) 75%,transparent);
+}
+.hc-engine-strip-label{font-size:10.5px;font-weight:700;letter-spacing:.04em;color:var(--hc-ink-3);margin-right:2px}
+.hc-engine-pill{
+  display:inline-flex;align-items:center;gap:6px;
+  padding:4px 10px;border-radius:2px;
+  border:1px solid var(--hc-line);background:var(--hc-inset);
+  color:var(--hc-ink-2);font-size:11.5px;font-weight:600;cursor:pointer;
+  transition:border-color .16s ease,color .16s ease,background-color .16s ease;
+}
+.hc-engine-pill:hover:not(:disabled){
+  color:var(--hc-ink);border-color:color-mix(in srgb,var(--c,var(--hc-accent)) 60%,transparent);
+}
+.hc-engine-pill[data-active="true"]{
+  color:var(--hc-ink);font-weight:700;
+  border-color:color-mix(in srgb,var(--c,var(--hc-accent)) 70%,transparent);
+  border-left:3px solid var(--c,var(--hc-accent));
+  background:color-mix(in srgb,var(--c,var(--hc-accent)) 14%,var(--hc-surface));
+}
+.hc-engine-dot{width:6px;height:6px;border-radius:1px;background:var(--c,var(--hc-accent))}
+
+/* 框架色相（6 族独立识别色） */
+.dnp-mode[data-testid="dnp-mode-flm"],.hc-engine-pill[data-engine="flm"]{--c:var(--hc-warn)}
+.dnp-mode[data-testid="dnp-mode-llamacpp-cuda"],.hc-engine-pill[data-engine="llamacpp-cuda"]{--c:var(--hc-ok)}
+.dnp-mode[data-testid="dnp-mode-llamacpp-vulkan"],.hc-engine-pill[data-engine="llamacpp-vulkan"]{--c:var(--hc-accent)}
+.dnp-mode[data-testid="dnp-mode-llamacpp-rocm"],.hc-engine-pill[data-engine="llamacpp-rocm"]{--c:var(--hc-err)}
+.dnp-mode[data-testid="dnp-mode-strata"],.hc-engine-pill[data-engine^="strata"]{--c:var(--hc-done)}
+.dnp-mode[data-testid="dnp-mode-amd-hybrid"],.hc-engine-pill[data-engine="amd-hybrid"]{--c:var(--hc-warn)}
+
+/* 右侧：HeroHud 实时硬件仪表盘 */
+.hc-hud{
+  position:relative;overflow:hidden;border-radius:0;
+  padding:18px;display:flex;flex-direction:column;justify-content:space-between;gap:12px;
+  border:1px solid var(--hc-line-strong);
+  border-top:3px solid var(--hc-accent);
+  background:linear-gradient(170deg,color-mix(in srgb,var(--hc-elevated) 36%,var(--hc-surface)) 0%,var(--hc-surface) 100%);
+  clip-path:polygon(0 0,calc(100% - 12px) 0,100% 12px,100% 100%,12px 100%,0 calc(100% - 12px));
+}
+.hc-hud.is-live{border-top-color:var(--hc-ok);border-color:color-mix(in srgb,var(--hc-ok) 44%,var(--hc-line-strong))}
+.hc-hud-head{display:flex;align-items:center;justify-content:space-between}
+.hc-hud-title{font-size:11.5px;font-weight:700;color:var(--hc-ink-2);letter-spacing:.06em}
+.dnp-hud-gauge-wrap{display:grid;place-items:center;padding:2px 0}
+.dnp-gauge{position:relative;width:130px;height:130px;display:flex;align-items:center;justify-content:center}
+.dnp-gauge svg{width:100%;height:100%;overflow:visible}
+.dnp-gauge .orbit{fill:none;stroke:color-mix(in srgb,var(--hc-line-strong) 76%,transparent);stroke-width:1.2;stroke-dasharray:4 4;transform-origin:52px 52px;opacity:.75}
+.dnp-gauge.is-live .orbit{stroke:color-mix(in srgb,var(--hc-ok) 64%,transparent);animation:hc-orbit 18s linear infinite;opacity:.95}
+.dnp-gauge .track{fill:none;stroke:color-mix(in srgb,var(--hc-line-strong) 72%,transparent);stroke-width:7}
+.dnp-gauge .arc{fill:none;stroke:var(--hc-accent);stroke-width:7;stroke-linecap:butt;transform:rotate(-90deg);transform-origin:52px 52px;transition:stroke-dashoffset .55s var(--hc-ease),stroke .35s ease}
+.dnp-gauge[data-tone="ok"] .arc{stroke:var(--hc-ok)}
+.dnp-gauge[data-tone="warn"] .arc{stroke:var(--hc-warn)}
+.dnp-gauge[data-tone="fail"] .arc{stroke:var(--hc-err)}
+.dnp-gauge-center{position:absolute;inset:0;display:flex;flex-direction:column;align-items:center;justify-content:center;gap:2px}
+.dnp-gauge-num{font-size:30px;font-weight:760;line-height:1;letter-spacing:-.02em;font-variant-numeric:tabular-nums}
+.dnp-gauge-unit{font-size:10px;font-weight:700;letter-spacing:.12em;color:var(--hc-ink-3)}
+.dnp-hud-grid{display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:7px}
+.dnp-hud-cell{
+  display:flex;flex-direction:column;gap:2px;padding:8px 10px;border-radius:2px;
+  border:1px solid var(--hc-line);border-left:2px solid var(--hc-line-strong);
+  background:var(--hc-inset);
+}
+.dnp-hud-cell[data-tone="info"]{border-left-color:var(--hc-accent)}
+.dnp-hud-cell[data-tone="warn"]{border-left-color:var(--hc-warn)}
+.dnp-hud-cell[data-tone="fail"]{border-left-color:var(--hc-err)}
+.dnp-hud-cell-label{font-size:10.5px;color:var(--hc-ink-3);letter-spacing:.02em}
+.dnp-hud-cell-val{font-size:15px;font-weight:720;font-variant-numeric:tabular-nums;color:var(--hc-ink)}
+.dnp-hud-cell-val.is-empty{color:var(--hc-ink-3);font-weight:500}
+.dnp-hud-cell-unit{font-size:10.5px;color:var(--hc-ink-3);margin-left:2px;font-weight:500}
+
+/* ── 分区头部 ── */
+.hc-sect-head{
+  display:flex;align-items:center;justify-content:space-between;gap:12px;flex-wrap:wrap;
+  padding-bottom:6px;border-bottom:1px solid color-mix(in srgb,var(--hc-line) 72%,transparent);
+}
+.hc-sect-title-row{display:flex;align-items:center;gap:10px;flex-wrap:wrap}
+.hc-sect-title{margin:0;font-size:14.5px;font-weight:740;letter-spacing:.02em}
+.hc-sect-sub{font-size:11.5px;color:var(--hc-ink-3)}
+.hc-sect-actions{display:flex;align-items:center;gap:8px;flex-wrap:wrap}
+
+/* ── 统一交互式模型卡片网格 ── */
+.hc-model-grid{display:grid;grid-template-columns:repeat(auto-fill,minmax(350px,1fr));gap:12px}
+.hc-model-card{
+  position:relative;overflow:hidden;border-radius:0;
+  padding:15px 16px 12px;display:flex;flex-direction:column;gap:11px;
+  border:1px solid var(--hc-line-strong);
+  background:linear-gradient(168deg,color-mix(in srgb,var(--hc-elevated) 28%,var(--hc-surface)) 0%,var(--hc-surface) 100%);
+  clip-path:polygon(0 0,calc(100% - 12px) 0,100% 12px,100% 100%,0 100%);
+  animation:hc-card-in .24s var(--hc-ease) both;
+  transition:border-color .18s ease,background-color .18s ease;
+}
+.hc-model-card::before{
+  content:"";position:absolute;left:0;right:0;top:0;height:3px;
+  background:transparent;transition:background-color .18s ease;
+}
+.hc-model-card[data-state="ok"]::before{background:var(--hc-ok)}
+.hc-model-card[data-state="warn"]::before{background:var(--hc-warn)}
+.hc-model-card[data-state="err"]::before{background:var(--hc-err)}
+.hc-model-card[data-busy="1"]::before{background:repeating-linear-gradient(-45deg,var(--hc-hazard) 0 6px,var(--hc-accent) 6px 12px)}
+.hc-model-card.is-pinned{
+  border-color:color-mix(in srgb,var(--hc-hazard) 48%,var(--hc-line-strong));
+  border-left:3px solid var(--hc-hazard);
+  background:linear-gradient(168deg,color-mix(in srgb,var(--hc-hazard) 6%,var(--hc-surface)) 0%,var(--hc-surface) 100%);
+}
+.hc-model-card:hover{
+  border-color:color-mix(in srgb,var(--hc-hazard) 58%,var(--hc-line-strong));
+}
+.hc-model-card.is-busy::after{
+  content:"";position:absolute;inset:0;width:42%;pointer-events:none;
+  background:linear-gradient(90deg,transparent,color-mix(in srgb,var(--hc-hazard) 10%,transparent),transparent);
+  animation:hc-shimmer 1.8s linear infinite;
+}
+.hc-mc-head{display:flex;align-items:center;justify-content:space-between;gap:8px;min-width:0}
+.hc-mc-badges{display:flex;align-items:center;gap:6px;flex-wrap:wrap;min-width:0}
+.hc-mc-head-right{display:flex;align-items:center;gap:6px;flex:none}
+.hc-role-badge{
+  display:inline-flex;align-items:center;gap:4px;padding:2px 7px;border-radius:2px;
+  font-size:10.5px;font-weight:700;letter-spacing:.03em;
+  color:var(--hc-accent);background:color-mix(in srgb,var(--hc-accent) 12%,transparent);
+  border:1px solid color-mix(in srgb,var(--hc-accent) 36%,transparent);
+}
+.hc-model-card[data-role="vision"] .hc-role-badge{color:var(--hc-done);background:color-mix(in srgb,var(--hc-done) 13%,transparent);border-color:color-mix(in srgb,var(--hc-done) 36%,transparent)}
+.hc-model-card[data-role="translate"] .hc-role-badge{color:var(--hc-ok);background:color-mix(in srgb,var(--hc-ok) 12%,transparent);border-color:color-mix(in srgb,var(--hc-ok) 36%,transparent)}
+.hc-model-card[data-role="memory"] .hc-role-badge{color:var(--hc-warn);background:color-mix(in srgb,var(--hc-warn) 12%,transparent);border-color:color-mix(in srgb,var(--hc-warn) 36%,transparent)}
+.hc-model-card[data-role="tts"] .hc-role-badge{color:var(--hc-accent);background:color-mix(in srgb,var(--hc-accent) 12%,transparent);border-color:color-mix(in srgb,var(--hc-accent) 36%,transparent)}
+.hc-alias-chip{
+  font-family:var(--ds-font-family-code,ui-monospace,Consolas,monospace);
+  font-size:11px;color:var(--hc-ink-2);padding:1px 6px;border-radius:2px;
+  background:var(--hc-inset);
+  border:1px solid var(--hc-line);
+  max-width:130px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;
+}
+.hc-mc-state-pill{
+  font-size:10.5px;font-weight:660;padding:2px 7px;border-radius:2px;white-space:nowrap;
+  color:var(--hc-ink-3);background:var(--hc-inset);
+  border:1px solid var(--hc-line);
+}
+.hc-mc-state-pill.is-ok{color:var(--hc-ok);background:color-mix(in srgb,var(--hc-ok) 12%,transparent);border-color:color-mix(in srgb,var(--hc-ok) 38%,transparent)}
+.hc-mc-state-pill.is-info{color:var(--hc-accent);background:color-mix(in srgb,var(--hc-accent) 12%,transparent);border-color:color-mix(in srgb,var(--hc-accent) 38%,transparent)}
+.hc-mc-state-pill.is-warn{color:var(--hc-warn);background:color-mix(in srgb,var(--hc-warn) 12%,transparent);border-color:color-mix(in srgb,var(--hc-warn) 38%,transparent)}
+
+.hc-mc-title-block{display:flex;flex-direction:column;gap:6px;min-width:0}
+.hc-mc-name{
+  font-size:15px;font-weight:740;letter-spacing:-.01em;color:var(--hc-ink);line-height:1.3;
+  overflow:hidden;text-overflow:ellipsis;white-space:nowrap;
+}
+.hc-mc-spec-bar{
+  display:inline-flex;align-items:center;flex-wrap:wrap;gap:0;align-self:flex-start;
+  padding:3px 9px;border-radius:2px;
+  background:var(--hc-inset);
+  border:1px solid var(--hc-line);
+  font-family:var(--ds-font-family-code,ui-monospace,Consolas,monospace);
+  font-size:11px;color:var(--hc-ink-2);font-variant-numeric:tabular-nums;
+}
+.hc-mc-spec-item{display:inline-flex;align-items:center}
+.hc-mc-spec-item.is-strong{font-weight:700;color:var(--hc-ink)}
+.hc-mc-spec-item.is-warn{color:var(--hc-warn);font-weight:650}
+.hc-mc-spec-item + .hc-mc-spec-item::before{
+  content:"";display:inline-block;width:1px;height:10px;margin:0 8px;
+  background:var(--hc-line-strong);
+}
+
+.hc-mc-tasks{display:flex;align-items:center;gap:5px;flex-wrap:wrap}
+.hc-cap-chip{
+  font-size:11px;font-weight:580;color:var(--hc-ink-2);
+  padding:2px 7px;border-radius:2px;
+  background:var(--hc-inset);
+  border:1px solid var(--hc-line);
+}
+.hc-cap-chip.is-more{color:var(--hc-ink-3);font-variant-numeric:tabular-nums}
+
+.hc-mc-err{
+  display:flex;align-items:center;justify-content:space-between;gap:8px;
+  padding:6px 9px;border-radius:2px;font-size:11.5px;
+  color:var(--hc-err);
+  background:color-mix(in srgb,var(--hc-err) 10%,transparent);
+  border:1px solid color-mix(in srgb,var(--hc-err) 34%,transparent);
+  border-left:3px solid var(--hc-err);
+}
+.hc-mc-err-text{min-width:0;overflow-wrap:anywhere}
+
+.hc-mc-foot{
+  display:flex;align-items:center;justify-content:space-between;gap:4px;flex-wrap:nowrap;
+  padding-top:9px;margin-top:auto;
+  border-top:1px solid var(--hc-line);
+  overflow-x:auto;scrollbar-width:none;
+}
+.hc-mc-foot::-webkit-scrollbar{display:none}
+.hc-mc-actions{display:flex;align-items:center;gap:2px;flex-wrap:nowrap;flex:none}
+.hc-mc-life{
+  display:inline-flex;align-items:center;gap:2px;flex:none;margin-left:auto;
+  padding-left:6px;
+  border-left:1px solid var(--hc-line);
+}
+.hc-mc-foot .hc-btn.is-sm{padding:3px 6px;font-size:11px;gap:3px;border-radius:2px}
+.hc-mc-foot .hc-btn.is-sm svg{width:11px;height:11px}
+.hc-mc-spacer{flex:1}
+.hc-eq{display:inline-flex;align-items:flex-end;gap:2px;height:12px;margin-left:2px}
+.hc-eq i{width:2.5px;height:100%;border-radius:0;background:var(--hc-hazard);transform-origin:bottom;animation:hc-eq .9s ease-in-out infinite}
+.hc-eq i:nth-child(2){animation-delay:.22s}
+.hc-eq i:nth-child(3){animation-delay:.44s}
+
+.hc-pin-btn{
+  display:inline-flex;align-items:center;gap:4px;padding:2px 7px;border-radius:2px;
+  font-size:10.5px;font-weight:680;cursor:pointer;white-space:nowrap;flex:none;
+  border:1px solid var(--hc-line-strong);background:var(--hc-inset);color:var(--hc-ink-3);
+  transition:all .16s ease;
+}
+.hc-pin-btn:hover:not(:disabled){color:var(--hc-ink);border-color:color-mix(in srgb,var(--hc-hazard) 55%,transparent)}
+.hc-pin-btn[aria-pressed="true"]{
+  color:var(--hc-hazard);border-color:color-mix(in srgb,var(--hc-hazard) 55%,transparent);
+  background:color-mix(in srgb,var(--hc-hazard) 14%,transparent);
+}
+
+/* ═══════════════════ 通用卡片与实时遥测控制台 ═══════════════════ */
+.hc-card{
+  border-radius:0;
+  border:1px solid var(--hc-line-strong);
+  background:var(--hc-surface);
+  overflow:hidden;
+}
+.hc-card-head{
+  display:flex;align-items:center;justify-content:space-between;gap:12px;flex-wrap:wrap;
+  padding:12px 16px;
+  border-bottom:1px solid var(--hc-line-strong);
+  border-left:3px solid var(--hc-hazard);
+  background:linear-gradient(90deg,color-mix(in srgb,var(--hc-hazard) 6%,var(--hc-elevated)),var(--hc-surface));
+}
+.hc-card-title{display:inline-flex;align-items:center;gap:8px;font-size:13.5px;font-weight:740;letter-spacing:.02em;color:var(--hc-ink)}
+.hc-card-side{font-size:11.5px;color:var(--hc-ink-3);display:flex;align-items:center;gap:8px;flex-wrap:wrap}
+.hc-card-body{padding:15px 16px;display:flex;flex-direction:column;gap:14px}
+
+.dnp-tele{display:grid;grid-template-columns:repeat(auto-fit,minmax(150px,1fr));gap:9px}
+.dnp-tile{
+  display:flex;flex-direction:column;gap:4px;padding:11px 12px;border-radius:2px;
+  border:1px solid var(--hc-line);border-left:2px solid var(--hc-line-strong);
+  background:var(--hc-inset);
+  min-width:0;overflow:hidden;transition:border-color .16s ease;
+}
+.dnp-tile:hover{border-color:color-mix(in srgb,var(--hc-accent) 44%,var(--hc-line-strong))}
+.dnp-tile-head{display:flex;align-items:center;justify-content:space-between;gap:6px}
+.dnp-tile-label{font-size:10.5px;color:var(--hc-ink-3);font-weight:620;letter-spacing:.02em}
+.dnp-tile-pip{width:7px;height:7px;border-radius:1px;background:var(--hc-line-strong)}
+.dnp-tile-pip[data-tone="ok"]{background:var(--dsw-alias-state-success-primary)}
+.dnp-tile-pip[data-tone="info"]{background:var(--dsw-alias-state-business-primary)}
+.dnp-tile-pip[data-tone="warn"]{background:var(--dsw-alias-state-warn-primary)}
+.dnp-tile-pip[data-tone="fail"]{background:var(--dsw-alias-state-error-primary)}
+.dnp-tile-top{display:flex;align-items:baseline;gap:3px}
+.dnp-tile-val{font-size:21px;font-weight:760;line-height:1.15;font-variant-numeric:tabular-nums;color:var(--hc-ink)}
+.dnp-tile-val.is-empty{color:var(--hc-ink-3);font-weight:500}
+.dnp-tile-unit{font-size:11px;color:var(--hc-ink-3)}
+.dnp-tile-note{font-size:10.5px;color:var(--hc-ink-3);overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+.dnp-spark{width:100%;height:22px;display:block;margin-top:2px}
+.dnp-spark-line{fill:none;stroke:var(--dsw-alias-state-business-primary);stroke-width:1.6;stroke-linecap:butt;stroke-linejoin:round}
+.dnp-spark-line[data-tone=""]{stroke:var(--hc-line-strong)}
+.dnp-spark-line[data-tone="ok"]{stroke:var(--dsw-alias-state-success-primary)}
+.dnp-spark-line[data-tone="warn"]{stroke:var(--dsw-alias-state-warn-primary)}
+.dnp-spark-line[data-tone="fail"]{stroke:var(--dsw-alias-state-error-primary)}
+.dnp-spark-area{fill:color-mix(in srgb,var(--dsw-alias-state-business-primary) 16%,transparent);stroke:none}
+.dnp-spark-area[data-tone=""]{fill:transparent}
+.dnp-spark-area[data-tone="ok"]{fill:color-mix(in srgb,var(--dsw-alias-state-success-primary) 16%,transparent)}
+.dnp-spark-area[data-tone="warn"]{fill:color-mix(in srgb,var(--dsw-alias-state-warn-primary) 18%,transparent)}
+.dnp-spark-area[data-tone="fail"]{fill:color-mix(in srgb,var(--dsw-alias-state-error-primary) 18%,transparent)}
+.dnp-spark-dot{fill:var(--dsw-alias-state-business-primary)}
+.dnp-spark-dot[data-tone="ok"]{fill:var(--dsw-alias-state-success-primary)}
+.dnp-spark-dot[data-tone="warn"]{fill:var(--dsw-alias-state-warn-primary)}
+.dnp-spark-dot[data-tone="fail"]{fill:var(--dsw-alias-state-error-primary)}
+
+.dnp-flow-wrap{display:flex;flex-direction:column;gap:9px;min-width:0}
+.dnp-flow-bar{display:flex;align-items:center;justify-content:space-between;gap:10px;flex-wrap:wrap;min-width:0}
+.dnp-flow-bar-left{display:flex;align-items:center;gap:8px;min-width:0;flex-wrap:wrap}
+.dnp-flow-title{font-size:11px;font-weight:720;letter-spacing:.05em;color:var(--hc-ink-3);white-space:nowrap}
+.dnp-flow-verdict{
+  display:inline-flex;align-items:center;gap:6px;padding:2px 8px;border-radius:2px;
+  font-size:11px;font-weight:640;line-height:1.4;min-width:0;max-width:100%;
+  border:1px solid var(--hc-line-strong);background:var(--hc-surface);color:var(--hc-ink-2);
+}
+.dnp-flow-verdict-dot{width:6px;height:6px;border-radius:1px;flex:none;background:var(--hc-line-strong)}
+.dnp-flow-verdict.is-ready{
+  border-color:color-mix(in srgb,var(--dsw-alias-state-success-primary) 36%,var(--hc-line));
+  background:color-mix(in srgb,var(--dsw-alias-state-success-primary) 8%,var(--hc-surface));
+  color:var(--hc-ink-2);
+}
+.dnp-flow-verdict.is-ready .dnp-flow-verdict-dot{background:var(--dsw-alias-state-success-primary)}
+.dnp-flow-verdict.is-live{
+  border-color:color-mix(in srgb,var(--dsw-alias-state-success-primary) 50%,var(--hc-line));
+  background:color-mix(in srgb,var(--dsw-alias-state-success-primary) 12%,var(--hc-surface));
+  color:var(--dsw-alias-state-success-primary);
+}
+.dnp-flow-verdict.is-live .dnp-flow-verdict-dot{
+  background:var(--dsw-alias-state-success-primary);
+  animation:hc-breathe 2s ease-in-out infinite;
+}
+.dnp-flow-verdict.is-warn{
+  border-color:color-mix(in srgb,var(--dsw-alias-state-warn-primary) 50%,var(--hc-line));
+  background:color-mix(in srgb,var(--dsw-alias-state-warn-primary) 12%,var(--hc-surface));
+  color:var(--dsw-alias-state-warn-primary);
+}
+.dnp-flow-verdict.is-warn .dnp-flow-verdict-dot{background:var(--dsw-alias-state-warn-primary)}
+.dnp-flow-verdict.is-fail{
+  border-color:color-mix(in srgb,var(--dsw-alias-state-error-primary) 56%,var(--hc-line));
+  background:color-mix(in srgb,var(--dsw-alias-state-error-primary) 13%,var(--hc-surface));
+  color:var(--dsw-alias-state-error-primary);
+}
+.dnp-flow-verdict.is-fail .dnp-flow-verdict-dot{
+  background:var(--dsw-alias-state-error-primary);
+  animation:hc-breathe 1.3s ease-in-out infinite;
+}
+.dnp-flow-legend{font-size:10.5px;color:var(--hc-ink-3);letter-spacing:.02em;white-space:nowrap}
+.dnp-flow-action{
+  display:inline-flex;align-items:center;gap:3px;padding:2px 8px;border-radius:2px;
+  border:1px solid color-mix(in srgb,var(--hc-accent) 44%,var(--hc-line));
+  background:color-mix(in srgb,var(--hc-accent) 10%,var(--hc-surface));
+  color:var(--hc-ink);font-size:11px;font-weight:640;cursor:pointer;
+  transition:background-color .16s ease,border-color .16s ease;
+}
+.dnp-flow-action:hover{
+  background:color-mix(in srgb,var(--hc-accent) 18%,var(--hc-surface));
+  border-color:var(--hc-accent);
+}
+.dnp-flow{display:flex;align-items:stretch;gap:0;padding:4px 0 0;min-width:0}
+.dnp-flow-node{
+  position:relative;overflow:hidden;text-align:left;font-family:inherit;
+  display:flex;flex-direction:column;justify-content:space-between;gap:7px;
+  padding:9px 11px;border-radius:2px;
+  border:1px solid var(--hc-line-strong);
+  background:var(--hc-surface);
+  min-width:0;flex:1 1 0;
+  transition:border-color .16s ease,background-color .16s ease;
+}
+.dnp-flow-node::before{
+  content:"";position:absolute;top:0;left:0;right:0;height:2px;opacity:0;
+  background:var(--hc-line-strong);
+  transition:opacity .16s ease;
+}
+.dnp-flow-node.is-clickable{cursor:pointer}
+.dnp-flow-node.is-clickable:hover{border-color:var(--hc-hazard)}
+.dnp-flow-node.is-ready{
+  border-color:color-mix(in srgb,var(--dsw-alias-state-success-primary) 34%,var(--hc-line));
+  background:color-mix(in srgb,var(--dsw-alias-state-success-primary) 5%,var(--hc-surface));
+}
+.dnp-flow-node.is-live,.dnp-flow-node.is-on{
+  border-color:color-mix(in srgb,var(--dsw-alias-state-success-primary) 54%,var(--hc-line));
+  background:color-mix(in srgb,var(--dsw-alias-state-success-primary) 10%,var(--hc-surface));
+}
+.dnp-flow-node.is-live::before,.dnp-flow-node.is-on::before{
+  opacity:1;
+  background:var(--dsw-alias-state-success-primary);
+}
+.dnp-flow-node.is-warn{
+  border-color:color-mix(in srgb,var(--dsw-alias-state-warn-primary) 54%,var(--hc-line));
+  background:color-mix(in srgb,var(--dsw-alias-state-warn-primary) 10%,var(--hc-surface));
+}
+.dnp-flow-node.is-warn::before{
+  opacity:1;
+  background:var(--dsw-alias-state-warn-primary);
+}
+.dnp-flow-node.is-fail{
+  border-color:color-mix(in srgb,var(--dsw-alias-state-error-primary) 58%,var(--hc-line));
+  background:color-mix(in srgb,var(--dsw-alias-state-error-primary) 12%,var(--hc-surface));
+}
+.dnp-flow-node.is-fail::before{
+  opacity:1;
+  background:var(--dsw-alias-state-error-primary);
+}
+.dnp-flow-top{display:flex;align-items:center;justify-content:space-between;gap:6px;min-width:0}
+.dnp-flow-layer{display:inline-flex;align-items:center;gap:5px;min-width:0}
+.dnp-flow-ico{
+  display:inline-flex;align-items:center;justify-content:center;
+  width:20px;height:20px;border-radius:2px;flex:none;
+  border:1px solid var(--hc-line-strong);background:var(--hc-inset);color:var(--hc-ink-2);
+}
+.dnp-flow-node.is-ready .dnp-flow-ico{
+  color:var(--dsw-alias-state-success-primary);
+  border-color:color-mix(in srgb,var(--dsw-alias-state-success-primary) 34%,var(--hc-line));
+  background:color-mix(in srgb,var(--dsw-alias-state-success-primary) 10%,var(--hc-inset));
+}
+.dnp-flow-node.is-live .dnp-flow-ico,.dnp-flow-node.is-on .dnp-flow-ico{
+  color:var(--dsw-alias-state-success-primary);
+  border-color:color-mix(in srgb,var(--dsw-alias-state-success-primary) 48%,var(--hc-line));
+  background:color-mix(in srgb,var(--dsw-alias-state-success-primary) 14%,var(--hc-inset));
+}
+.dnp-flow-node.is-warn .dnp-flow-ico{
+  color:var(--dsw-alias-state-warn-primary);
+  border-color:color-mix(in srgb,var(--dsw-alias-state-warn-primary) 48%,var(--hc-line));
+  background:color-mix(in srgb,var(--dsw-alias-state-warn-primary) 14%,var(--hc-inset));
+}
+.dnp-flow-node.is-fail .dnp-flow-ico{
+  color:var(--dsw-alias-state-error-primary);
+  border-color:color-mix(in srgb,var(--dsw-alias-state-error-primary) 54%,var(--hc-line));
+  background:color-mix(in srgb,var(--dsw-alias-state-error-primary) 16%,var(--hc-inset));
+}
+.dnp-flow-tag{font-size:10px;font-weight:720;letter-spacing:.04em;color:var(--hc-ink-3);white-space:nowrap}
+.dnp-flow-badge{
+  display:inline-flex;align-items:center;gap:4px;padding:1px 5px;border-radius:2px;
+  font-size:10px;font-weight:680;line-height:1.4;white-space:nowrap;flex:none;
+  border:1px solid var(--hc-line);background:var(--hc-inset);color:var(--hc-ink-3);
+}
+.dnp-flow-node.is-ready .dnp-flow-badge{
+  color:var(--dsw-alias-state-success-primary);
+  border-color:color-mix(in srgb,var(--dsw-alias-state-success-primary) 34%,var(--hc-line));
+  background:color-mix(in srgb,var(--dsw-alias-state-success-primary) 9%,var(--hc-inset));
+}
+.dnp-flow-node.is-live .dnp-flow-badge,.dnp-flow-node.is-on .dnp-flow-badge{
+  color:var(--dsw-alias-state-success-primary);
+  border-color:color-mix(in srgb,var(--dsw-alias-state-success-primary) 48%,var(--hc-line));
+  background:color-mix(in srgb,var(--dsw-alias-state-success-primary) 14%,var(--hc-inset));
+}
+.dnp-flow-node.is-warn .dnp-flow-badge{
+  color:var(--dsw-alias-state-warn-primary);
+  border-color:color-mix(in srgb,var(--dsw-alias-state-warn-primary) 48%,var(--hc-line));
+  background:color-mix(in srgb,var(--dsw-alias-state-warn-primary) 14%,var(--hc-inset));
+}
+.dnp-flow-node.is-fail .dnp-flow-badge{
+  color:var(--dsw-alias-state-error-primary);
+  border-color:color-mix(in srgb,var(--dsw-alias-state-error-primary) 54%,var(--hc-line));
+  background:color-mix(in srgb,var(--dsw-alias-state-error-primary) 16%,var(--hc-inset));
+}
+.dnp-flow-led{width:5.5px;height:5.5px;border-radius:1px;flex:none;background:var(--hc-line-strong)}
+.dnp-flow-node.is-ready .dnp-flow-led{background:var(--dsw-alias-state-success-primary)}
+.dnp-flow-node.is-live .dnp-flow-led,.dnp-flow-node.is-on .dnp-flow-led{
+  background:var(--dsw-alias-state-success-primary);
+  animation:hc-breathe 2.2s ease-in-out infinite;
+}
+.dnp-flow-node.is-warn .dnp-flow-led{background:var(--dsw-alias-state-warn-primary)}
+.dnp-flow-node.is-fail .dnp-flow-led{
+  background:var(--dsw-alias-state-error-primary);
+  animation:hc-breathe 1.3s ease-in-out infinite;
+}
+.dnp-flow-copy{display:flex;flex-direction:column;gap:2px;min-width:0}
+.dnp-flow-name{font-size:12.5px;font-weight:720;color:var(--hc-ink);white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+.dnp-flow-sub{font-size:10.5px;color:var(--hc-ink-3);white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+.dnp-flow-node.is-warn .dnp-flow-sub{color:color-mix(in srgb,var(--dsw-alias-state-warn-primary) 86%,var(--hc-ink-2))}
+.dnp-flow-node.is-fail .dnp-flow-sub{color:color-mix(in srgb,var(--dsw-alias-state-error-primary) 88%,var(--hc-ink-2))}
+.dnp-flow-link{
+  position:relative;display:flex;align-items:center;justify-content:center;
+  flex:0 0 24px;min-width:16px;padding:0 2px;
+}
+.dnp-flow-track{
+  position:relative;overflow:hidden;height:2px;width:100%;border-radius:0;
+  background:var(--hc-line-strong);
+}
+.dnp-flow-link.is-ready .dnp-flow-track{
+  background:color-mix(in srgb,var(--dsw-alias-state-success-primary) 36%,var(--hc-line));
+}
+.dnp-flow-link.is-live .dnp-flow-track{
+  background:color-mix(in srgb,var(--dsw-alias-state-success-primary) 50%,var(--hc-line));
+}
+.dnp-flow-link.is-warn .dnp-flow-track{
+  height:0;border-top:2px dashed color-mix(in srgb,var(--dsw-alias-state-warn-primary) 68%,transparent);background:transparent;
+}
+.dnp-flow-link.is-fail .dnp-flow-track{
+  height:0;border-top:2px dashed color-mix(in srgb,var(--dsw-alias-state-error-primary) 72%,transparent);background:transparent;
+}
+.dnp-flow-arrow{
+  position:absolute;right:1px;display:inline-flex;align-items:center;justify-content:center;
+  color:var(--hc-ink-3);
+}
+.dnp-flow-link.is-ready .dnp-flow-arrow,
+.dnp-flow-link.is-live .dnp-flow-arrow{color:var(--dsw-alias-state-success-primary)}
+.dnp-flow-link.is-warn .dnp-flow-arrow{color:var(--dsw-alias-state-warn-primary)}
+.dnp-flow-fault{
+  position:absolute;display:inline-flex;align-items:center;justify-content:center;
+  width:15px;height:15px;border-radius:2px;
+  background:var(--dsw-alias-state-error-primary);color:var(--hc-inv);
+  box-shadow:0 0 0 2px var(--hc-inset);
+}
+.dnp-flow-beam{display:none}
+.dnp-flow-link.is-live .dnp-flow-beam{
+  display:block;position:absolute;top:-1px;left:0;width:18px;height:4px;border-radius:0;
+  background:linear-gradient(90deg,transparent,var(--dsw-alias-state-success-primary),transparent);
+  animation:hc-beam 1.65s linear infinite;
+}
+.dnp-flow-link.is-live .dnp-flow-beam.is-delay{animation-delay:.82s}
+@media (max-width:740px){
+  .dnp-flow{display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:8px}
+  .dnp-flow-link{display:none}
+}
+
+.dnp-chart-head{display:flex;align-items:center;gap:16px;flex-wrap:wrap;font-size:11.5px;color:var(--hc-ink-3)}
+.dnp-chart-key{display:inline-flex;align-items:center;gap:6px;color:var(--hc-ink-2)}
+.dnp-chart-key i{width:10px;height:3px;border-radius:0;display:inline-block}
+.dnp-chart-key.is-util i{background:var(--dsw-alias-state-business-primary)}
+.dnp-chart-key.is-vram i{background:var(--dsw-alias-state-success-primary)}
+.dnp-chart-key b{color:var(--hc-ink);font-variant-numeric:tabular-nums}
+.dnp-chart-wrap{display:flex;align-items:stretch;gap:8px;min-width:0}
+.dnp-chart-yaxis{
+  display:flex;flex-direction:column;justify-content:space-between;padding:6px 0;
+  font-size:10px;color:var(--hc-ink-3);font-variant-numeric:tabular-nums;
+  text-align:right;min-width:30px;flex:0 0 auto;user-select:none;
+}
+.dnp-chart-stage{
+  position:relative;flex:1 1 auto;min-width:0;height:132px;border-radius:2px;overflow:hidden;
+  border:1px solid var(--hc-line);
+  background-color:color-mix(in srgb,var(--hc-surface) 72%,var(--hc-inset));
+  background-image:
+    linear-gradient(color-mix(in srgb,var(--hc-line) 32%,transparent) 1px,transparent 1px),
+    linear-gradient(90deg,color-mix(in srgb,var(--hc-line) 32%,transparent) 1px,transparent 1px);
+  background-size:24px 24px;
+}
+.dnp-chart{width:100%;height:100%;display:block}
+.dnp-chart-grid{stroke:color-mix(in srgb,var(--hc-line) 75%,transparent);stroke-width:1;stroke-dasharray:3 4}
+.dnp-chart-line{fill:none;stroke-width:2;stroke-linecap:butt;stroke-linejoin:round}
+.dnp-chart-line.is-util{stroke:var(--dsw-alias-state-business-primary)}
+.dnp-chart-line.is-vram{stroke:var(--dsw-alias-state-success-primary)}
+.dnp-grad-stop-util-top{stop-color:var(--dsw-alias-state-business-primary);stop-opacity:.26}
+.dnp-grad-stop-vram-top{stop-color:var(--dsw-alias-state-success-primary);stop-opacity:.2}
+.dnp-grad-stop-zero{stop-color:var(--dsw-alias-state-business-primary);stop-opacity:0}
+.dnp-chart-area.is-util{fill:url(#dnp-grad-util);stroke:none}
+.dnp-chart-area.is-vram{fill:url(#dnp-grad-vram);stroke:none}
+.dnp-chart-dot{
+  position:absolute;width:7px;height:7px;border-radius:1px;
+  transform:translate(-50%,-50%);pointer-events:none;
+}
+.dnp-chart-dot.is-util{background:var(--dsw-alias-state-business-primary);box-shadow:0 0 0 3px color-mix(in srgb,var(--dsw-alias-state-business-primary) 24%,transparent)}
+.dnp-chart-dot.is-vram{background:var(--dsw-alias-state-success-primary);box-shadow:0 0 0 3px color-mix(in srgb,var(--dsw-alias-state-success-primary) 24%,transparent)}
+.dnp-chart-dot::after{
+  content:"";position:absolute;inset:-4px;border-radius:1px;
+  border:1.5px solid currentColor;opacity:0;animation:hc-beacon 1.9s ease-out infinite;
+}
+.dnp-chart-dot.is-util::after{color:var(--dsw-alias-state-business-primary)}
+.dnp-chart-dot.is-vram::after{color:var(--dsw-alias-state-success-primary)}
+.dnp-gpu-strip{display:flex;gap:7px;flex-wrap:wrap;margin-bottom:10px}
+.dnp-gpu-chip{
+  display:inline-flex;align-items:center;gap:7px;padding:5px 10px;border-radius:2px;
+  border:1px solid var(--hc-line-strong);background:var(--hc-surface);color:var(--hc-ink-2);
+  font-size:11.5px;cursor:pointer;transition:border-color .16s ease,background .16s ease,color .16s ease;
+}
+.dnp-gpu-chip:hover{border-color:var(--hc-hazard);color:var(--hc-ink)}
+.dnp-gpu-chip.is-active{
+  border-color:var(--dsw-alias-state-business-primary);
+  background:color-mix(in srgb,var(--dsw-alias-state-business-primary) 12%,var(--hc-surface));
+  color:var(--hc-ink);
+}
+.dnp-gpu-chip-id{font-weight:700;font-size:10px;padding:1px 5px;border-radius:2px;background:color-mix(in srgb,var(--hc-line) 55%,transparent);color:var(--hc-ink)}
+.dnp-gpu-chip.is-active .dnp-gpu-chip-id{background:var(--dsw-alias-state-business-primary);color:var(--hc-inv)}
+.dnp-gpu-chip-name{font-weight:620;max-width:190px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+.dnp-gpu-chip-stat{font-variant-numeric:tabular-nums;color:var(--hc-ink-3)}
+.dnp-gpu-chip.is-active .dnp-gpu-chip-stat{color:var(--hc-ink-2)}
+.dnp-chart-empty{
+  padding:22px;text-align:center;border-radius:2px;font-size:12px;color:var(--hc-ink-3);
+  border:1px dashed var(--hc-line-strong);background:color-mix(in srgb,var(--hc-surface) 45%,transparent);
+}
+
+/* ── 模型库与运行时页 ── */
+.hc-subtabs{
+  display:inline-flex;align-items:center;gap:0;padding:0;border-radius:0;
+  border:1px solid var(--hc-line-strong);background:var(--hc-surface);align-self:flex-start;
+}
+.hc-subtab{
+  display:inline-flex;align-items:center;gap:6px;padding:7px 14px;border-radius:0;
+  border:0;border-right:1px solid var(--hc-line);
+  background:transparent;color:var(--hc-ink-2);
+  font-size:12.5px;font-weight:580;cursor:pointer;transition:all .16s ease;
+}
+.hc-subtab:last-child{border-right:0}
+.hc-subtab[aria-pressed="true"]{
+  color:var(--hc-ink);font-weight:700;background:var(--hc-elevated);
+  box-shadow:inset 0 -2px 0 var(--hc-hazard);
+}
+.hc-search-bar{
+  display:flex;align-items:center;gap:10px;padding:7px 10px 7px 14px;border-radius:2px;
+  border:1px solid var(--hc-line-strong);background:var(--hc-inset);
+  transition:border-color .16s ease;
+}
+.hc-search-bar:focus-within{border-color:var(--hc-hazard)}
+.hc-search-bar input{
+  flex:1;min-width:0;border:none;outline:none;background:transparent;
+  color:var(--hc-ink);font-size:13.5px;
+}
+.hc-chip-row{display:flex;align-items:center;gap:6px;flex-wrap:wrap}
+.hc-quick-chip{
+  padding:4px 10px;border-radius:2px;font-size:11.5px;cursor:pointer;
+  border:1px solid var(--hc-line-strong);background:var(--hc-inset);color:var(--hc-ink-2);
+  transition:all .15s ease;
+}
+.hc-quick-chip:hover{color:var(--hc-ink);border-color:color-mix(in srgb,var(--hc-hazard) 58%,transparent)}
+.hc-quick-chip.is-active,.hc-quick-chip[aria-pressed="true"]{
+  color:var(--hc-hazard);font-weight:700;
+  border-color:var(--hc-hazard);
+  background:color-mix(in srgb,var(--hc-hazard) 14%,var(--hc-inset));
+}
+.hc-list-grid{display:grid;grid-template-columns:repeat(auto-fill,minmax(290px,1fr));gap:11px}
+.hc-item-card{
+  display:flex;flex-direction:column;gap:8px;padding:13px 14px;border-radius:2px;
+  border:1px solid var(--hc-line-strong);background:var(--hc-inset);
+  transition:border-color .16s ease;
+}
+.hc-item-card:hover{border-color:color-mix(in srgb,var(--hc-hazard) 55%,var(--hc-line-strong))}
+.hc-item-title{font-size:13.5px;font-weight:700;color:var(--hc-ink);overflow-wrap:anywhere}
+.hc-item-sub{font-size:11.5px;color:var(--hc-ink-3);overflow-wrap:anywhere}
+.hc-item-foot{display:flex;align-items:center;gap:6px;flex-wrap:wrap;margin-top:auto;padding-top:6px}
+
+/* 分段式 LED 进度条 */
+.hc-progress{
+  position:relative;height:9px;width:100%;min-width:110px;border-radius:1px;
+  border:1px solid var(--hc-line);
+  background:var(--hc-elevated);overflow:hidden;
+}
+.hc-progress>i{
+  position:relative;display:block;height:100%;border-radius:0;
+  background:repeating-linear-gradient(90deg,var(--hc-accent) 0 8px,color-mix(in srgb,var(--hc-accent) 28%,transparent) 8px 10px);
+  transition:width .3s var(--hc-ease);overflow:hidden;
+}
+.hc-progress>i::after{
+  content:"";position:absolute;top:0;bottom:0;left:-45%;width:45%;
+  background:linear-gradient(90deg,transparent,color-mix(in srgb,var(--hc-inv) 34%,transparent),transparent);
+  animation:hc-shimmer 1.7s linear infinite;
+}
+.hc-progress.is-indet>i{width:38%;animation:hc-slide 1.2s cubic-bezier(.45,0,.55,1) infinite}
+.hc-progress.is-indet>i::after{display:none}
+
+/* ── 设置页：左侧结构导航 + 右侧画布 + 战术悬浮保存坞 ── */
+.hc-settings-layout{display:grid;grid-template-columns:210px minmax(0,1fr);gap:16px;align-items:start}
+.hc-settings-nav{
+  display:flex;flex-direction:column;gap:2px;padding:6px;border-radius:0;
+  border:1px solid var(--hc-line-strong);background:var(--hc-surface);position:sticky;top:14px;
+}
+.hc-snav-btn{
+  display:flex;align-items:center;gap:9px;padding:9px 12px;border-radius:2px;
+  border:1px solid transparent;border-left:3px solid transparent;
+  background:transparent;color:var(--hc-ink-2);
+  font-size:12.5px;font-weight:580;text-align:left;cursor:pointer;
+  transition:all .15s ease;
+}
+.hc-snav-btn:hover{color:var(--hc-ink);background:color-mix(in srgb,var(--hc-elevated) 55%,transparent)}
+.hc-snav-btn[aria-pressed="true"]{
+  color:var(--hc-ink);font-weight:720;background:var(--hc-elevated);
+  border-color:var(--hc-line);
+  border-left-color:var(--hc-hazard);
+}
+.hc-snav-btn[aria-pressed="true"] svg{color:var(--hc-hazard)}
+.hc-form-rows{display:flex;flex-direction:column;gap:2px}
+.hc-form-row{
+  display:flex;align-items:center;justify-content:space-between;gap:18px;flex-wrap:wrap;
+  padding:13px 0;border-bottom:1px solid color-mix(in srgb,var(--hc-line) 72%,transparent);
+}
+.hc-form-row:last-child{border-bottom:none;padding-bottom:2px}
+.hc-form-label{font-size:13px;font-weight:650;color:var(--hc-ink)}
+.hc-form-hint{font-size:11.5px;color:var(--hc-ink-3);margin-top:2px;max-width:480px}
+.hc-input,.hc-select{
+  width:100%;max-width:340px;padding:7px 11px;border-radius:2px;
+  border:1px solid var(--hc-line-strong);background:var(--hc-inset);color:var(--hc-ink);
+  font-size:12.5px;outline:none;transition:border-color .16s ease;
+}
+.hc-input:focus,.hc-select:focus{border-color:var(--hc-hazard)}
+.hc-input.is-mono{font-family:var(--ds-font-family-code,ui-monospace,Consolas,monospace)}
+
+.hc-save-dock{
+  position:fixed;left:50%;bottom:20px;transform:translateX(-50%);z-index:900;
+  display:flex;align-items:center;gap:14px;padding:10px 14px 10px 16px;border-radius:2px;
+  border:1px solid var(--hc-hazard);
+  border-left:4px solid var(--hc-hazard);
+  background:var(--hc-surface);
+  box-shadow:0 14px 36px color-mix(in srgb,var(--hc-ink) 26%,transparent);
+  animation:hc-dock-in .22s var(--hc-ease) both;
+}
+.hc-save-dock-label{display:inline-flex;align-items:center;gap:7px;font-size:12.5px;font-weight:680;color:var(--hc-ink);white-space:nowrap}
+
+/* ── 诊断 PRTS 终端日志台 ── */
+.hc-pre{
+  margin:0;padding:13px 15px;border-radius:2px;overflow:auto;max-height:360px;
+  font-family:var(--ds-font-family-code,ui-monospace,Consolas,monospace);font-size:11.5px;line-height:1.6;
+  border:1px solid var(--hc-line-strong);border-left:3px solid var(--hc-line-strong);
+  background:var(--hc-inset);color:var(--hc-ink-2);
+  white-space:pre-wrap;overflow-wrap:anywhere;
+}
+.hc-diag-stats{display:grid;grid-template-columns:repeat(auto-fit,minmax(160px,1fr));gap:10px}
+.hc-stat-box{
+  padding:13px 15px;border-radius:2px;
+  border:1px solid var(--hc-line-strong);border-top:3px solid var(--hc-accent);
+  background:var(--hc-inset);
+  display:flex;flex-direction:column;gap:4px;
+}
+.hc-stat-val{font-size:26px;font-weight:760;font-variant-numeric:tabular-nums;line-height:1.1}
+.hc-stat-label{font-size:11px;color:var(--hc-ink-3);letter-spacing:.02em}
+
+/* ── 折叠块 ── */
+.hc-fold{border-radius:0;border:1px solid var(--hc-line-strong);background:var(--hc-surface);overflow:hidden}
+.hc-fold>summary{
+  list-style:none;cursor:pointer;padding:11px 16px;
+  display:flex;align-items:center;justify-content:space-between;gap:10px;
+  font-size:12.5px;font-weight:650;color:var(--hc-ink-2);
+}
+.hc-fold>summary:hover{color:var(--hc-ink);background:color-mix(in srgb,var(--hc-elevated) 45%,transparent)}
+.hc-fold-body{padding:0 16px 14px;display:flex;flex-direction:column;gap:10px}
+
+/* ── 模态框（严格遵守 1.9.50 暗色安全契约：layer-2 底 / layer-1 普通行 / layer-3 高亮行） ── */
+.nui-page > .hc-modal-mask,
+.hc-modal-mask{
+  position:fixed;inset:0;width:100vw;height:100vh;max-width:none;margin:0;z-index:1000;padding:20px;
+  display:flex;align-items:center;justify-content:center;
+  background:var(--dsw-alias-bg-mask-1);
+  backdrop-filter:blur(4px);
+  animation:hc-mask-in .18s ease both;
+}
+.dnp-modal{
+  width:100%;max-width:520px;max-height:88vh;display:flex;flex-direction:column;
+  border-radius:0;overflow:hidden;
+  background:var(--dsw-alias-settings-card-fill);
+  border:1px solid var(--dsw-alias-border-l3);
+  border-top:3px solid var(--hc-hazard);
+  clip-path:polygon(0 0,calc(100% - 14px) 0,100% 14px,100% 100%,14px 100%,0 calc(100% - 14px));
+  box-shadow:0 24px 64px color-mix(in srgb,var(--hc-ink) 28%,transparent);
+  animation:hc-modal-in .2s var(--hc-ease) both;
+}
+.hc-modal-head{
+  display:flex;align-items:flex-start;justify-content:space-between;gap:12px;
+  padding:16px 20px 13px;border-bottom:1px solid var(--hc-line);
+}
+.hc-modal-title-wrap{display:flex;align-items:flex-start;gap:10px}
+.hc-modal-ico{
+  width:32px;height:32px;border-radius:2px;display:grid;place-items:center;flex:none;
+  color:var(--hc-hazard);background:color-mix(in srgb,var(--hc-hazard) 14%,transparent);
+  border:1px solid color-mix(in srgb,var(--hc-hazard) 40%,transparent);
+}
+.hc-modal-title{margin:0;font-size:15.5px;font-weight:740;color:var(--hc-ink)}
+.hc-modal-sub{margin:2px 0 0;font-size:12px;color:var(--hc-ink-3)}
+.hc-modal-x{
+  width:28px;height:28px;border-radius:2px;border:1px solid transparent;background:transparent;
+  color:var(--hc-ink-3);display:grid;place-items:center;cursor:pointer;
+}
+.hc-modal-x:hover{background:var(--hc-elevated);border-color:var(--hc-line);color:var(--hc-ink)}
+.hc-modal-body{padding:16px 20px;overflow:auto;display:flex;flex-direction:column;gap:12px}
+.dnp-modal-actions{
+  display:flex;align-items:center;justify-content:flex-end;gap:8px;flex-wrap:wrap;
+  padding:12px 20px;border-top:1px solid var(--hc-line);
+  background:color-mix(in srgb,var(--hc-inset) 50%,var(--hc-surface));
+}
+.dnp-modal-actions .nui-btn.secondary{background:var(--dsw-alias-bg-layer-1);border:1px solid var(--hc-line-strong)}
+.dnp-modal-line{
+  display:flex;align-items:center;justify-content:space-between;gap:10px;
+  padding:10px 13px;border-radius:2px;border:1px solid var(--hc-line);
+  background:var(--dsw-alias-bg-layer-1);font-size:13px;
+}
+.dnp-modal-line.is-to{background:var(--dsw-alias-bg-layer-3);border-color:color-mix(in srgb,var(--hc-accent) 44%,var(--hc-line))}
+.hc-slider-row{display:flex;flex-direction:column;gap:6px;padding:10px 12px;border-radius:2px;background:var(--hc-inset);border:1px solid var(--hc-line)}
+.hc-slider-top{display:flex;align-items:center;justify-content:space-between;gap:8px;font-size:12.5px}
+.hc-slider-val{font-family:var(--ds-font-family-code,ui-monospace,Consolas,monospace);font-weight:700;color:var(--hc-accent)}
+.hc-range{width:100%;accent-color:var(--hc-hazard);cursor:pointer}
+.hc-param-group{display:flex;flex-direction:column;gap:8px;padding-top:4px}
+.hc-param-group-head{display:flex;align-items:baseline;justify-content:space-between;gap:8px;flex-wrap:wrap;padding-bottom:4px;border-bottom:1px solid color-mix(in srgb,var(--hc-line) 70%,transparent)}
+.hc-param-group-title{font-size:12px;font-weight:740;color:var(--hc-ink);letter-spacing:.03em}
+.hc-param-group-desc{font-size:11px;color:var(--hc-ink-3)}
+.hc-param-grid{display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:8px}
+.hc-param-cell{display:flex;flex-direction:column;gap:5px;padding:9px 11px;border-radius:2px;background:var(--hc-inset);border:1px solid var(--hc-line);min-width:0}
+.hc-param-cell.is-wide{grid-column:1 / -1}
+.hc-param-cell-top{display:flex;align-items:center;justify-content:space-between;gap:6px}
+.hc-param-label{font-size:12px;font-weight:640;color:var(--hc-ink)}
+.hc-param-ctl{display:flex;align-items:center;gap:6px}
+.hc-param-clear{border:none;background:transparent;color:var(--hc-ink-3);cursor:pointer;padding:1px 5px;border-radius:2px;font-size:11px;line-height:1.2}
+.hc-param-clear:hover{background:var(--hc-elevated);color:var(--hc-ink)}
+.hc-param-hint{font-size:10.5px;line-height:1.35;color:var(--hc-ink-3)}
+.hc-autotune-bar{display:flex;flex-direction:column;gap:8px;padding:10px 12px;border-radius:2px;border:1px solid color-mix(in srgb,var(--hc-hazard) 38%,var(--hc-line));border-left:3px solid var(--hc-hazard);background:color-mix(in srgb,var(--hc-hazard) 7%,var(--hc-inset))}
+.hc-autotune-row{display:flex;align-items:center;justify-content:space-between;gap:10px;flex-wrap:wrap}
+.hc-autotune-log{font-family:var(--ds-font-family-code,ui-monospace,Consolas,monospace);font-size:11px;color:var(--hc-ink-2);overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+@media (max-width:560px){.hc-param-grid{grid-template-columns:1fr}}
+
+/* ── 任务能力勾选胶囊（严格遵守 1.9.76 暗色自绘契约） ── */
+.dnp-task-grid{display:flex;flex-wrap:wrap;gap:7px}
+.dnp-task-chip{
+  position:relative;display:inline-flex;align-items:center;gap:7px;
+  padding:6px 11px;border-radius:2px;cursor:pointer;font-size:12px;font-weight:580;
+  border:1px solid var(--hc-line-strong);
+  background:var(--dsw-alias-bg-layer-1);color:var(--hc-ink-2);
+  transition:all .15s ease;
+}
+.dnp-task-chip:hover{border-color:color-mix(in srgb,var(--hc-hazard) 58%,transparent);color:var(--hc-ink)}
+.dnp-task-chip.is-on{
+  color:var(--hc-ink);
+  border-color:var(--hc-accent);
+  background:color-mix(in srgb,var(--hc-accent) 12%,var(--dsw-alias-bg-layer-1));
+}
+.nui-page .dnp-task-chip input{position:absolute;opacity:0;inset:0;margin:0;cursor:pointer}
+.dnp-task-box{width:15px;height:15px;display:inline-flex;align-items:center;justify-content:center;color:var(--hc-ink-3)}
+.dnp-task-chip.is-on .dnp-task-box{color:var(--hc-accent)}
+
+/* ── 悬浮战术 Toast ── */
+.nui-page > .hc-toast,
+.hc-toast{
+  position:fixed;right:22px;bottom:22px;margin:0;z-index:1100;max-width:420px;
+  display:flex;align-items:flex-start;gap:10px;padding:12px 14px;border-radius:2px;
+  border:1px solid color-mix(in srgb,var(--hc-ok) 46%,var(--hc-line-strong));
+  border-left:4px solid var(--hc-ok);
+  background:var(--hc-surface);color:var(--hc-ink);
+  box-shadow:0 16px 40px color-mix(in srgb,var(--hc-ink) 24%,transparent);
+  animation:hc-toast-in .2s var(--hc-ease) both;
+}
+.hc-toast-ico{
+  width:22px;height:22px;border-radius:2px;flex:none;display:grid;place-items:center;
+  color:var(--hc-ok);background:color-mix(in srgb,var(--hc-ok) 15%,transparent);
+}
+.hc-toast-body{font-size:12.5px;line-height:1.45;overflow-wrap:anywhere;flex:1}
+.hc-toast-x{border:none;background:transparent;color:var(--hc-ink-3);cursor:pointer;padding:2px;display:grid;place-items:center}
+.hc-toast-x:hover{color:var(--hc-ink)}
+
+/* ── 空态与预设按钮网格 ── */
+.hc-empty{
+  padding:26px 20px;border-radius:2px;text-align:center;
+  border:1px dashed var(--hc-line-strong);background:color-mix(in srgb,var(--hc-inset) 45%,transparent);
+  color:var(--hc-ink-2);display:flex;flex-direction:column;align-items:center;gap:10px;
+}
+.hc-preset-grid{display:grid;grid-template-columns:repeat(auto-fill,minmax(90px,1fr));gap:8px}
+
+/* ── 响应式断点 ── */
+@media (max-width:900px){
+  .hc-hero-grid{grid-template-columns:1fr}
+  .hc-settings-layout{grid-template-columns:1fr}
+  .hc-settings-nav{position:static;flex-direction:row;flex-wrap:wrap}
+}
+
+/* ── 创作工坊 & 统一资源租约调度器（100% 宿主 --dsw-* token） ── */
+.hc-studio{display:flex;flex-direction:column;gap:14px}
+.hc-sched-meters{display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:10px}
+.hc-meter{display:flex;flex-direction:column;gap:6px;padding:10px 12px;border-radius:2px;border:1px solid var(--dsw-alias-border-l2,var(--hc-line));background:var(--hc-inset)}
+.hc-meter-top{display:flex;align-items:center;justify-content:space-between;gap:8px;font-size:12px}
+.hc-meter-label{color:var(--dsw-alias-label-secondary,var(--hc-ink-2));font-weight:600}
+.hc-meter-val{font-family:var(--ds-font-family-code,ui-monospace,Consolas,monospace);font-size:11.5px;color:var(--dsw-alias-label-primary,var(--hc-ink))}
+.hc-progress-fill{
+  display:block;height:100%;border-radius:0;
+  background:repeating-linear-gradient(90deg,var(--hc-accent) 0 8px,color-mix(in srgb,var(--hc-accent) 30%,transparent) 8px 10px);
+  transition:width .25s ease;
+}
+.hc-progress-fill.is-ram{
+  background:repeating-linear-gradient(90deg,var(--hc-ok) 0 8px,color-mix(in srgb,var(--hc-ok) 30%,transparent) 8px 10px);
+}
+.hc-sched-meta{display:flex;flex-wrap:wrap;gap:6px;margin-top:10px}
+.hc-alias-chip.is-live{border-color:var(--hc-accent);color:var(--hc-accent)}
+
+.hc-composer-box{
+  width:100%;min-height:82px;resize:vertical;padding:10px 12px;border-radius:2px;
+  border:1px solid var(--dsw-alias-border-l3,var(--hc-line-strong));
+  background:var(--hc-inset);color:var(--dsw-alias-label-primary,var(--hc-ink));
+  font:inherit;font-size:13px;line-height:1.55;box-sizing:border-box;outline:none;
+}
+.hc-composer-box:focus{border-color:var(--hc-hazard)}
+.hc-preset-chips{display:flex;flex-wrap:wrap;gap:6px;margin:10px 0}
+.hc-chip-btn{
+  appearance:none;border:1px solid var(--dsw-alias-border-l2,var(--hc-line-strong));
+  background:var(--hc-inset);color:var(--dsw-alias-label-secondary,var(--hc-ink-2));
+  border-radius:2px;padding:4px 10px;font-size:12px;cursor:pointer;
+  transition:border-color .15s,color .15s;
+}
+.hc-chip-btn:hover{border-color:var(--hc-hazard);color:var(--dsw-alias-label-primary,var(--hc-ink))}
+.hc-composer-bar{display:flex;align-items:center;justify-content:space-between;flex-wrap:wrap;gap:10px;margin-top:6px}
+.hc-composer-opts{display:flex;align-items:center;flex-wrap:wrap;gap:8px}
+.hc-seg{display:inline-flex;border:1px solid var(--dsw-alias-border-l3,var(--hc-line-strong));border-radius:2px;overflow:hidden}
+.hc-seg-btn{
+  appearance:none;display:inline-flex;align-items:center;gap:5px;border:0;
+  border-right:1px solid var(--hc-line);
+  background:transparent;color:var(--dsw-alias-label-secondary,var(--hc-ink-2));
+  padding:6px 11px;font-size:12px;cursor:pointer;
+}
+.hc-seg-btn:last-child{border-right:0}
+.hc-seg-btn.is-active{background:color-mix(in srgb,var(--hc-hazard) 16%,transparent);color:var(--hc-hazard);font-weight:700}
+.hc-select-sm{height:30px;padding:0 8px;font-size:12px;width:auto}
+
+.hc-stage-pipeline{display:grid;grid-template-columns:repeat(auto-fit,minmax(130px,1fr));gap:8px}
+.hc-pipe-step{display:flex;align-items:flex-start;gap:8px;padding:9px 10px;border-radius:2px;border:1px solid var(--dsw-alias-border-l2,var(--hc-line));background:var(--hc-inset)}
+.hc-pipe-step.is-done{border-color:var(--hc-ok)}
+.hc-pipe-step.is-running{border-color:var(--hc-hazard)}
+.hc-pipe-step.is-failed{border-color:var(--hc-err)}
+.hc-pipe-num{
+  width:20px;height:20px;border-radius:2px;display:inline-flex;align-items:center;justify-content:center;
+  font-size:10.5px;font-weight:700;flex-shrink:0;
+  border:1px solid var(--hc-line-strong);color:var(--hc-ink-2);
+}
+.hc-pipe-step.is-done .hc-pipe-num{background:color-mix(in srgb,var(--hc-ok) 18%,transparent);border-color:var(--hc-ok);color:var(--hc-ok)}
+.hc-pipe-step.is-running .hc-pipe-num{background:color-mix(in srgb,var(--hc-hazard) 18%,transparent);border-color:var(--hc-hazard);color:var(--hc-hazard)}
+.hc-pipe-info{min-width:0}
+.hc-pipe-name{font-size:12px;font-weight:660;color:var(--hc-ink)}
+.hc-pipe-note{font-size:11px;color:var(--hc-ink-2);overflow-wrap:anywhere;margin-top:2px}
+
+.hc-output-bar{display:flex;align-items:center;gap:6px;margin-top:12px;padding:8px 12px;border-radius:2px;border:1px solid var(--hc-ok);border-left:3px solid var(--hc-ok);font-size:12px;overflow-wrap:anywhere}
+.hc-shot-grid{display:grid;grid-template-columns:repeat(auto-fill,minmax(220px,1fr));gap:10px;margin-top:12px}
+.hc-shot-card{display:flex;flex-direction:column;gap:6px;padding:11px 12px;border-radius:2px;border:1px solid var(--hc-line-strong);background:var(--hc-inset)}
+.hc-shot-top{display:flex;align-items:center;justify-content:space-between;gap:6px}
+.hc-shot-title{font-size:13px;font-weight:660;color:var(--hc-ink)}
+.hc-shot-body{font-size:12px;line-height:1.5;color:var(--hc-ink-2);display:-webkit-box;-webkit-line-clamp:3;-webkit-box-orient:vertical;overflow:hidden}
+.hc-shot-foot{display:flex;align-items:center;justify-content:space-between;gap:8px;margin-top:auto;padding-top:6px}
+.hc-shot-dur{font-size:11px;font-family:var(--ds-font-family-code,ui-monospace,Consolas,monospace);color:var(--hc-ink-2)}
+
+.hc-project-list{display:flex;flex-direction:column;gap:8px}
+.hc-project-row{display:flex;align-items:center;justify-content:space-between;gap:12px;padding:10px 12px;border-radius:2px;border:1px solid var(--hc-line);cursor:pointer;transition:border-color .15s}
+.hc-project-row:hover,.hc-project-row.is-selected{border-color:var(--hc-hazard)}
+.hc-project-main{min-width:0;display:flex;flex-direction:column;gap:3px}
+.hc-project-title{display:flex;align-items:center;gap:8px;font-size:13px;font-weight:660;color:var(--hc-ink)}
+.hc-project-sub{font-size:11.5px;color:var(--hc-ink-2)}
+.hc-project-acts{display:flex;align-items:center;gap:6px;flex-shrink:0}
+
+.hc-api-grid{display:grid;grid-template-columns:repeat(auto-fill,minmax(260px,1fr));gap:8px}
+.hc-api-item{display:flex;flex-direction:column;gap:3px;padding:9px 11px;border-radius:2px;border:1px solid var(--hc-line);border-left:2px solid var(--hc-accent);background:var(--hc-inset)}
+.hc-api-method{font-family:var(--ds-font-family-code,ui-monospace,Consolas,monospace);font-size:10px;font-weight:700;letter-spacing:.08em;color:var(--hc-accent)}
+.hc-api-item code{font-size:12px;color:var(--hc-ink);overflow-wrap:anywhere}
+.hc-api-desc{font-size:11.5px;color:var(--hc-ink-2)}
+
+.hc-gpu-grid{display:grid;grid-template-columns:repeat(auto-fit,minmax(220px,1fr));gap:10px}
+.hc-meter-sub{font-size:11px;color:var(--hc-ink-2);overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+.hc-routing-bar{display:flex;align-items:center;flex-wrap:wrap;gap:10px;padding:8px 10px;margin:8px 0;border-radius:2px;border:1px solid var(--hc-line);background:var(--hc-inset);font-size:12px}
+.hc-route-item{display:inline-flex;align-items:center;gap:6px;color:var(--hc-ink-2)}
+.hc-route-check{display:inline-flex;align-items:center;gap:5px;cursor:pointer;color:var(--hc-ink)}
+.hc-video-preview-wrap{margin-top:12px;border-radius:2px;overflow:hidden;border:1px solid var(--hc-line-strong);background:var(--hc-inset)}
+.hc-video-preview{display:block;width:100%;max-height:420px}
+.hc-shot-thumb-wrap{border-radius:2px;overflow:hidden;border:1px solid var(--hc-line);aspect-ratio:16/9}
+.hc-shot-thumb{display:block;width:100%;height:100%;object-fit:cover}
+.hc-shot-audio{width:100%;height:28px}
+.hc-shot-qa{font-size:11px;color:var(--hc-accent);overflow-wrap:anywhere}
+.hc-shot-editor{display:flex;flex-direction:column;gap:6px}
+.hc-slider-head{display:flex;align-items:center;gap:10px;margin-bottom:6px;flex-wrap:wrap}
+
+@media (max-width:680px){
+  .nui-page{padding:12px 12px 60px}
+  .hc-model-grid{grid-template-columns:1fr}
+  .hc-flow{flex-wrap:wrap}
+  .hc-sched-meters{grid-template-columns:1fr}
+  .hc-tab{flex:1 1 auto;padding:8px 10px;border-bottom:1px solid var(--hc-line)}
+}
+
+/* ── 侧边栏插件实时状态条（不加 .nui-page 前缀，直接作用于宿主侧边栏） ── */
+@keyframes dnp-ring-pulse{0%,100%{opacity:1;transform:scale(1)}50%{opacity:.5;transform:scale(.82)}}
+@keyframes dnp-load-spin{to{transform:rotate(360deg)}}
+@keyframes dnp-side-slide{0%{transform:translateX(-110%)}100%{transform:translateX(320%)}}
+
+.dnp-ring-core,.dnp-ring-halo{transform-box:fill-box;transform-origin:center}
+
+.dnp-side-tail{
+  position:relative;overflow:hidden;
+  display:inline-flex;align-items:center;gap:5px;
+  max-width:176px;min-width:0;
+  padding:2px 8px 3px 7px;border-radius:2px;
+  font-size:11px;line-height:1.35;font-weight:600;
+  color:var(--dsw-alias-label-secondary);
+  background:color-mix(in srgb,var(--dsw-alias-bg-layer-2) 92%,transparent);
+  border:1px solid var(--dsw-alias-border-l2);
+  font-variant-numeric:tabular-nums;
+  white-space:nowrap;
+  transition:border-color .2s ease,background-color .2s ease,color .2s ease;
+}
+.dnp-side-tail[data-state="ready"]{
+  color:var(--dsw-alias-state-success-primary);
+  border-color:color-mix(in srgb,var(--dsw-alias-state-success-primary) 40%,transparent);
+  background:color-mix(in srgb,var(--dsw-alias-state-success-primary) 10%,transparent);
+}
+.dnp-side-tail[data-state="loading"],
+.dnp-side-tail[data-phase="prefill"]{
+  color:var(--dsw-alias-state-warn-primary);
+  border-color:color-mix(in srgb,var(--dsw-alias-state-warn-primary) 42%,transparent);
+  background:color-mix(in srgb,var(--dsw-alias-state-warn-primary) 11%,transparent);
+}
+.dnp-side-tail[data-phase="thinking"]{
+  color:var(--dsw-alias-state-done-primary);
+  border-color:color-mix(in srgb,var(--dsw-alias-state-done-primary) 42%,transparent);
+  background:color-mix(in srgb,var(--dsw-alias-state-done-primary) 12%,transparent);
+}
+.dnp-side-tail[data-phase="decode"],
+.dnp-side-tail[data-state="busy"]{
+  color:var(--dsw-alias-state-business-primary);
+  border-color:color-mix(in srgb,var(--dsw-alias-state-business-primary) 42%,transparent);
+  background:color-mix(in srgb,var(--dsw-alias-state-business-primary) 12%,transparent);
+}
+.dnp-side-tail[data-state="busy"][data-phase="decode"]{
+  color:var(--dsw-alias-state-success-primary);
+  border-color:color-mix(in srgb,var(--dsw-alias-state-success-primary) 44%,transparent);
+  background:color-mix(in srgb,var(--dsw-alias-state-success-primary) 12%,transparent);
+}
+.dnp-side-dot{
+  width:5px;height:5px;border-radius:1px;flex:none;
+  background:currentColor;opacity:.88;
+}
+.dnp-side-tail[data-state="idle"] .dnp-side-dot{opacity:.45}
+.dnp-side-tail[data-state="loading"] .dnp-side-dot,
+.dnp-side-tail[data-state="busy"] .dnp-side-dot{
+  animation:hc-breathe 1.3s ease-in-out infinite;
+}
+.dnp-side-name{
+  overflow:hidden;text-overflow:ellipsis;white-space:nowrap;
+  max-width:132px;font-weight:580;
+}
+.dnp-side-tag{
+  flex:none;font-size:10.5px;font-weight:680;
+  font-variant-numeric:tabular-nums;opacity:.92;
+}
+.dnp-side-bar{
+  position:absolute;left:0;right:0;bottom:0;height:2px;overflow:hidden;
+  background:color-mix(in srgb,currentColor 18%,transparent);
+  pointer-events:none;
+}
+.dnp-side-bar>i{
+  display:block;height:100%;border-radius:0;
+  background:currentColor;transition:width .35s ease;
+}
+.dnp-side-bar.is-indeterminate>i{
+  width:38%;animation:dnp-side-slide 1.2s cubic-bezier(.45,0,.55,1) infinite;
+}
+.dnp-side-dot-rail{
+  display:inline-block;width:6px;height:6px;border-radius:1px;
+  background:var(--dsw-alias-label-tertiary);opacity:.55;
+}
+.dnp-side-dot-rail[data-state="ready"]{background:var(--dsw-alias-state-success-primary);opacity:1}
+.dnp-side-dot-rail[data-state="loading"],
+.dnp-side-dot-rail[data-phase="prefill"]{background:var(--dsw-alias-state-warn-primary);opacity:1;animation:hc-breathe 1.3s ease-in-out infinite}
+.dnp-side-dot-rail[data-phase="thinking"]{background:var(--dsw-alias-state-done-primary);opacity:1;animation:hc-breathe 1.3s ease-in-out infinite}
+.dnp-side-dot-rail[data-phase="decode"],
+.dnp-side-dot-rail[data-state="busy"]{background:var(--dsw-alias-state-business-primary);opacity:1;animation:hc-breathe 1.3s ease-in-out infinite}
+
+/* ── 无障碍动效降级 ── */
+@media (prefers-reduced-motion:reduce){
+  .hc-aurora,.hc-ambient,.hc-activity>i,.hc-spin,.hc-dot.is-live::after,.hc-sys-state::before,
+  .hc-stage-seg.is-active,.hc-view,.hc-model-card,.hc-model-card.is-busy::after,
+  .hc-eq i,.dnp-gauge.is-live .orbit,.dnp-flow-node.is-on .dnp-flow-led,.dnp-flow-node.is-live .dnp-flow-led,.dnp-flow-node.is-fail .dnp-flow-led,
+  .dnp-flow-verdict.is-live .dnp-flow-verdict-dot,.dnp-flow-verdict.is-fail .dnp-flow-verdict-dot,
+  .dnp-flow-link.is-live .dnp-flow-beam,.dnp-chart-dot::after,
+  .hc-progress>i::after,.hc-progress.is-indet>i,.hc-toast,.hc-save-dock,
+  .dnp-modal,.hc-modal-mask,.hc-btn.is-primary::after,
+  .dnp-ring-core,.dnp-side-dot,.dnp-side-bar.is-indeterminate>i,.dnp-side-dot-rail{animation:none}
+  .hc-btn,.hc-tab,.hc-model-card,.dnp-tile,.dnp-gauge .arc,.hc-switch-thumb,.dnp-side-bar>i{transition:none}
 }
 `
-    const css = TOOLKIT_CSS + PANEL_CSS + V2_CSS
-
-    /* ---------------------------------------------------------- icons ---- */
+    const css = TOOLKIT_CSS + PANEL_CSS
+    /* ------------------------------------------------------ icon system --- */
     const ICON_PATHS = {
-      chip: ['M5.6 5.6h4.8v4.8H5.6z', 'M5.5 3v1.6M10.5 3v1.6M5.5 11.4V13M10.5 11.4V13M3 5.5h1.6M3 10.5h1.6M11.4 5.5H13M11.4 10.5H13'],
-      refresh: ['M13.1 8a5.1 5.1 0 1 1-1.5-3.6', 'M13.3 2.8v3.4h-3.4'],
-      copy: ['M5.6 5.6h6.8a1 1 0 0 1 1 1v6.8a1 1 0 0 1-1 1H5.6a1 1 0 0 1-1-1V6.6a1 1 0 0 1 1-1z', 'M3.4 10.4H2.6a1 1 0 0 1-1-1V2.6a1 1 0 0 1 1-1h6.8a1 1 0 0 1 1 1v.8'],
-      check: ['M3 8.4l3.2 3.2L13 5.2'],
-      alert: ['M8 2.6l6 9.9H2l6-9.9z', 'M8 6.6v3'],
-      play: ['M5.6 3.4L12 8l-6.4 4.6V3.4z'],
-      stop: ['M4.6 4.6h6.8v6.8H4.6z'],
-      download: ['M8 2.6v7', 'M5 6.8L8 10l3-3.2', 'M3 13h10'],
-      trash: ['M3 4.6h10', 'M6.4 4.6V3h3.2v1.6', 'M4.6 4.6l.6 8.4h5.6l.6-8.4'],
-      folder: ['M2.6 4.4h3.8l1.2 1.6h5.8v6.6H2.6z'],
-      clock: ['M8 2.6a5.4 5.4 0 1 0 0 10.8A5.4 5.4 0 0 0 8 2.6z', 'M8 5.2v3.2l2.2 1.3'],
-      spark: ['M8 2.4l1.5 4.1 4.1 1.5-4.1 1.5L8 13.6l-1.5-4.1L2.4 8l4.1-1.5z'],
-      // 1.9.47：弹窗「从 → 到」两行结构需要箭头；说明行需要 info 圆点
-      arrowDown: ['M8 3.2v9.2', 'M4.8 9.4L8 12.6l3.2-3.2'],
-      info: ['M8 2.6a5.4 5.4 0 1 0 0 10.8A5.4 5.4 0 0 0 8 2.6z', 'M8 7.2v3.6', 'M8 5.1v.1'],
-      /** 1.9.76：任务勾选框的空态（未勾）与勾选态都用内联 SVG，不依赖 UA 的 checkbox 渲染 */
-      square: ['M3.4 3.4h9.2v9.2H3.4z'],
-    }
-    function Icon({ name, size }) {
-      const paths = ICON_PATHS[name] || ICON_PATHS.spark
-      const s = size || 16
-      return h('svg', { width: s, height: s, viewBox: '0 0 16 16', fill: 'none', 'aria-hidden': 'true', focusable: 'false' },
-        paths.map((d, i) => h('path', { key: i, d, stroke: 'currentColor', strokeWidth: 1.4, strokeLinecap: 'round', strokeLinejoin: 'round' })))
-    }
-    function ChipIcon() {
-      return h('svg', { width: 18, height: 18, viewBox: '0 0 18 18', fill: 'none', 'aria-hidden': 'true' },
-        h('rect', { x: 3.5, y: 3.5, width: 11, height: 11, rx: 2.5, stroke: 'currentColor', strokeWidth: 1.3 }),
-        h('rect', { x: 6.5, y: 6.5, width: 5, height: 5, rx: 1, stroke: 'currentColor', strokeWidth: 1.2 }),
-        h('path', { d: 'M6 1v2M12 1v2M6 15v2M12 15v2M1 6h2M1 12h2M15 6h2M15 12h2', stroke: 'currentColor', strokeWidth: 1.3, strokeLinecap: 'round' }))
+      chip: ['M5.5 5.5h5v5h-5z', 'M5.5 2.5v2M10.5 2.5v2M5.5 11.5v2M10.5 11.5v2M2.5 5.5h2M2.5 10.5h2M11.5 5.5h2M11.5 10.5h2'],
+      gauge: ['M2.6 11.2a5.9 5.9 0 1 1 10.8 0', 'M8 9.2l2.9-2.9', 'M7.4 9.8a.6.6 0 1 0 1.2 0'],
+      layers: ['M8 2.2l5.6 2.9L8 8 2.4 5.1 8 2.2z', 'M2.4 8L8 10.9 13.6 8', 'M2.4 10.9L8 13.8l5.6-2.9'],
+      sliders: ['M2.4 4.5h11.2', 'M2.4 8h11.2', 'M2.4 11.5h11.2', 'M5.5 3v3', 'M10.5 6.5v3', 'M6.8 10v3'],
+      pulse: ['M1.8 8h2.6l1.5-4.4L9.2 12.2l1.6-4.2h3.4'],
+      power: ['M8 2.4v5', 'M4.8 4.4a5.2 5.2 0 1 0 6.4 0'],
+      play: ['M5.2 3.2L12.4 8l-7.2 4.8V3.2z'],
+      stop: ['M4.4 4.4h7.2v7.2H4.4z'],
+      refresh: ['M13.2 8a5.2 5.2 0 1 1-1.5-3.7', 'M13.4 2.6v3.5H9.9'],
+      copy: ['M5.5 5.5h6.9a1.1 1.1 0 0 1 1.1 1.1v6.8a1.1 1.1 0 0 1-1.1 1.1H5.5a1.1 1.1 0 0 1-1.1-1.1V6.6a1.1 1.1 0 0 1 1.1-1.1z', 'M3.4 10.5h-.9a1 1 0 0 1-1-1V2.5a1 1 0 0 1 1-1h7a1 1 0 0 1 1 1v.9'],
+      check: ['M3 8.4l3.2 3.2L13 4.9'],
+      plus: ['M8 3.2v9.6', 'M3.2 8h9.6'],
+      pin: ['M9.8 2.2l4 4-1.4 1.4-1.2-.5-2.6 2.6.5 1.9-1.1 1.1L5.8 10.5 3.1 13.2l-.3-.3 2.7-2.7L3.3 8l1.1-1.1 1.9.5 2.6-2.6-.5-1.2 1.4-1.4z'],
+      clock: ['M8 2.4a5.6 5.6 0 1 0 0 11.2A5.6 5.6 0 0 0 8 2.4z', 'M8 5v3.2l2.3 1.4'],
+      edit: ['M10.8 2.6l2.6 2.6-7.8 7.8H3v-2.6l7.8-7.8z'],
+      trash: ['M2.8 4.4h10.4', 'M6.2 4.4V2.8h3.6v1.6', 'M4.4 4.4l.7 8.8h5.8l.7-8.8'],
+      search: ['M7.2 2.4a4.8 4.8 0 1 0 0 9.6 4.8 4.8 0 0 0 0-9.6z', 'M10.8 10.8l2.8 2.8'],
+      download: ['M8 2.4v7.2', 'M4.8 6.8L8 10l3.2-3.2', 'M2.8 13.2h10.4'],
+      folder: ['M2.4 4.2h4l1.2 1.6h6v6.6H2.4z'],
+      shield: ['M8 2l5 2.1v3.8c0 3.2-2.2 5.4-5 6.3-2.8-.9-5-3.1-5-6.3V4.1L8 2z', 'M6 8l1.5 1.5L10.3 6.6'],
+      spark: ['M8 2.2l1.6 4.2 4.2 1.6-4.2 1.6L8 13.8l-1.6-4.2L2.2 8l4.2-1.6z'],
+      alert: ['M8 2.4l6 10.2H2L8 2.4z', 'M8 6.5v3.1', 'M8 11.1v.1'],
+      info: ['M8 2.4a5.6 5.6 0 1 0 0 11.2A5.6 5.6 0 0 0 8 2.4z', 'M8 7.2v3.6', 'M8 5.1v.1'],
+      close: ['M4 4l8 8', 'M12 4l-8 8'],
+      chevron: ['M6 3.8L10.2 8 6 12.2'],
+      chevronDown: ['M3.8 6L8 10.2 12.2 6'],
+      arrowRight: ['M3 8h10', 'M9 4l4 4-4 4'],
+      arrowDown: ['M8 3v9.6', 'M4.6 9.4L8 12.8l3.4-3.4'],
+      terminal: ['M2.8 4.4L6.4 8l-3.6 3.6', 'M7.6 11.6h5.6'],
+      network: ['M2.8 11.5h10.4', 'M8 3v5.5', 'M5 8.5h6', 'M5 8.5v3', 'M11 8.5v3'],
+      square: ['M3.2 3.2h9.6v9.6H3.2z'],
+      cpu: ['M5 5h6v6H5z', 'M5.5 2v2M8 2v2M10.5 2v2M5.5 12v2M8 12v2M10.5 12v2M2 5.5h2M2 8h2M2 10.5h2M12 5.5h2M12 8h2M12 10.5h2'],
+      zap: ['M8.8 2L3.5 9h4l-.3 5 5.3-7h-4l.3-5z'],
+      film: ['M2.2 3.2h11.6v9.6H2.2z', 'M5.2 3.2v9.6M10.8 3.2v9.6M2.2 6.4h3M2.2 9.6h3M10.8 6.4h3M10.8 9.6h3'],
+      image: ['M2.4 3.2h11.2v9.6H2.4z', 'M5.5 6.4a.9.9 0 1 0 0 .01', 'M3.2 11.2l3.1-3.1 2.2 2.2 2.2-2.2 2.1 3.1'],
+      wand: ['M2.8 13.2l7.6-7.6', 'M9.6 2.2l.6 1.5 1.5.6-1.5.6-.6 1.5-.6-1.5-1.5-.6 1.5-.6z', 'M12.6 8.2l.4 1 1 .4-1 .4-.4 1-.4-1-1-.4 1-.4z'],
     }
 
-    /* --------------------------------------------------- 侧边栏负载指示 --- */
-    /**
-     * 1.9.19：侧边栏「NPU」图标改成**负载圆环**。
-     * 用户需求原文：「看看插件一栏，能否做个负载体现，实时显示当前框架或者推理框架的负载压力」
-     *
-     * 为什么是圆环而不是数字/进度条：
-     *   侧边栏收起时 `panelTitle` 的文字不渲染，只有 16/18px 的图标槽，
-     *   所以负载必须能**在 18px 的图标里独立表达**。圆环是最省空间且能同时表达
-     *   「有没有在跑」（有弧=在跑）和「压到多少」（弧长=负载）的形状。
-     *
-     * 配色语义（与面板状态灯一致，用户不用学第二套语言）：
-     *   灰   = 空闲（引擎没跑）
-     *   蓝   = 就绪/低压（<35%）
-     *   绿   = 正常负载（35–70%）
-     *   琥珀 = 高负载（70–90%）
-     *   红   = 满载/接近饱和（>90%）
-     *   紫   = NPU（没有利用率百分比时，用色相区分「运行中但无数据」）
-     *
-     * NPU 的 `util` 是 null（AMD 不提供公开利用率接口），此时画**旋转弧**表示
-     * 「在跑但无百分比」——绝不编一个数字糊弄。
-     */
+    function Icon({ name, size, className }) {
+      const paths = ICON_PATHS[name] || ICON_PATHS.spark
+      const s = size || 15
+      return h('svg', {
+        width: s, height: s, viewBox: '0 0 16 16', fill: 'none',
+        className: className || undefined, 'aria-hidden': 'true', focusable: 'false',
+      }, paths.map((d, i) => h('path', {
+        key: i, d, stroke: 'currentColor', strokeWidth: 1.45,
+        strokeLinecap: 'round', strokeLinejoin: 'round',
+      })))
+    }
+
+    function ChipIcon() {
+      return h('svg', { width: 20, height: 20, viewBox: '0 0 20 20', fill: 'none', 'aria-hidden': 'true' },
+        h('rect', { x: 4, y: 4, width: 12, height: 12, rx: 3, stroke: 'currentColor', strokeWidth: 1.5 }),
+        h('rect', { x: 7.2, y: 7.2, width: 5.6, height: 5.6, rx: 1.3, fill: 'currentColor', opacity: 0.25, stroke: 'currentColor', strokeWidth: 1.2 }),
+        h('path', { d: 'M7 1.5v2.2M13 1.5v2.2M7 16.3v2.2M13 16.3v2.2M1.5 7h2.2M1.5 13h2.2M16.3 7h2.2M16.3 13h2.2', stroke: 'currentColor', strokeWidth: 1.4, strokeLinecap: 'round' }))
+    }
+
+    /* -------------------------------------------------- UI primitives 4.0 --- */
+    function Btn({ label, icon, kind, small, loading, iconOnly, className, children, ...props }) {
+      const cls = ['hc-btn', kind ? 'is-' + kind : 'is-secondary', small ? 'is-sm' : '', iconOnly ? 'is-icon' : '', loading ? 'is-loading' : '', className || ''].filter(Boolean).join(' ')
+      return h('button', { type: 'button', ...props, className: cls },
+        loading ? h('span', { className: 'hc-spin', 'aria-hidden': 'true' }) : (icon ? h(Icon, { name: icon, size: small ? 13 : 14 }) : null),
+        iconOnly ? null : (label != null ? h('span', null, label) : children))
+    }
+
+    function Pill({ tone, children, dot, className, ...props }) {
+      const cls = ['hc-pill', tone ? 'is-' + tone : 'is-neutral', className || ''].filter(Boolean).join(' ')
+      return h('span', { ...props, className: cls },
+        dot ? h(StatusDot, { tone, live: tone === 'ok' }) : null,
+        children)
+    }
+
+    function Tag({ tone, children, className, ...props }) {
+      return h(Pill, { tone, className: 'hc-tag ' + (className || ''), ...props }, children)
+    }
+
+    function StatusDot({ tone, live }) {
+      return h('span', {
+        className: 'hc-dot' + (tone ? ' is-' + tone : '') + (live ? ' is-live' : ''),
+        'aria-hidden': 'true',
+      })
+    }
+
+    function Switch({ checked, onChange, disabled, id, label, testid }) {
+      return h('label', { className: 'hc-switch' + (checked ? ' is-on' : '') + (disabled ? ' is-disabled' : ''), htmlFor: id, 'aria-label': label },
+        h('input', {
+          id, type: 'checkbox', checked: !!checked, disabled: !!disabled,
+          'data-testid': testid,
+          onChange: (e) => onChange && onChange(!!e.target.checked),
+        }),
+        h('span', { className: 'hc-switch-track', 'aria-hidden': 'true' },
+          h('span', { className: 'hc-switch-thumb' })))
+    }
+
+    function StageRail({ stage }) {
+      const steps = [
+        { k: 'idle', label: '待命' },
+        { k: 'starting-engine', label: '启动' },
+        { k: 'loading-model', label: '加载' },
+        { k: 'ready', label: '就绪' },
+      ]
+      const idx = stage === 'ready' ? 3 : stage === 'loading-model' ? 2 : (stage === 'pulling' || stage === 'starting-engine') ? 1 : 0
+      return h('div', { className: 'hc-stage-rail', 'aria-label': '服务阶段：' + steps[idx].label },
+        steps.map((st, i) => h('span', {
+          key: st.k,
+          className: 'hc-stage-seg' + (i < idx ? ' is-done' : i === idx && idx > 0 ? ' is-active' : ''),
+          title: st.label,
+        })))
+    }
+
+    function Banner({ tone, title, children, actions, testid }) {
+      const role = tone === 'err' ? 'alert' : 'status'
+      const icon = tone === 'err' ? 'alert' : tone === 'warn' ? 'alert' : tone === 'ok' ? 'check' : 'info'
+      return h('div', { className: 'hc-banner is-' + (tone || 'info'), role, 'data-testid': testid },
+        h('span', { className: 'hc-banner-icon', 'aria-hidden': 'true' }, h(Icon, { name: icon, size: 15 })),
+        h('div', { className: 'hc-banner-body' },
+          title ? h('div', { className: 'hc-banner-title' }, title) : null,
+          children ? h('div', { className: 'hc-banner-text' }, children) : null),
+        actions ? h('div', { className: 'hc-banner-actions' }, actions) : null)
+    }
+
+    function Modal({ open, title, sub, icon, width, onClose, footer, testid, children }) {
+      if (!open) return null
+      return h('div', {
+        className: 'hc-modal-mask',
+        role: 'dialog',
+        'aria-modal': 'true',
+        'data-testid': testid,
+        onClick: (e) => { if (e.target === e.currentTarget && onClose) onClose() },
+      },
+      h('div', { className: 'dnp-modal hc-modal', style: width ? { maxWidth: width } : undefined },
+        h('div', { className: 'hc-modal-head' },
+          h('div', { className: 'hc-modal-title-wrap' },
+            icon ? h('span', { className: 'hc-modal-ico', 'aria-hidden': 'true' }, h(Icon, { name: icon, size: 16 })) : null,
+            h('div', null,
+              h('h3', { className: 'hc-modal-title' }, title),
+              sub ? h('p', { className: 'hc-modal-sub' }, sub) : null)),
+          onClose ? h('button', { type: 'button', className: 'hc-modal-x', 'aria-label': '关闭', onClick: onClose }, h(Icon, { name: 'close', size: 15 })) : null),
+        h('div', { className: 'hc-modal-body' }, children),
+        footer ? h('div', { className: 'dnp-modal-actions hc-modal-foot' }, footer) : null))
+    }
+
+    function Toast({ text, onClose }) {
+      if (!text) return null
+      return h('div', { className: 'hc-toast', role: 'status', 'aria-live': 'polite', 'data-testid': 'dnp-toast' },
+        h('span', { className: 'hc-toast-ico', 'aria-hidden': 'true' }, h(Icon, { name: 'check', size: 14 })),
+        h('div', { className: 'hc-toast-body' }, text),
+        h('button', { type: 'button', className: 'hc-toast-x', 'aria-label': '关闭提示', 'data-testid': 'dnp-toast-close', onClick: onClose },
+          h(Icon, { name: 'close', size: 13 })))
+    }
+
     const LOAD_POLL_MS = 2000
+    const LOAD_ACTIVE_POLL_MS = 400
     /**
      * 1.9.113：这七个 token 名**在宿主里根本不存在**，全部吃 fallback 裸色 ——
      * 侧边栏负载圆环因此不随深浅色变化（暗色下也是同一套亮色）。
@@ -3938,39 +1990,273 @@ font-size:15px;line-height:18px;background:transparent;color:var(--dsw-alias-lab
      * 尺寸只有 18px，所以：半径 6.4、线宽 2.2、留 1.8px 内圈。
      * `pct == null` 时画一段 25% 的弧并整体旋转（无百分比的「在跑」态）。
      */
+    function glyphStateOf(load) {
+      if (!load || load.available === false) return 'unknown'
+      const cm = load.currentModel && typeof load.currentModel === 'object' ? load.currentModel : null
+      const cmState = cm ? String(cm.state || '') : ''
+      if (cmState === 'loading') return 'loading'
+      if (cmState === 'busy') return 'busy'
+      if (!load.running) return 'idle'
+      if (Number(load.busy) > 0) return 'busy'
+      return 'ready'
+    }
+    function loadStrengthOf(load, pct) {
+      if (pct != null) return Math.max(0, Math.min(1, pct / 100))
+      const b = Number(load && load.busy) || 0
+      if (b > 0) return Math.max(0.25, Math.min(0.9, 0.3 + b * 0.15))
+      return 0
+    }
+    /**
+     * 1.9.135: inference phase from /load (prefill vs decode).
+     * Accepts the /load snapshot or a single slot/currentModel object.
+     */
+    function phaseOf(src) {
+      const cm = src && typeof src === 'object'
+        ? ((src.currentModel && typeof src.currentModel === 'object') ? src.currentModel : src)
+        : null
+      const raw = cm && cm.phase ? String(cm.phase) : ''
+      const phase = (raw === 'prefill' || raw === 'thinking' || raw === 'decode' || raw === 'working') ? raw : ''
+      const loadingMs = Math.max(0, Number(cm && cm.loadingMs) || 0)
+      return {
+        phase,
+        ms: Math.max(0, Number(cm && cm.phaseMs) || loadingMs || 0),
+        tps: Math.max(0, Number(cm && cm.tps) || 0),
+        tokens: Math.max(0, Number(cm && cm.tokens) || 0),
+      }
+    }
+    function formatDur(ms) {
+      const s = Math.max(0, Number(ms) || 0) / 1000
+      if (s < 60) return (s < 10 ? s.toFixed(1) : String(Math.round(s))) + 's'
+      const m = Math.floor(s / 60)
+      return m + 'm' + String(Math.round(s % 60)).padStart(2, '0') + 's'
+    }
     function LoadRing({ load, size }) {
       const s = size || 18
       const pct = load && typeof load.util === 'number' ? Math.max(0, Math.min(100, load.util)) : null
       const tone = loadTone(load)
+      const state = glyphStateOf(load)
       const r = 6.4
       const c = 2 * Math.PI * r
-      const shown = pct == null ? (load && load.running ? 0.25 : 0) : pct / 100
-      const dash = c * shown
-      const spinning = pct == null && load && load.running
+      const strength = loadStrengthOf(load, pct)
+      const ph = phaseOf(load)
+      const brand = 'var(--dsw-alias-brand-primary, #6a5cf5)'
+      const dim = 'var(--dsw-alias-label-tertiary, #8a8f98)'
+      const okc = 'var(--dsw-alias-state-success-primary, #30a46c)'
+      const warn = 'var(--dsw-alias-state-warn-primary, #f5a524)'
+      const biz = 'var(--dsw-alias-state-business-primary, #3b82f6)'
+      const loading = state === 'loading'
+      const busy = state === 'busy'
+      const ready = state === 'ready'
+      // 1.9.135: busy splits into prefill (prompt processing), thinking (reasoning), and decode (token generation)
+      const prefill = busy && ph.phase === 'prefill'
+      const thinking = busy && ph.phase === 'thinking'
+      const decode = busy && ph.phase === 'decode'
+      const violet = 'var(--dsw-alias-brand-primary, #8b5cf6)'
+      const decodeColor = ph.tps >= 25 ? okc : (ph.tps >= 10 ? biz : warn)
+      const stroke = loading ? brand : (prefill ? warn : (thinking ? violet : (decode ? decodeColor : (busy ? tone.color : (ready ? okc : dim)))))
+      const spinning = loading || prefill || (busy && !decode && !thinking && pct == null)
+      const spinDur = loading ? '.85s' : (prefill ? '1.1s' : '1.5s')
+      let arcFrac = 0
+      if (loading) arcFrac = 0.3
+      else if (prefill) arcFrac = 0.32
+      else if (thinking || decode) arcFrac = Math.max(0.18, Math.min(0.95, (ph.tps || 0) / 50))
+      else if (busy) arcFrac = pct == null ? 0.3 : Math.max(0.06, pct / 100)
+      const dash = c * arcFrac
+      const pulseStrength = (thinking || decode) ? Math.max(0.25, Math.min(1, (ph.tps || 0) / 45)) : strength
+      const haloDur = (busy ? Math.max(0.55, 1.85 - 1.15 * pulseStrength) : 2.4).toFixed(2) + 's'
+      const halo = (busy || ready)
+        ? h('circle', {
+          cx: 9, cy: 9, r: 7.6, fill: 'none', stroke: stroke, strokeWidth: 1.1,
+          className: 'dnp-ring-halo',
+          style: { animation: 'dnp-ring-pulse ' + haloDur + ' ease-in-out infinite' },
+        })
+        : null
       return h('svg', {
         width: s, height: s, viewBox: '0 0 18 18', fill: 'none',
         'aria-hidden': 'true',
         'data-testid': 'dnp-load-ring',
         'data-load': tone.key,
+        'data-state': state,
+        'data-phase': ph.phase,
         'data-pct': pct == null ? '' : String(Math.round(pct)),
-        style: spinning ? { animation: 'dnp-load-spin 1.6s linear infinite', transformOrigin: '50% 50%' } : undefined,
+        style: spinning ? { animation: 'dnp-load-spin ' + spinDur + ' linear infinite', transformOrigin: '50% 50%' } : undefined,
       },
-        // 底环：始终在，让"还有多少空间"可读
-        h('circle', { cx: 9, cy: 9, r, stroke: 'currentColor', strokeOpacity: .22, strokeWidth: 2.2 }),
-        // 进度弧：转了 -90° 从 12 点方向开始
-        h('circle', {
+        halo,
+        h('circle', { cx: 9, cy: 9, r, stroke: 'currentColor', strokeOpacity: .2, strokeWidth: 2.2 }),
+        arcFrac > 0 ? h('circle', {
           cx: 9, cy: 9, r,
-          stroke: tone.color, strokeWidth: 2.2, strokeLinecap: 'round',
+          stroke: stroke, strokeWidth: 2.2, strokeLinecap: 'round',
           strokeDasharray: dash + ' ' + (c - dash),
           transform: 'rotate(-90 9 9)',
           style: { transition: 'stroke-dasharray .6s ease, stroke .4s ease' },
-        }),
-        // 中心点：空闲时是空心（表示"没在干活"），忙时实心
+        }) : null,
         h('circle', {
           cx: 9, cy: 9, r: 1.9,
-          fill: load && load.running ? tone.color : 'none',
-          stroke: 'currentColor', strokeOpacity: load && load.running ? 0 : .45, strokeWidth: 1.2,
+          fill: (busy || loading || ready) ? stroke : 'none',
+          fillOpacity: loading ? .85 : 1,
+          stroke: (busy || loading || ready) ? 'none' : 'currentColor',
+          strokeOpacity: .4, strokeWidth: 1.2,
+          className: busy ? 'dnp-ring-core' : undefined,
+          style: busy ? { animation: 'dnp-ring-pulse ' + haloDur + ' ease-in-out infinite' } : undefined,
         }))
+    }
+    const MODEL_BRAND_EXACT = {
+      deepseek: 'DeepSeek',
+      mistral: 'Mistral',
+      mixtral: 'Mixtral',
+      kimi: 'Kimi',
+      minimax: 'MiniMax',
+      wemm: 'WeMM',
+      surya: 'Surya',
+      index: 'Index',
+      bge: 'BGE',
+      m3e: 'M3E',
+      jina: 'Jina',
+      nomic: 'Nomic',
+      whisper: 'Whisper',
+      sensevoice: 'SenseVoice',
+      hy: 'HY',
+      ocr: 'OCR',
+      vl: 'VL',
+      moe: 'MoE',
+      it: 'IT',
+      omni: 'Omni',
+      embedding: 'Embedding',
+      embed: 'Embed',
+      translate: 'Translate',
+      coder: 'Coder',
+      instruct: 'Instruct',
+      thinking: 'Thinking',
+      distill: 'Distill',
+      preview: 'Preview',
+      mini: 'Mini',
+      pro: 'Pro',
+      max: 'Max',
+      turbo: 'Turbo',
+      nano: 'Nano',
+      plus: 'Plus',
+      flash: 'Flash',
+    }
+    const MODEL_BRAND_PREFIX = [
+      [/^qwen(\d*(?:\.\d+)?)$/, 'Qwen'],
+      [/^llama(\d*(?:\.\d+)?)$/, 'Llama'],
+      [/^gemma(\d*(?:\.\d+)?)$/, 'Gemma'],
+      [/^phi(\d*(?:\.\d+)?)$/, 'Phi'],
+      [/^yi(\d*(?:\.\d+)?)$/, 'Yi'],
+      [/^glm(\d*(?:\.\d+)?)$/, 'GLM'],
+      [/^internlm(\d*)$/, 'InternLM'],
+      [/^internvl(\d*)$/, 'InternVL'],
+      [/^baichuan(\d*)$/, 'Baichuan'],
+      [/^lfm(\d*(?:\.\d+)?)$/, 'LFM'],
+      [/^mt(\d*)$/, 'MT'],
+    ]
+    const QUANT_TOKEN_RE = /^(?:i?q\d+(?:[_-][a-z0-9]+)*|f16|f32|bf16|fp16|fp8|int4|int8|mxfp4|gguf)$/i
+    function formatModelToken(tok) {
+      const low = tok.toLowerCase()
+      if (MODEL_BRAND_EXACT[low]) return MODEL_BRAND_EXACT[low]
+      for (const [re, label] of MODEL_BRAND_PREFIX) {
+        const m = re.exec(low)
+        if (m) return label + m[1]
+      }
+      const pm = /^(\d+(?:\.\d+)?)(b|m)$/.exec(low)
+      if (pm) return pm[1] + pm[2].toUpperCase()
+      const am = /^a(\d+(?:\.\d+)?)(b|m)$/.exec(low)
+      if (am) return 'A' + am[1] + am[2].toUpperCase()
+      const vm = /^v(\d+(?:\.\d+)?)$/.exec(low)
+      if (vm) return 'V' + vm[1]
+      const rm = /^r(\d+)$/.exec(low)
+      if (rm) return 'R' + rm[1]
+      if (/^[a-z]+$/.test(tok)) return tok[0].toUpperCase() + tok.slice(1)
+      return tok
+    }
+    function compactModelLabel(name) {
+      let stem = String(name || '').trim()
+      stem = stem.split(/[\\/]/).pop() || stem
+      stem = stem.replace(/\.gguf$/i, '')
+      stem = stem.replace(/\s*[·•]\s*(?:balanced|fast|quality|max|low|high|standard|custom).*$/i, '')
+      stem = stem.replace(/\.(?:i?q\d+[a-z0-9_]*|f16|f32|bf16|fp16|fp8|int4|int8|mxfp4)$/i, '')
+      const rawTokens = stem.split(/[-_\s]+/).filter(Boolean)
+      while (rawTokens.length > 1) {
+        const last = rawTokens[rawTokens.length - 1]
+        const prev = rawTokens[rawTokens.length - 2]
+        if (QUANT_TOKEN_RE.test(last)) {
+          rawTokens.pop()
+          continue
+        }
+        if (/^(?:k|s|m|l|xs|xl|0|1)$/i.test(last) && /^(?:i?q\d+|k)$/i.test(prev)) {
+          rawTokens.pop()
+          continue
+        }
+        break
+      }
+      let out = rawTokens.map(formatModelToken).join(' ').trim()
+      if (out.length > 22) out = out.slice(0, 21) + '…'
+      return out || '模型'
+    }
+    function currentModelOf(load) {
+      if (!load || typeof load !== 'object') return null
+      if (load.currentModel && typeof load.currentModel === 'object') return load.currentModel
+      const list = Array.isArray(load.slots) ? load.slots : []
+      if (!list.length) return null
+      const busy = list.find((s) => Number(s.busy) > 0)
+      const loading = list.find((s) => s.starting || s.loadState === 'loading')
+      const ready = list.find((s) => s.ready || s.loadState === 'loaded')
+      const s = busy || loading || ready || list[0]
+      if (!s) return null
+      const state = busy ? 'busy' : (loading ? 'loading' : (ready ? 'ready' : 'idle'))
+      return { name: s.name || s.model || s.id || '', state, busy: Number(s.busy) || 0 }
+    }
+    function NpuSidebarTrailing(props) {
+      const load = useLoad()
+      const cm = currentModelOf(load)
+      if (!cm) return null
+      const state = String(cm.state || 'idle')
+      const tone = loadTone(load)
+      const ph = phaseOf(cm)
+      const pct = load && typeof load.util === 'number' ? Math.max(0, Math.min(100, load.util)) : null
+      const name = compactModelLabel(cm.name || '')
+      const full = String(cm.name || '').trim()
+      const wide = !!(props && props.wide)
+      const busy = state === 'busy'
+      const prefill = busy && ph.phase === 'prefill'
+      const thinking = busy && ph.phase === 'thinking'
+      const decode = busy && ph.phase === 'decode'
+      const busyText = prefill
+        ? ('预填充 ' + formatDur(ph.ms))
+        : (thinking
+          ? ('思考中' + (ph.tps > 0 ? ' ' + Math.round(ph.tps) + ' tok/s' : '') + (ph.tokens > 0 ? ' · ' + ph.tokens + ' tok' : ''))
+          : (decode
+            ? ('生成' + (ph.tps > 0 ? ' ' + Math.round(ph.tps) + ' tok/s' : '') + (ph.tokens > 0 ? ' · ' + ph.tokens + ' tok' : ''))
+            : (pct != null ? '推理中 ' + Math.round(pct) + '%' : '推理中')))
+      const stateText = state === 'loading' ? '装填中' : (busy ? busyText : (state === 'ready' ? '就绪' : '未加载'))
+      const title = (full || name) + ' · ' + stateText
+      if (!wide) {
+        return h('span', {
+          className: 'dnp-side-dot-rail', 'data-state': state, 'data-phase': ph.phase || undefined,
+          'data-testid': 'dnp-sidebar-trail-dot', title, 'aria-hidden': 'true',
+        })
+      }
+      const busyFill = pct != null ? Math.round(pct) : Math.round(Math.max(20, Math.min(90, 25 + (Number(load && load.busy) || 0) * 18)))
+      const fillPct = (thinking || decode) ? Math.round(Math.max(10, Math.min(100, (ph.tps || 0) / 50 * 100))) : busyFill
+      const tag = state === 'loading' ? (ph.ms > 0 ? ('装填 ' + formatDur(ph.ms)) : '装填中')
+        : (busy
+          ? (prefill ? ('预填充 ' + formatDur(ph.ms))
+            : (thinking ? (ph.tps > 0 ? ('思考 ' + Math.round(ph.tps) + ' tok/s') : '思考中')
+              : (decode ? (ph.tps > 0 ? ('生成 ' + Math.round(ph.tps) + ' tok/s') : '生成中') : (pct != null ? Math.round(pct) + '%' : '推理中'))))
+          : (state === 'idle' ? '未加载' : ''))
+      const active = state === 'loading' || busy
+      return h('span', {
+        className: 'dnp-side-tail', 'data-state': state,
+        'data-phase': ph.phase || undefined,
+        'data-heat': (busy && !ph.phase) ? tone.key : undefined,
+        'data-testid': 'dnp-sidebar-trailing', title,
+      },
+        h('span', { className: 'dnp-side-dot', 'aria-hidden': 'true' }),
+        active ? null : h('span', { className: 'dnp-side-name' }, name),
+        tag ? h('span', { className: 'dnp-side-tag' }, tag) : null,
+        (state === 'loading' || prefill)
+          ? h('span', { className: 'dnp-side-bar is-indeterminate', 'aria-hidden': 'true' }, h('i', null))
+          : (busy ? h('span', { className: 'dnp-side-bar', 'aria-hidden': 'true' }, h('i', { style: { width: fillPct + '%' } })) : null))
     }
     /**
      * 负载读取 hook：**独立于面板的 3 秒轮询**。
@@ -4018,12 +2304,27 @@ font-size:15px;line-height:18px;background:transparent;color:var(--dsw-alias-lab
 
     const loadStore = (() => {
       let value = null
+      let seriesMap = {}
+      let selectedGpuId = ''
       let started = false
       let timer = null
+      let intervalMs = LOAD_POLL_MS
       let busy = false
       const subs = new Set()
       /** 第六轮 R6-UI-05：只有 own=true 的主动订阅者控制轮询/监听的启停；被动订阅不参与计数 */
       let owners = 0
+      const isActive = (d) => {
+        if (!d || typeof d !== 'object') return false
+        if (d.currentModel && (d.currentModel.state === 'loading' || d.currentModel.state === 'busy')) return true
+        if (Array.isArray(d.slots) && d.slots.some((s) => s && (s.state === 'loading' || s.state === 'busy' || s.starting || Number(s.busy) > 0))) return true
+        return false
+      }
+      const setDelay = (nextDelay) => {
+        if (!started || nextDelay === intervalMs) return
+        intervalMs = nextDelay
+        if (timer) { clearInterval(timer); timer = null }
+        timer = setInterval(tick, intervalMs)
+      }
       const tick = async () => {
         // owner 全部卸载后，即便残留的定时器回调被误触发也不再发请求
         if (!started || busy || document.hidden) return
@@ -4034,6 +2335,32 @@ font-size:15px;line-height:18px;background:transparent;color:var(--dsw-alias-lab
           const d = await r.json()
           if (d && d.ok !== false) {
             value = d
+            const nextMap = { ...seriesMap }
+            const pushPoint = (key, pt) => {
+              const arr = (nextMap[key] || []).concat([pt])
+              nextMap[key] = arr.length > TELE_CAP ? arr.slice(arr.length - TELE_CAP) : arr
+            }
+            const busyN = Number(d.busy) || 0
+            const idleSample = d.source === 'idle'
+            pushPoint('__default__', {
+              util: idleSample ? null : numOrNull(d.util),
+              vram: numOrNull(d.vramPct),
+              temp: numOrNull(d.tempC),
+              power: numOrNull(d.powerW),
+              busy: busyN,
+            })
+            const gpus = normalizeGpuList(d.gpus)
+            gpus.forEach((g) => {
+              pushPoint(g.id, {
+                util: numOrNull(g.util),
+                vram: numOrNull(g.vramPct),
+                temp: numOrNull(g.tempC),
+                power: numOrNull(g.powerW),
+                busy: busyN,
+              })
+            })
+            seriesMap = nextMap
+            setDelay(isActive(d) ? LOAD_ACTIVE_POLL_MS : LOAD_POLL_MS)
             Array.from(subs).forEach((fn) => { try { fn(d) } catch { /* 单个订阅者出错不影响其它 */ } })
           }
         } catch { /* 静默：负载不可用不影响使用 */ } finally { busy = false }
@@ -4041,6 +2368,9 @@ font-size:15px;line-height:18px;background:transparent;color:var(--dsw-alias-lab
       const onVis = () => { if (!document.hidden) tick() }
       return {
         get: () => value,
+        getSeries: () => seriesMap,
+        getSelectedGpuId: () => selectedGpuId,
+        setSelectedGpuId: (id) => { selectedGpuId = String(id || '') },
         isRunning: () => started,
         /**
          * @param {(load:object)=>void} fn
@@ -4052,8 +2382,9 @@ font-size:15px;line-height:18px;background:transparent;color:var(--dsw-alias-lab
             owners += 1
             if (!started) {
               started = true
+              intervalMs = LOAD_POLL_MS
               tick()
-              timer = setInterval(tick, LOAD_POLL_MS)
+              timer = setInterval(tick, intervalMs)
               document.addEventListener('visibilitychange', onVis)
             }
           }
@@ -4063,8 +2394,7 @@ font-size:15px;line-height:18px;background:transparent;color:var(--dsw-alias-lab
               owners = Math.max(0, owners - 1)
               if (owners === 0 && started) {
                 started = false
-                clearInterval(timer)
-                timer = null
+                if (timer) { clearInterval(timer); timer = null }
                 document.removeEventListener('visibilitychange', onVis)
               }
             }
@@ -4104,62 +2434,67 @@ font-size:15px;line-height:18px;background:transparent;color:var(--dsw-alias-lab
       'busy-only': 'NPU 无公开利用率接口',
       'nvidia-smi': 'nvidia-smi',
       'gpu-counter': 'Windows GPU 计数器',
+      'multi-gpu': '多卡实时采集',
     }
 
-    /** 把 useLoad 的每次采样攒成定长序列（60 点 ≈ 2 分钟）。 */
-    function useLoadSeries(load) {
-      const [series, setSeries] = useState([])
-      useEffect(() => {
-        if (!load) return
-        setSeries((prev) => {
-          const next = prev.concat([{
-            util: numOrNull(load.util),
-            vram: numOrNull(load.vramPct),
-            temp: numOrNull(load.tempC),
-            power: numOrNull(load.powerW),
-            busy: Number(load.busy) || 0,
-          }])
-          return next.length > TELE_CAP ? next.slice(next.length - TELE_CAP) : next
-        })
-      }, [load])
-      return series
+    function normalizeGpuList(raw) {
+      if (!Array.isArray(raw) || !raw.length) return []
+      const seen = new Set()
+      return raw.map((g, i) => {
+        if (!g) return null
+        let uid = String(g.id || ('gpu-' + (g.index != null ? g.index : i)))
+        if (seen.has(uid)) uid = uid + '-dup-' + i
+        seen.add(uid)
+        return uid === g.id ? g : { ...g, id: uid }
+      }).filter(Boolean)
     }
 
-    /** 瓦片里的迷你趋势线。点数不足两个就不画（一条线段没有趋势可言）。 */
+    function useLoadSeriesMap() {
+      return loadStore.getSeries()
+    }
+
+    /** 瓦片里的迷你趋势线。点数不足两个就不画；线条用 non-scaling-stroke 防止被拉粗。 */
     function Sparkline({ values, tone }) {
       const pts = (values || []).filter((v) => v != null)
       if (pts.length < 2) return null
-      const W = 100
-      const H = 20
+      const W = 200
+      const H = 26
       const max = Math.max.apply(null, pts)
       const min = Math.min.apply(null, pts)
       const span = (max - min) || 1
-      const d = pts.map((v, i) => (i ? 'L' : 'M')
-        + ((i / (pts.length - 1)) * W).toFixed(1) + ' '
-        + (H - 2 - ((v - min) / span) * (H - 4)).toFixed(1)).join(' ')
+      const coords = pts.map((v, i) => [
+        (i / (pts.length - 1)) * W,
+        H - 3 - ((v - min) / span) * (H - 6),
+      ])
+      const d = coords.map((p, i) => (i ? 'L' : 'M') + p[0].toFixed(1) + ' ' + p[1].toFixed(1)).join(' ')
+      const areaD = d + ' L' + W + ' ' + H + ' L0 ' + H + ' Z'
       return h('svg', { className: 'dnp-spark', viewBox: '0 0 ' + W + ' ' + H, preserveAspectRatio: 'none', 'aria-hidden': 'true' },
-        h('path', { className: 'dnp-spark-line', 'data-tone': tone || '', d }))
+        h('path', { className: 'dnp-spark-area', 'data-tone': tone || '', d: areaD }),
+        h('path', { className: 'dnp-spark-line', 'data-tone': tone || '', vectorEffect: 'non-scaling-stroke', d }))
     }
 
     function TeleTile({ label, value, unit, note, tone, values, testid }) {
       const empty = value == null
-      return h('div', { className: 'dnp-tile', 'data-tone': tone || '', 'data-testid': testid },
+      return h('div', { className: 'dnp-tile' + (empty ? ' is-empty-tile' : ''), 'data-tone': tone || '', 'data-testid': testid },
+        h('div', { className: 'dnp-tile-head' },
+          h('div', { className: 'dnp-tile-label' }, label),
+          h('span', { className: 'dnp-tile-pip', 'data-tone': tone || '', 'aria-hidden': 'true' })),
         h('div', { className: 'dnp-tile-top' },
           h('span', { className: 'dnp-tile-val' + (empty ? ' is-empty' : '') }, empty ? '—' : value),
           empty ? null : h('span', { className: 'dnp-tile-unit' }, unit)),
-        h('div', { className: 'dnp-tile-label' }, label),
         note ? h('div', { className: 'dnp-tile-note', title: note }, note) : null,
         h(Sparkline, { values: values || [], tone }))
     }
 
     /**
-     * 实时曲线：利用率 + 显存两条线，X 轴定长 60 点，最新点永远贴右边。
+     * 实时曲线：利用率 + 显存两条线（带半透明面积填充与最新采样点脉动信标）。
+     * X 轴定长 60 点，最新点永远贴右边。
      * 中间出现 null（NPU 无数据）时**断开**，不把缺口连成一条误导性的斜线。
      */
     function TeleChart({ series }) {
-      const W = 320
-      const H = 92
-      const PAD = 5
+      const W = 900
+      const H = 132
+      const PAD = 10
       const n = series.length
       const xAt = (i) => W - ((n - 1 - i) / (TELE_CAP - 1)) * W
       const yAt = (v) => H - PAD - (Math.max(0, Math.min(100, v)) / 100) * (H - PAD * 2)
@@ -4175,39 +2510,126 @@ font-size:15px;line-height:18px;background:transparent;color:var(--dsw-alias-lab
         return out
       }
       const pathOf = (pts) => pts.map((p, i) => (i ? 'L' : 'M') + p[0].toFixed(1) + ' ' + p[1].toFixed(1)).join(' ')
-      const grid = [25, 50, 75].map((g) => h('line', {
+      const areaOf = (pts) => {
+        const baseY = (H - PAD).toFixed(1)
+        return pathOf(pts)
+          + ' L' + pts[pts.length - 1][0].toFixed(1) + ' ' + baseY
+          + ' L' + pts[0][0].toFixed(1) + ' ' + baseY + ' Z'
+      }
+      const grid = [0, 25, 50, 75, 100].map((g) => h('line', {
         key: 'g' + g, className: 'dnp-chart-grid', x1: 0, x2: W, y1: yAt(g), y2: yAt(g),
+        vectorEffect: 'non-scaling-stroke',
       }))
       const lines = []
+      const areas = []
+      const dots = []
       ;[['util', 'is-util'], ['vram', 'is-vram']].forEach(([key, cls]) => {
-        runs(key).forEach((pts, k) => {
+        const keyRuns = runs(key)
+        keyRuns.forEach((pts, k) => {
           if (pts.length < 2) return
-          lines.push(h('path', { key: cls + '-' + k, className: 'dnp-chart-line ' + cls, d: pathOf(pts) }))
+          areas.push(h('path', { key: 'a-' + cls + '-' + k, className: 'dnp-chart-area ' + cls, d: areaOf(pts) }))
+          lines.push(h('path', { key: cls + '-' + k, className: 'dnp-chart-line ' + cls, vectorEffect: 'non-scaling-stroke', d: pathOf(pts) }))
         })
+        if (keyRuns.length) {
+          const lastRun = keyRuns[keyRuns.length - 1]
+          const lastPt = lastRun[lastRun.length - 1]
+          const leftPct = Math.max(0, Math.min(100, (lastPt[0] / W) * 100))
+          const topPct = Math.max(0, Math.min(100, (lastPt[1] / H) * 100))
+          dots.push(h('span', { key: 'dot-' + key, className: 'dnp-chart-dot ' + cls, style: { left: leftPct.toFixed(2) + '%', top: topPct.toFixed(2) + '%' }, 'aria-hidden': 'true' }))
+        }
       })
-      return h('svg', {
-        className: 'dnp-chart', viewBox: '0 0 ' + W + ' ' + H, preserveAspectRatio: 'none',
-        role: 'img', 'aria-label': '最近 ' + n + ' 次采样的利用率与显存曲线',
-      }, grid, lines)
+      return h('div', { className: 'dnp-chart-wrap' },
+        h('div', { className: 'dnp-chart-yaxis', 'aria-hidden': 'true' },
+          h('span', null, '100%'),
+          h('span', null, '50%'),
+          h('span', null, '0%')),
+        h('div', { className: 'dnp-chart-stage' },
+          h('svg', {
+            className: 'dnp-chart', viewBox: '0 0 ' + W + ' ' + H, preserveAspectRatio: 'none',
+            role: 'img', 'aria-label': '最近 ' + n + ' 次采样的利用率与显存曲线',
+          },
+          h('defs', null,
+            h('linearGradient', { id: 'dnp-grad-util', x1: '0', y1: '0', x2: '0', y2: '1' },
+              h('stop', { offset: '0%', className: 'dnp-grad-stop-util-top' }),
+              h('stop', { offset: '100%', className: 'dnp-grad-stop-zero' })),
+            h('linearGradient', { id: 'dnp-grad-vram', x1: '0', y1: '0', x2: '0', y2: '1' },
+              h('stop', { offset: '0%', className: 'dnp-grad-stop-vram-top' }),
+              h('stop', { offset: '100%', className: 'dnp-grad-stop-zero' }))),
+          grid, areas, lines),
+          dots))
     }
 
-    /** 拓扑：模型 → 推理后端 → OpenAI 端点。flex 行，窄栏下自动收缩不溢出。 */
-    function FlowRail({ nodes, live }) {
+    /** 拓扑：硬件 → 推理引擎（软件） → 模型槽位 → OpenAI 端点。实时区分硬件/软件/模型/端点状态与故障定位。 */
+    function FlowRail({ nodes, live, summary }) {
+      const linkStateOf = (a, b) => {
+        if ((a && a.state === 'fail') || (b && b.state === 'fail')) return 'fail'
+        if ((a && a.state === 'warn') || (b && b.state === 'warn')) return 'warn'
+        if (live && a && b && (a.state === 'live' || b.state === 'live')) return 'live'
+        if ((a && (a.state === 'ready' || a.state === 'live')) && (b && (b.state === 'ready' || b.state === 'live'))) return 'ready'
+        return 'idle'
+      }
       const out = []
       nodes.forEach((nd, i) => {
-        if (i) out.push(h('span', { key: 'lk' + i, className: 'dnp-flow-link', 'aria-hidden': 'true' }, h('i', null)))
-        out.push(h('div', {
-          key: 'nd' + i, className: 'dnp-flow-node' + (nd.on ? ' is-on' : ''),
-          'data-tone': nd.tone || '', title: nd.title || '',
+        if (i) {
+          const ls = linkStateOf(nodes[i - 1], nd)
+          out.push(h('span', {
+            key: 'lk' + i,
+            className: 'dnp-flow-link is-' + ls,
+            'data-state': ls,
+            'aria-hidden': 'true',
+          },
+          h('span', { className: 'dnp-flow-track' },
+            h('i', { className: 'dnp-flow-beam' }),
+            h('i', { className: 'dnp-flow-beam is-delay' })),
+          ls === 'fail'
+            ? h('span', { className: 'dnp-flow-fault', title: '链路中断' }, h(Icon, { name: 'close', size: 9 }))
+            : h('span', { className: 'dnp-flow-arrow' }, h(Icon, { name: 'chevron', size: 11 }))))
+        }
+        const st = nd.state || (nd.on ? 'live' : 'idle')
+        const clickable = typeof nd.onClick === 'function'
+        const Tag = clickable ? 'button' : 'div'
+        out.push(h(Tag, {
+          key: 'nd' + i,
+          type: clickable ? 'button' : undefined,
+          className: 'dnp-flow-node is-' + st + (nd.on ? ' is-on' : '') + (clickable ? ' is-clickable' : ''),
+          'data-state': st,
+          'data-layer': nd.layerKey || '',
+          'data-tone': nd.tone || '',
+          'data-testid': nd.testid || undefined,
+          title: nd.title || '',
+          onClick: clickable ? nd.onClick : undefined,
         },
-        h('span', { className: 'dnp-flow-name' }, nd.label),
-        h('span', { className: 'dnp-flow-sub' }, nd.sub)))
+        h('div', { className: 'dnp-flow-top' },
+          h('span', { className: 'dnp-flow-layer' },
+            h('span', { className: 'dnp-flow-ico', 'aria-hidden': 'true' },
+              h(Icon, { name: nd.icon || 'chip', size: 12 })),
+            h('span', { className: 'dnp-flow-tag' }, nd.layer || '')),
+          h('span', { className: 'dnp-flow-badge' },
+            h('span', { className: 'dnp-flow-led', 'aria-hidden': 'true' }),
+            nd.badge || '')),
+        h('div', { className: 'dnp-flow-copy' },
+          h('span', { className: 'dnp-flow-name' }, nd.label),
+          h('span', { className: 'dnp-flow-sub' }, nd.sub))))
       })
-      return h('div', { className: 'dnp-flow' + (live ? ' is-live' : ''), 'data-testid': 'dnp-flow' }, out)
+      return h('div', { className: 'dnp-flow-wrap', 'data-testid': 'dnp-flow' },
+        summary
+          ? h('div', { className: 'dnp-flow-bar' },
+            h('div', { className: 'dnp-flow-bar-left' },
+              h('span', { className: 'dnp-flow-title' }, '实时链路诊断'),
+              h('span', { className: 'dnp-flow-verdict is-' + (summary.tone || 'ready'), 'data-testid': 'dnp-flow-verdict' },
+                h('span', { className: 'dnp-flow-verdict-dot', 'aria-hidden': 'true' }),
+                summary.text)),
+            summary.actionLabel && typeof summary.onAction === 'function'
+              ? h('button', { type: 'button', className: 'dnp-flow-action', onClick: summary.onAction },
+                summary.actionLabel,
+                h(Icon, { name: 'chevron', size: 11 }))
+              : h('span', { className: 'dnp-flow-legend' }, '硬件 · 软件 · 模型 · 端点'))
+          : null,
+        h('div', { className: 'dnp-flow' + (live ? ' is-live' : '') }, out))
     }
 
     /**
-     * 1.9.115：英雄区左侧的负载圆环（控制台外观）。
+     * 3.0：英雄区左侧的实时负载仪表环（带外圈呼吸轨道与弹簧过渡弧）。
      * 数据与侧边栏同源（useLoadPassive 单例轮询）；拿不到指标时显示「—」，不画假的 0。
      */
     function HeroGauge({ view }) {
@@ -4216,118 +2638,394 @@ font-size:15px;line-height:18px;background:transparent;color:var(--dsw-alias-lab
       const vram = load ? numOrNull(load.vramPct) : null
       const value = util != null ? util : vram
       const label = util != null ? 'GPU' : vram != null ? 'VRAM' : 'LOAD'
-      const pct = value == null ? 0 : Math.max(0, Math.min(100, value))
+      const hasVal = value != null
+      const pct = hasVal ? Math.max(0, Math.min(100, value)) : 0
       const R = 42
       const C = Math.round(2 * Math.PI * R * 10) / 10
-      const tone = view && (view.tone === 'err' || view.tone === 'fail') ? 'fail' : ''
-      return h('div', { className: 'dnp-gauge', 'data-testid': 'dnp-hero-gauge', 'data-tone': tone },
+      const live = !!(view && (view.live || view.key === 'starting' || view.key === 'switching'))
+      const tone = view && (view.tone === 'err' || view.tone === 'fail') ? 'fail'
+        : hasVal && value > 90 ? 'fail'
+          : hasVal && value > 70 ? 'warn'
+            : live ? 'ok' : ''
+      return h('div', { className: 'dnp-gauge' + (live ? ' is-live' : '') + (hasVal ? '' : ' is-empty'), 'data-testid': 'dnp-hero-gauge', 'data-tone': tone },
         h('svg', { viewBox: '0 0 104 104', 'aria-hidden': 'true' },
+          h('circle', { className: 'orbit', cx: 52, cy: 52, r: 48 }),
           h('circle', { className: 'track', cx: 52, cy: 52, r: R }),
-          h('circle', {
+          hasVal ? h('circle', {
             className: 'arc', cx: 52, cy: 52, r: R,
             strokeDasharray: C,
             strokeDashoffset: C - (C * pct) / 100,
-          })),
+          }) : null),
         h('div', { className: 'dnp-gauge-center' },
-          h('div', { className: 'dnp-gauge-num' }, value == null ? '—' : String(Math.round(value))),
-          h('div', { className: 'dnp-gauge-unit' }, label + ' %')))
+          h('div', { className: 'dnp-gauge-num' }, hasVal ? String(Math.round(value)) : '—'),
+          h('div', { className: 'dnp-gauge-unit' }, label + (hasVal ? ' %' : ''))))
     }
-    function ConsoleCard({ view, slots, c, rt, backendId }) {
+
+    /**
+     * 3.0 首屏右侧实时遥测 HUD 卡片：大号仪表环 + 2×2 实时微指标格。
+     * 只用 useLoadPassive() 做被动订阅，绝不自起轮询器；无数据时如实显示「—」。
+     */
+    function HeroHud({ view }) {
       const load = useLoadPassive()
-      const series = useLoadSeries(load)
-      const util = load ? numOrNull(load.util) : null
       const vram = load ? numOrNull(load.vramPct) : null
       const temp = load ? numOrNull(load.tempC) : null
       const power = load ? numOrNull(load.powerW) : null
       const busyN = load ? (Number(load.busy) || 0) : null
+      const live = !!(view && (view.live || view.key === 'starting' || view.key === 'switching'))
+      const hudCell = (label, val, unit, tone) => h('div', { className: 'dnp-hud-cell', 'data-tone': tone || '' },
+        h('span', { className: 'dnp-hud-cell-label' }, label),
+        h('span', { className: 'dnp-hud-cell-val' + (val == null ? ' is-empty' : '') },
+          val == null ? '—' : val,
+          val != null && unit ? h('small', { className: 'dnp-hud-cell-unit' }, unit) : null))
+      return h('aside', { className: 'hc-hud' + (live ? ' is-live' : ''), 'data-testid': 'dnp-hero-hud', 'aria-label': '实时硬件负载' },
+        h('div', { className: 'hc-hud-head' },
+          h('span', { className: 'hc-hud-title' }, '实时负载'),
+          h(Pill, { tone: live ? 'ok' : 'neutral' }, live ? 'LIVE' : 'STANDBY')),
+        h('div', { className: 'dnp-hud-gauge-wrap' }, h(HeroGauge, { view })),
+        h('div', { className: 'dnp-hud-grid' },
+          hudCell('显存', vram == null ? null : String(Math.round(vram)), '%', band(vram, 92, 80)),
+          hudCell('温度', temp == null ? null : String(Math.round(temp)), '°C', band(temp, 85, 75)),
+          hudCell('功耗', power == null ? null : String(Math.round(power)), 'W', ''),
+          hudCell('并发', busyN == null ? null : String(busyN), '', busyN ? 'info' : '')))
+    }
+    function ConsoleCard({ view, slots, c, rt, backendId, embedded, scheduler, health, backends, conflict, goto }) {
+      const load = useLoadPassive()
+      const seriesMap = useLoadSeriesMap(load)
+      const [selectedGpuId, setSelectedGpuIdState] = useState(() => loadStore.getSelectedGpuId())
+      const setSelectedGpuId = (id) => {
+        loadStore.setSelectedGpuId(id)
+        setSelectedGpuIdState(id)
+      }
+      const gpuList = normalizeGpuList(load && load.gpus)
+      const activeGpu = gpuList.length
+        ? (gpuList.find((g) => g.id === selectedGpuId) || gpuList.find((g) => g.source === 'nvidia-smi') || gpuList[0])
+        : null
+      const metric = activeGpu || load || null
+      const series = (activeGpu && seriesMap[activeGpu.id]) ? seriesMap[activeGpu.id] : (seriesMap.__default__ || [])
       const npuOnly = !!(load && load.source === 'busy-only')
+      const isIdleSample = !!(load && load.source === 'idle')
+      const util = (!activeGpu && isIdleSample) ? null : (metric ? numOrNull(metric.util) : null)
+      const vram = metric ? numOrNull(metric.vramPct) : null
+      const temp = metric ? numOrNull(metric.tempC) : null
+      const power = metric ? numOrNull(metric.powerW) : null
+      const busyN = load ? (Number(load.busy) || 0) : null
       const noMetric = !!(load && load.available === false)
+      const srcKey = activeGpu ? activeGpu.source : (load && load.source)
       const srcText = !load
         ? (loadStore.isRunning() ? '正在读取…' : '遥测未启动（侧边栏入口未渲染）')
         : noMetric ? (load.note || '当前框架没有可读的指标')
-          : (LOAD_SOURCE_TEXT[load.source] || load.source || '未知来源')
+          : (LOAD_SOURCE_TEXT[srcKey] || srcKey || '未知来源')
+
+      // 按真实数据源与显卡品牌给出准确的空值说明（区分空闲省电 / Windows 计数器 / NPU / 驱动未上报）
+      const missingNote = (kind) => {
+        if (!load) return '等待采样'
+        if (isIdleSample) return '待机省电未采样'
+        if (npuOnly) return 'NPU 无公开接口'
+        if (srcKey === 'gpu-counter') {
+          if (kind === 'vram') return '计数器未返回显存'
+          if (kind === 'temp') return 'Windows 计数器不提供'
+          if (kind === 'power') return 'Windows 计数器不提供'
+        }
+        if (srcKey === 'nvidia-smi') return '该显卡驱动未上报'
+        return '当前设备未提供'
+      }
+
+      // 温层共享内存池（RAM Pool）指标，与统一分层运行池同源
+      const budgets = scheduler && scheduler.budgets
+      const pool = scheduler && scheduler.pool
+      const ramTotalMB = budgets ? (Number(budgets.totalRamMB) || 0) : 0
+      const ramFreeMB = budgets ? (Number(budgets.freeRamMB) || 0) : 0
+      const ramUsedMB = ramTotalMB > 0 ? Math.max(0, ramTotalMB - ramFreeMB) : 0
+      const warmUsedMB = pool && pool.warmUsedMB != null ? (Number(pool.warmUsedMB) || 0) : (budgets ? ramUsedMB : null)
+      const warmBudgetMB = pool && Number(pool.warmBudgetMB) > 0
+        ? Number(pool.warmBudgetMB)
+        : (budgets && Number(budgets.ramBudgetMB) > 0 ? Number(budgets.ramBudgetMB) : (ramTotalMB > 0 ? ramTotalMB : null))
+      const ramPct = (warmUsedMB != null && warmBudgetMB > 0)
+        ? Math.min(100, Math.round((warmUsedMB / warmBudgetMB) * 1000) / 10)
+        : null
+      const ramHistRef = useRef([])
+      if (ramPct != null) {
+        const prev = ramHistRef.current
+        if (!prev.length || prev[prev.length - 1] !== ramPct || prev.length < 2) {
+          ramHistRef.current = prev.concat([ramPct]).slice(-TELE_CAP)
+        }
+      }
+      const fmtRam = (mb) => {
+        const n = Number(mb)
+        if (!Number.isFinite(n) || n < 0) return '—'
+        return n >= 1024 ? ((n / 1024).toFixed(1) + ' GB') : (Math.round(n) + ' MB')
+      }
 
       const col = (key) => series.map((s) => s[key])
       const running = view.key === 'running' || view.key === 'warm'
+      const paused = c && c.runtimeEnabled === false
       const loaded = slots.filter((x) => x && x.ready).length
+      const loadingCount = slots.filter((x) => x && (x.starting || slotLoadState(x) === 'loading')).length
       const mode = modeOf(backendId)
       const port = rt.front
         ? rt.front.replace(/^https?:\/\//, '').replace(/\/v1$/, '')
         : (c.runtimePort || c.actualPort || '—')
-      const flowNodes = [
-        {
-          label: '模型',
-          sub: slots.length ? (loaded + ' / ' + slots.length + ' 已加载') : '尚未挂载',
-          on: running,
-        },
-        {
-          label: mode ? mode.short : '推理后端',
-          sub: mode ? mode.device : String(backendId || '—'),
-          on: running, tone: 'ok',
-          title: mode ? mode.label : String(backendId || ''),
-        },
-        {
-          label: 'OpenAI 端点',
-          sub: running ? String(port) : '未监听',
-          on: running, tone: 'ok',
-        },
-      ]
 
-      return h(Card, {
-        title: h(React.Fragment, null, h(Icon, { name: 'chip' }), '实时遥测'),
-        side: h('span', { className: 'dnp-console-src', 'data-testid': 'dnp-console-src' },
-          '数据源：' + srcText + ' · 每 2 秒采样'),
-        testid: 'dnp-console-card',
-        children: h(React.Fragment, null,
-          h('div', { className: 'dnp-tele' },
-            h(TeleTile, {
-              testid: 'dnp-tile-util', label: '利用率', unit: '%',
-              value: util == null ? null : String(Math.round(util)),
-              note: util == null ? (npuOnly ? 'NPU 无公开接口' : '暂无数据') : '',
-              tone: util == null ? '' : (util > 90 ? 'fail' : util > 70 ? 'warn' : util > 35 ? 'ok' : 'info'),
-              values: col('util'),
-            }),
-            h(TeleTile, {
-              testid: 'dnp-tile-vram', label: '显存占用', unit: '%',
-              value: vram == null ? null : String(Math.round(vram * 10) / 10),
-              note: load && load.vramUsedMB != null && load.vramTotalMB
-                ? (Math.round(load.vramUsedMB) + ' / ' + Math.round(load.vramTotalMB) + ' MiB')
-                : (vram == null ? '此框架不提供' : ''),
-              tone: band(vram, 92, 80),
-              values: col('vram'),
-            }),
-            h(TeleTile, {
-              testid: 'dnp-tile-temp', label: '温度', unit: '°C',
-              value: temp == null ? null : String(Math.round(temp)),
-              note: temp == null ? '此框架不提供' : '',
-              tone: band(temp, 85, 75),
-              values: col('temp'),
-            }),
-            h(TeleTile, {
-              testid: 'dnp-tile-power', label: '功耗', unit: 'W',
-              value: power == null ? null : String(Math.round(power * 10) / 10),
-              note: power == null ? '此框架不提供' : '',
-              tone: '',
-              values: col('power'),
-            }),
-            h(TeleTile, {
-              testid: 'dnp-tile-busy', label: '并发请求', unit: '',
-              value: busyN == null ? null : String(busyN),
-              note: busyN == null ? '暂无数据' : (busyN ? '正在处理' : '空闲'),
-              tone: busyN ? 'info' : '',
-              values: col('busy'),
-            })),
-          h(FlowRail, { nodes: flowNodes, live: running }),
-          h('div', { className: 'dnp-chart-head' },
-            h('span', { className: 'dnp-chart-key is-util' }, h('i', null), '利用率 ',
-              h('b', null, util == null ? '—' : Math.round(util) + '%')),
-            h('span', { className: 'dnp-chart-key is-vram' }, h('i', null), '显存 ',
-              h('b', null, vram == null ? '—' : Math.round(vram) + '%')),
-            h('span', null, '最近 ' + series.length + ' 次采样')),
-          series.length >= 2
-            ? h(TeleChart, { series })
-            : h('div', { className: 'dnp-chart-empty' }, '正在采集，首次读数到达后开始绘制曲线。')),
+      // 四段实时链路诊断：硬件层 → 软件/引擎层 → 模型槽位 → OpenAI 端点
+      const hItems = (health && Array.isArray(health.items)) ? health.items : []
+      const hById = (id) => hItems.find((x) => x && x.id === id)
+      const isFailItem = (it) => !!(it && (it.state === 'fail' || it.state === 'err'))
+      const isWarnItem = (it) => !!(it && it.state === 'warn')
+      const errSlots = slots.filter((x) => x && !x.ready && x.lastError && x.lastError.message)
+      const oomSlot = errSlots.find((x) => Number(x.lastError.status) === 507 || /out of memory|\boom\b|cuda.*alloc|hip.*alloc|vulkan.*memory|显存不足/i.test(String(x.lastError.message || '')))
+      const depSlot = errSlots.find((x) => /\bdll\b|cublas|cudart|rocblas|vulkan-1|not found|找不到/i.test(String(x.lastError.message || '')))
+      const physGpus = extractPhysGpus(health, backends)
+      const schedGpus = (scheduler && Array.isArray(scheduler.gpus)) ? scheduler.gpus : []
+      const hwTag = resolveModelDeviceTag({
+        backend: backendId,
+        preferredGpu: c && c.preferredGpu,
+        computeBase: c && c.computeBase,
+        gpus: physGpus.length ? physGpus : schedGpus,
+        physGpus,
+        backends,
       })
+      const hwLabel = (hwTag && hwTag.text) || (mode ? mode.device : '算力设备')
+      const needNpu = backendId === 'flm' || backendId === 'amd-hybrid'
+      const gpuHealth = hById('gpu')
+      const npuHealth = hById('npu')
+      const devHealth = hById('device')
+      const hwFail = isFailItem(devHealth) ? devHealth : (needNpu && isFailItem(npuHealth) ? npuHealth : (isFailItem(gpuHealth) ? gpuHealth : null))
+      const hwWarn = isWarnItem(devHealth) ? devHealth : (needNpu && isWarnItem(npuHealth) ? npuHealth : (isWarnItem(gpuHealth) ? gpuHealth : null))
+      let hwState = running ? 'live' : 'ready'
+      let hwBadge = running ? '运行中' : '正常'
+      let hwSub = running
+        ? ([util != null ? ('负载 ' + Math.round(util) + '%') : '', temp != null ? (Math.round(temp) + '°C') : ''].filter(Boolean).join(' · ') || '算力正常')
+        : '设备与驱动就绪'
+      if (oomSlot) {
+        hwState = 'fail'; hwBadge = '显存不足'; hwSub = '显存分配失败 (OOM)'
+      } else if (hwFail) {
+        hwState = 'fail'; hwBadge = '硬件异常'; hwSub = hwFail.detail || '硬件探测异常'
+      } else if (temp != null && temp > 85) {
+        hwState = 'warn'; hwBadge = '高温告警'; hwSub = Math.round(temp) + '°C · 温度偏高'
+      } else if (vram != null && vram > 92) {
+        hwState = 'warn'; hwBadge = '显存吃紧'; hwSub = '显存 ' + Math.round(vram) + '% 接近上限'
+      } else if (hwWarn) {
+        hwState = 'warn'; hwBadge = '硬件提示'; hwSub = hwWarn.detail || '硬件状态待检查'
+      }
+
+      const bkList = (backends && Array.isArray(backends.list)) ? backends.list : []
+      const bkEntry = bkList.find((b) => b && b.id === backendId)
+      const bkMissing = !!(backendId && bkEntry && bkEntry.installed === false)
+      const rtHealth = hById('runtime')
+      const flmHealth = hById('flm')
+      const hyHealth = hById('hybrid')
+      const dataHealth = hById('dataRoot')
+      const jobHealth = hById('job')
+      const swFail = (backendId === 'flm' && isFailItem(flmHealth)) ? flmHealth : (isFailItem(dataHealth) ? dataHealth : (isFailItem(rtHealth) ? rtHealth : (isFailItem(jobHealth) ? jobHealth : null)))
+      const swWarn = (backendId === 'flm' && isWarnItem(flmHealth)) ? flmHealth : ((backendId === 'amd-hybrid' && isWarnItem(hyHealth)) ? hyHealth : (isWarnItem(rtHealth) ? rtHealth : null))
+      let swState = running ? 'live' : 'ready'
+      let swBadge = running ? '运行中' : '就绪'
+      let swSub = running ? (busyN > 0 ? ('推理中 · ' + busyN + ' 并发') : '引擎进程在线') : '按需调度待命'
+      if (depSlot) {
+        swState = 'fail'; swBadge = '缺依赖'; swSub = '缺少运行库或 DLL 组件'
+      } else if (bkMissing) {
+        swState = 'fail'; swBadge = '未安装'; swSub = (mode ? mode.short : backendId) + ' 运行时未安装'
+      } else if (swFail) {
+        swState = 'fail'; swBadge = '软件异常'; swSub = swFail.detail || '运行时环境异常'
+      } else if (view.key === 'error' && !oomSlot) {
+        swState = 'fail'; swBadge = '运行异常'; swSub = '最近一次推理进程报错'
+      } else if (paused) {
+        swState = 'warn'; swBadge = '已暂停'; swSub = '按需自动拉起已关闭'
+      } else if (view.key === 'switching' || view.key === 'starting' || view.key === 'stopping') {
+        swState = 'warn'
+        swBadge = view.key === 'switching' ? '切换中' : (view.key === 'stopping' ? '停止中' : '启动中')
+        swSub = '正在调度引擎进程'
+      } else if (swWarn) {
+        swState = 'warn'; swBadge = '软件提示'; swSub = swWarn.detail || '运行时待检查'
+      }
+
+      const modHealth = hById('models')
+      let mdState = loaded > 0 ? 'live' : 'ready'
+      let mdBadge = loaded > 0 ? '已加载' : '待命'
+      let mdSub = loaded > 0 ? (loaded + ' / ' + slots.length + ' 运行中') : (slots.length + ' 个按需待命')
+      if (errSlots.length > 0) {
+        mdState = 'fail'; mdBadge = '加载失败'; mdSub = errSlots.length + ' 个模型加载异常'
+      } else if (!slots.length) {
+        mdState = 'warn'; mdBadge = '未挂载'; mdSub = '尚未挂载本地模型'
+      } else if (loadingCount > 0) {
+        mdState = 'warn'; mdBadge = '加载中'; mdSub = '正在载入 ' + loadingCount + ' 个模型'
+      } else if (isWarnItem(modHealth)) {
+        mdState = 'warn'; mdBadge = '文件缺失'; mdSub = modHealth.detail || '部分槽位模型缺失'
+      }
+
+      const portHealth = hById('port')
+      const panelHealth = hById('panel')
+      const epFail = isFailItem(portHealth) ? portHealth : (isFailItem(panelHealth) ? panelHealth : null)
+      const epWarn = isWarnItem(portHealth) ? portHealth : null
+      let epState = running ? 'live' : 'ready'
+      let epBadge = busyN > 0 ? '处理中' : (running ? '在线' : '就绪')
+      let epSub = busyN > 0 ? (busyN + ' 并发 · ' + port) : String(port)
+      if (conflict) {
+        epState = 'fail'; epBadge = '配置冲突'; epSub = '409 冲突，请刷新状态'
+      } else if (epFail) {
+        epState = 'fail'; epBadge = '端点异常'; epSub = epFail.detail || '端口或面板路由异常'
+      } else if (paused) {
+        epState = 'warn'; epBadge = '已暂停'; epSub = '暂停自动拉起 · ' + port
+      } else if (epWarn) {
+        epState = 'warn'; epBadge = '端口提示'; epSub = epWarn.detail || String(port)
+      }
+
+      const hwNode = {
+        testid: 'dnp-flow-hw',
+        layerKey: 'hw', layer: '硬件', icon: 'chip',
+        label: hwLabel, sub: hwSub, state: hwState, badge: hwBadge,
+        on: hwState === 'live', title: '硬件层：' + hwLabel + ' · ' + hwSub,
+        onClick: (hwState === 'fail' || hwState === 'warn') && goto ? () => goto('diag') : null,
+      }
+      const swNode = {
+        testid: 'dnp-flow-sw',
+        layerKey: 'sw', layer: '软件', icon: 'cpu',
+        label: mode ? (mode.short + ' 引擎') : '推理引擎', sub: swSub, state: swState, badge: swBadge,
+        on: swState === 'live', title: '软件/引擎层：' + (mode ? mode.label : String(backendId || '')) + ' · ' + swSub,
+        onClick: (swState === 'fail' || swState === 'warn') && goto ? () => goto(bkMissing ? 'models' : 'diag') : null,
+      }
+      const mdNode = {
+        testid: 'dnp-flow-model',
+        layerKey: 'model', layer: '模型', icon: 'layers',
+        label: '模型槽位', sub: mdSub, state: mdState, badge: mdBadge,
+        on: mdState === 'live', title: '模型层：' + mdSub,
+        onClick: (mdState === 'fail' || mdState === 'warn') && goto ? () => goto(mdState === 'fail' ? 'diag' : 'models') : null,
+      }
+      const epNode = {
+        testid: 'dnp-flow-api',
+        layerKey: 'api', layer: '端点', icon: 'network',
+        label: 'OpenAI 端点', sub: epSub, state: epState, badge: epBadge,
+        on: epState === 'live', title: '服务端点：' + epSub,
+        onClick: (epState === 'fail' || epState === 'warn') && goto ? () => goto('diag') : null,
+      }
+      const flowNodes = [hwNode, swNode, mdNode, epNode]
+      const failNode = flowNodes.find((n) => n.state === 'fail')
+      const warnNode = flowNodes.find((n) => n.state === 'warn')
+      const flowSummary = failNode
+        ? {
+          tone: 'fail',
+          text: (failNode.layerKey === 'hw' ? '硬件问题：' : failNode.layerKey === 'sw' ? '软件问题：' : (failNode.layer + '异常：')) + failNode.sub,
+          actionLabel: (failNode.layerKey === 'sw' && bkMissing) ? '去安装引擎' : '查看诊断',
+          onAction: goto ? () => goto((failNode.layerKey === 'sw' && bkMissing) ? 'models' : 'diag') : null,
+        }
+        : warnNode
+          ? {
+            tone: 'warn',
+            text: (warnNode.layerKey === 'hw' ? '硬件提示：' : warnNode.layerKey === 'sw' ? '软件提示：' : (warnNode.layer + '提示：')) + warnNode.sub,
+            actionLabel: goto ? '查看详情' : null,
+            onAction: goto ? () => goto(warnNode.layerKey === 'model' ? 'models' : 'diag') : null,
+          }
+          : (busyN > 0
+            ? { tone: 'live', text: '全链路畅通 · 正在处理 ' + busyN + ' 个推理请求' }
+            : (running
+              ? { tone: 'live', text: '全链路正常 · 硬件与软件运行中' }
+              : { tone: 'ready', text: '全链路正常 · 硬件与软件按需就绪' }))
+
+      const gpuStrip = gpuList.length >= 2
+        ? h('div', { className: 'dnp-gpu-strip', 'data-testid': 'dnp-gpu-strip', role: 'tablist', 'aria-label': '显卡切换' },
+          gpuList.map((g) => {
+            const isAct = activeGpu && activeGpu.id === g.id
+            const u = numOrNull(g.util)
+            const v = numOrNull(g.vramPct)
+            return h('button', {
+              key: g.id, type: 'button', role: 'tab', 'aria-selected': !!isAct,
+              className: 'dnp-gpu-chip' + (isAct ? ' is-active' : ''),
+              'data-testid': 'dnp-gpu-chip-' + g.index,
+              onClick: () => setSelectedGpuId(g.id),
+            },
+            h('span', { className: 'dnp-gpu-chip-id' }, 'GPU' + g.index),
+            h('span', { className: 'dnp-gpu-chip-name' }, g.name),
+            h('span', { className: 'dnp-gpu-chip-stat' },
+              '利用率 ' + (u == null ? '—' : Math.round(u) + '%')),
+            h('span', { className: 'dnp-gpu-chip-stat' },
+              '显存 ' + (v == null ? '—' : Math.round(v) + '%')))
+          }))
+        : null
+
+      const tilesBlock = h('div', { className: 'dnp-tele' },
+        h(TeleTile, {
+          testid: 'dnp-tile-util', label: '利用率', unit: '%',
+          value: util == null ? null : String(Math.round(util)),
+          note: util == null ? missingNote('util') : '',
+          tone: util == null ? '' : (util > 90 ? 'fail' : util > 70 ? 'warn' : util > 35 ? 'ok' : 'info'),
+          values: col('util'),
+        }),
+        h(TeleTile, {
+          testid: 'dnp-tile-vram', label: '显存占用', unit: '%',
+          value: vram == null ? null : String(Math.round(vram * 10) / 10),
+          note: metric && metric.vramUsedMB != null && metric.vramTotalMB
+            ? (Math.round(metric.vramUsedMB) + ' / ' + Math.round(metric.vramTotalMB) + ' MiB')
+            : (vram == null ? missingNote('vram') : ''),
+          tone: band(vram, 92, 80),
+          values: col('vram'),
+        }),
+        h(TeleTile, {
+          testid: 'dnp-tile-temp', label: '温度', unit: '°C',
+          value: temp == null ? null : String(Math.round(temp)),
+          note: temp == null ? missingNote('temp') : '',
+          tone: band(temp, 85, 75),
+          values: col('temp'),
+        }),
+        h(TeleTile, {
+          testid: 'dnp-tile-power', label: '功耗', unit: 'W',
+          value: power == null ? null : String(Math.round(power * 10) / 10),
+          note: power == null ? missingNote('power') : '',
+          tone: '',
+          values: col('power'),
+        }),
+        h(TeleTile, {
+          testid: 'dnp-tile-busy', label: '并发请求', unit: '',
+          value: busyN == null ? null : String(busyN),
+          note: busyN == null ? '暂无数据' : (busyN ? '正在处理' : '空闲'),
+          tone: busyN ? 'info' : '',
+          values: col('busy'),
+        }),
+        h(TeleTile, {
+          testid: 'dnp-tile-ram', label: '内存池', unit: '%',
+          value: ramPct == null ? null : String(Math.round(ramPct)),
+          note: (warmUsedMB != null && warmBudgetMB > 0)
+            ? (fmtRam(warmUsedMB) + ' / ' + fmtRam(warmBudgetMB))
+            : '等待读取',
+          tone: (ramPct == null || ramPct <= 0) ? '' : (ramPct > 90 ? 'fail' : ramPct > 75 ? 'warn' : 'info'),
+          values: ramHistRef.current,
+        }))
+
+      const chartBlock = h('div', { className: 'hc-deck-chart' },
+        h('div', { className: 'dnp-chart-head' },
+          h('span', { className: 'dnp-chart-key is-util' }, h('i', null), '利用率 ',
+            h('b', null, util == null ? '—' : Math.round(util) + '%')),
+          h('span', { className: 'dnp-chart-key is-vram' }, h('i', null), '显存 ',
+            h('b', null, vram == null ? '—' : Math.round(vram) + '%')),
+          h('span', { className: 'hc-chart-samples' }, '最近 ' + series.length + ' 次采样')),
+        series.length >= 2
+          ? h(TeleChart, { series })
+          : h('div', { className: 'dnp-chart-empty' }, '正在采集实时样本，首次读数到达后自动绘制双曲线。'))
+
+      if (embedded) {
+        return h('div', { className: 'hc-deck-console', 'data-testid': 'dnp-console-card', 'aria-label': '实时遥测控制台' },
+          h('div', { className: 'hc-deck-flow-bar' },
+            h(FlowRail, { nodes: flowNodes, live: running, summary: flowSummary })),
+          h('div', { className: 'hc-deck-subhead' },
+            h('div', { className: 'hc-deck-subhead-left' },
+              h('span', { className: 'hc-deck-label' }, h(Icon, { name: 'pulse', size: 13 }), '实时遥测'),
+              gpuStrip),
+            h('div', { className: 'hc-card-side', 'data-testid': 'dnp-console-src' },
+              '数据源：' + srcText + ' · 每 2 秒采样')),
+          h('div', { className: 'hc-deck-bento' },
+            tilesBlock,
+            chartBlock))
+      }
+
+      return h('section', { className: 'hc-card', 'data-testid': 'dnp-console-card', 'aria-label': '实时遥测控制台' },
+        h('div', { className: 'hc-card-head' },
+          h('div', { className: 'hc-card-title' }, h(Icon, { name: 'pulse', size: 15 }), '实时遥测与管线'),
+          h('div', { className: 'hc-card-side', 'data-testid': 'dnp-console-src' },
+            '数据源：' + srcText + ' · 每 2 秒采样')),
+        h('div', { className: 'hc-card-body' },
+          gpuStrip,
+          tilesBlock,
+          h(FlowRail, { nodes: flowNodes, live: running }),
+          chartBlock))
     }
 
     /* ------------------------------------------------------ pure utils --- */
@@ -4383,6 +3081,14 @@ font-size:15px;line-height:18px;background:transparent;color:var(--dsw-alias-lab
       if (v >= 1024 * 1024 * 1024) return (v / 1024 / 1024 / 1024).toFixed(1) + ' GB'
       return Math.round(v / 1024 / 1024) + ' MB'
     }
+    const hubSizeText = (bytes) => {
+      const v = Number(bytes) || 0
+      if (!v) return '0 B'
+      if (v >= 1024 * 1024 * 1024) return (v / 1024 / 1024 / 1024).toFixed(2) + ' GB'
+      if (v >= 1024 * 1024) return (v / 1024 / 1024).toFixed(1) + ' MB'
+      if (v >= 1024) return Math.round(v / 1024) + ' KB'
+      return v + ' B'
+    }
     /** OpenAI 兼容 Base URL：后端给什么用什么，只有缺 /v1 才补一次（1.3.2 去重语义） */
     function apiBaseOf(state) {
       const c = (state && state.config) || {}
@@ -4411,6 +3117,7 @@ font-size:15px;line-height:18px;background:transparent;color:var(--dsw-alias-lab
        *
        * 现在两条数据路径（数组 / {flm,gguf}）产出的形状必须一致。
        */
+      let list = []
       if (Array.isArray(raw)) {
         // 推断 backend 时要小心：扁平数组里**可能混着 FLM 项**。
         // GGUF 的特征是有 .gguf 文件名/路径，FLM 的特征是有 id 而没有 file。
@@ -4421,24 +3128,64 @@ font-size:15px;line-height:18px;background:transparent;color:var(--dsw-alias-lab
           if (m.id && !fileish) return { ...m, backend: 'flm' }
           return { ...m, backend: 'llamacpp' }
         }
-        return raw.map((m) => (m && typeof m === 'object' && m.backend ? m : infer(m)))
-      }
-      if (raw && typeof raw === 'object') {
+        list = raw.map((m) => (m && typeof m === 'object' && m.backend ? m : infer(m)))
+      } else if (raw && typeof raw === 'object') {
         const flm = Array.isArray(raw.flm) ? raw.flm : []
         const gguf = Array.isArray(raw.gguf) ? raw.gguf : []
         const strata = Array.isArray(raw.strata) ? raw.strata : []
-        return [
+        const tts = Array.isArray(raw.tts) ? raw.tts : []
+        list = [
           ...flm.map((m) => ({ ...m, backend: 'flm' })),
           ...gguf.map((m) => ({ ...m, backend: 'llamacpp' })),
           ...strata.map((m) => ({ ...m, backend: 'strata' })),
+          ...tts.map((m) => ({ ...m, backend: 'onnx-tts', installed: true })),
         ]
       }
-      return []
+      // 兜底合并 state.tts.models，确保即便后端 models 是旧扁平数组也不会漏掉 TTS 模型
+      const stateTts = (state && state.tts && Array.isArray(state.tts.models)) ? state.tts.models : []
+      if (stateTts.length) {
+        const seenTts = new Set(list.filter((m) => m && m.backend === 'onnx-tts').map((m) => String(m.id || m.path || m.name || '')))
+        for (const tm of stateTts) {
+          if (!tm) continue
+          const tid = String(tm.id || tm.path || tm.name || '')
+          if (tid && !seenTts.has(tid)) {
+            seenTts.add(tid)
+            list.push({ ...tm, backend: 'onnx-tts', installed: true })
+          }
+        }
+      }
+      const stateImgModels = (state && state.media && state.media.image && Array.isArray(state.media.image.models)) ? state.media.image.models : []
+      if (stateImgModels.length) {
+        const seenImg = new Set(list.filter((m) => m && m.backend === 'sd-image').map((m) => String(m.path || m.name || '')))
+        for (const im of stateImgModels) {
+          if (!im) continue
+          const iid = String(im.path || im.name || '')
+          if (iid && !seenImg.has(iid)) {
+            seenImg.add(iid)
+            list.push({ ...im, id: iid, backend: 'sd-image', installed: true })
+          }
+        }
+      }
+      const stateVidModels = (state && state.media && state.media.video && Array.isArray(state.media.video.models)) ? state.media.video.models : []
+      if (stateVidModels.length) {
+        const seenVid = new Set(list.filter((m) => m && m.backend === 'sd-video').map((m) => String(m.path || m.name || '')))
+        for (const vm of stateVidModels) {
+          if (!vm) continue
+          const vid = String(vm.path || vm.name || '')
+          if (vid && !seenVid.has(vid)) {
+            seenVid.add(vid)
+            list.push({ ...vm, id: vid, backend: 'sd-video', installed: true })
+          }
+        }
+      }
+      return list
     }
     function modelKey(m) {
       // 1.9.18：GGUF 的键优先用**文件名**，不要退到完整路径。
       // 用路径当 option.value 会同时造成两个问题：下拉框显示路径、
       // 以及后端按短名/路径匹配时对不上。
+      if (m.backend === 'onnx-tts' || m.backend === 'sd-image' || m.backend === 'sd-video') return String(m.path || m.id || m.name || '')
+      if (isStrataFramework(m.backend)) return String(m.path || m.file || m.id || m.name || '')
       if (m.backend === 'flm' || m.backend === 'amd-hybrid') return String(m.id || m.name || m.file || '')
       return String(m.file || m.name || m.path || '')
     }
@@ -4470,7 +3217,7 @@ font-size:15px;line-height:18px;background:transparent;color:var(--dsw-alias-lab
       return fromFile || '模型'
     }
     function backendTitle(b) {
-      const map = { flm: 'FLM · NPU', llamacpp: 'GGUF · llama.cpp', 'llamacpp-vulkan': 'GGUF · Vulkan', 'llamacpp-rocm': 'GGUF · ROCm', 'llamacpp-cuda': 'GGUF · CUDA', 'strata-cuda': 'GGUF · Strata CUDA', 'strata-hip': 'GGUF · Strata HIP', 'strata-sycl': 'GGUF · Strata SYCL', strata: 'GGUF · Strata', 'amd-hybrid': 'ONNX · AMD OGA' }
+      const map = { flm: 'FLM · NPU', llamacpp: 'GGUF · llama.cpp', 'llamacpp-vulkan': 'GGUF · Vulkan', 'llamacpp-rocm': 'GGUF · ROCm', 'llamacpp-cuda': 'GGUF · CUDA', 'strata-cuda': 'GGUF · Strata CUDA', 'strata-hip': 'GGUF · Strata HIP', 'strata-sycl': 'GGUF · Strata SYCL', strata: 'GGUF · Strata', 'amd-hybrid': 'ONNX · AMD OGA', 'onnx-tts': 'ONNX · 语音克隆', 'sd-image': 'SD · 本地生图', 'sd-video': 'SD · 本地生视频' }
       return map[b] || String(b || '未知来源')
     }
     /* ---- 1.8.0 多显卡：设备号/厂商/显存 的展示小工具 ---- */
@@ -4567,6 +3314,7 @@ font-size:15px;line-height:18px;background:transparent;color:var(--dsw-alias-lab
      */
     function gpuDisplayLabel(g, opts) {
       const o = opts || {}
+      if (!o.vramGB && !o.vramMB && g && g.canonicalName) return String(g.canonicalName)
       const name = String((g && (g.displayName || g.name)) || '')
       if (!name) return ''
       const vendor = gpuVendorTag(name, g && g.vendor)
@@ -4579,6 +3327,55 @@ font-size:15px;line-height:18px;background:transparent;color:var(--dsw-alias-lab
       // 型号里已经写了容量（如 `... 16GB`）就不再重复
       const cap = vramGB > 0 && !/\b\d+\s*G(?:B)?\b/i.test(model) ? ' ' + vramGB + 'G' : ''
       return ((vendor ? vendor + ' ' : '') + model + cap).trim()
+    }
+    /**
+     * 按后端设备串（如 `CUDA0: Tesla T10`）定位对应的物理卡对象，
+     * 供所有下拉框复用同一套 `GPU{n} · {规范名}（{设备id}）` 格式。
+     */
+    function findPhysGpuForDevice(bk, raw, physGpus) {
+      const list = Array.isArray(physGpus) ? physGpus : []
+      if (!list.length) return null
+      const parsed = parseDeviceId(raw)
+      const id = String(parsed.id || '')
+      for (let i = 0; i < list.length; i++) {
+        const g = list[i]
+        if (!g || !Array.isArray(g.devices)) continue
+        if (g.devices.some((d) => d && d.backend === bk && String(d.id || '') === id)) {
+          return { gpu: g, index: g.index != null ? Number(g.index) : i }
+        }
+      }
+      const rawVendor = gpuVendorTag(parsed.name || raw, '')
+      const norm = (s) => String(s || '').toLowerCase().replace(/[^a-z0-9]+/g, '')
+      const needle = norm(gpuModelText(parsed.name || raw))
+      if (needle) {
+        for (let i = 0; i < list.length; i++) {
+          const g = list[i]
+          if (!g) continue
+          const gv = gpuVendorTag(g.canonicalName || g.displayName || g.name, g.vendor)
+          if (rawVendor && gv && rawVendor !== gv) continue
+          const gn = norm(gpuModelText(g.canonicalName || g.displayName || g.name))
+          if (gn && (gn.includes(needle) || needle.includes(gn))) {
+            return { gpu: g, index: g.index != null ? Number(g.index) : i }
+          }
+        }
+      }
+      if (rawVendor) {
+        const sameVendor = []
+        for (let i = 0; i < list.length; i++) {
+          const g = list[i]
+          if (!g) continue
+          const gv = gpuVendorTag(g.canonicalName || g.displayName || g.name, g.vendor)
+          if (gv === rawVendor) sameVendor.push({ gpu: g, index: g.index != null ? Number(g.index) : i })
+        }
+        if (sameVendor.length === 1) return sameVendor[0]
+      }
+      return null
+    }
+    /** 全 UI 统一的显卡下拉项格式：`GPU1 · NVIDIA Tesla T10 16G` 或 `GPU1 · NVIDIA Tesla T10 16G（CUDA0）` */
+    function formatGpuOption(g, idx, backendDevId) {
+      const gi = (g && g.index != null) ? Number(g.index) : idx
+      const base = 'GPU' + gi + ' · ' + gpuDisplayLabel(g)
+      return backendDevId ? (base + '（' + backendDevId + '）') : base
     }
     /**
      * ECC 标记：只有 NVIDIA 的数据中心卡才有 ECC。
@@ -4743,7 +3540,21 @@ font-size:15px;line-height:18px;background:transparent;color:var(--dsw-alias-lab
          * 「未安装」——用户反馈的「推理运行时还是没有 strata 框架」有一半是这个原因。
          */
         strata: b.strata || null,
+        hardware: b.hardware || null,
+        deviceInventory: b.deviceInventory || null,
       }
+    }
+    /** 兼容真实后端 { inventory: [{backend, devices, error}] } 与扁平映射 { [bk]: {devices, error} } */
+    function inventoryForBackend(backends, bk) {
+      if (!backends || !bk) return null
+      const di = backends.deviceInventory
+      if (di && Array.isArray(di.inventory)) {
+        const hit = di.inventory.find((x) => x && (x.backend === bk || x.id === bk))
+        if (hit) return hit
+      }
+      if (di && typeof di === 'object' && di[bk] && typeof di[bk] === 'object') return di[bk]
+      const list = Array.isArray(backends.list) ? backends.list : []
+      return list.find((x) => x && x.id === bk) || null
     }
     function healthOf(state) {
       const raw = (state && state.health) || {}
@@ -4799,7 +3610,7 @@ font-size:15px;line-height:18px;background:transparent;color:var(--dsw-alias-lab
           : s.ready ? '已就绪'
             : slotLoadState(s) === 'unloaded' ? '未加载'
               : s.running ? '引擎运行中'
-                : '未运行'
+                : '待命中'
     const slotTone = (s) => !s ? 'idle'
       : s.starting ? 'warn'
         : slotLoadState(s) === 'loading' ? 'warn'
@@ -4820,6 +3631,27 @@ font-size:15px;line-height:18px;background:transparent;color:var(--dsw-alias-lab
         checkedAt: Number(st.checkedAt) || 0,
         error: String(st.error || ''),
       } : null
+      const sdRaw = (u.sd && typeof u.sd === 'object') ? u.sd : null
+      const sd = sdRaw ? {
+        installed: sdRaw.installed === true,
+        variant: String(sdRaw.variant || ''),
+        current: String(sdRaw.current || ''),
+        latest: String(sdRaw.latest || ''),
+        available: sdRaw.available === true,
+        checked: sdRaw.checked === true,
+        checkedAt: Number(sdRaw.checkedAt) || 0,
+        error: String(sdRaw.error || ''),
+      } : null
+      const ttsRaw = (u.tts && typeof u.tts === 'object') ? u.tts : null
+      const tts = ttsRaw ? {
+        installed: ttsRaw.installed === true,
+        current: String(ttsRaw.current || ''),
+        latest: String(ttsRaw.latest || ''),
+        available: ttsRaw.available === true,
+        checked: ttsRaw.checked === true,
+        checkedAt: Number(ttsRaw.checkedAt) || 0,
+        error: String(ttsRaw.error || ''),
+      } : null
       return {
         items: Array.isArray(u.items) ? u.items : [],
         errors: Array.isArray(u.errors) ? u.errors.filter(Boolean) : [],
@@ -4828,6 +3660,8 @@ font-size:15px;line-height:18px;background:transparent;color:var(--dsw-alias-lab
         mirror: String(u.mirror || ''),
         progress: u.progress || null,
         strata,
+        sd,
+        tts,
       }
     }
     function startupArgsOf(state) {
@@ -4876,7 +3710,7 @@ font-size:15px;line-height:18px;background:transparent;color:var(--dsw-alias-lab
      * 这里从 line 兜底解析出阶段和百分比（后端解析器同步修复，双保险）。
      */
     function strataUpdateDisplay(st) {
-      if (!st || typeof st !== 'object') return { percent: null, stage: '' }
+      if (!st || typeof st !== 'object') return { running: false, label: '', percent: null, stage: '', error: '' }
       const valid = (v) => typeof v === 'number' && Number.isFinite(v) ? Math.max(0, Math.min(100, v)) : null
       let percent = valid(st.percent)
       let stage = String(st.phaseLabel || '')
@@ -4886,7 +3720,8 @@ font-size:15px;line-height:18px;background:transparent;color:var(--dsw-alias-lab
         const target = String(m[2]).replace(/^for\s+/i, '')
         stage = '下载 ' + (/^engine$/i.test(m[1]) ? '引擎' : 'Control') + ' ' + target + '：' + percent + '%'
       }
-      return { percent, stage }
+      const error = st.state === 'error' ? String(st.error || st.reason || '') : ''
+      return { running: st.state === 'running', label: stage, percent, stage, error }
     }
     function runtimeView(state, overlay) {
       if (!state) return { key: 'loading', stage: 'loading', text: '正在读取状态', tone: '', live: false }
@@ -4930,7 +3765,7 @@ font-size:15px;line-height:18px;background:transparent;color:var(--dsw-alias-lab
       if (rt.slots.some((s) => s && !s.starting && slotLoadState(s) === 'loading')) {
         return { key: 'starting', stage: 'loading-model', text: '模型加载中', tone: 'warn', live: false }
       }
-      const liveIds = overlay && overlay.until > Date.now() ? overlay.ids : []
+      const liveIds = overlay && overlay.until > Date.now() && Array.isArray(overlay.ids) ? overlay.ids : []
       const live = rt.slots.filter((s) => s && (s.ready === true || liveIds.indexOf(s.id) >= 0))
       if (live.length) return { key: 'running', stage: 'ready', text: '推理已就绪', tone: 'ok', live: true }
       /**
@@ -4940,7 +3775,7 @@ font-size:15px;line-height:18px;background:transparent;color:var(--dsw-alias-lab
       const engineUp = rt.slots.some((s) => s && s.running)
         || rt.routers.some((r) => r && r.ready)
       if (engineUp) return { key: 'warm', stage: 'loading-model', text: '引擎已启动 · 模型未加载', tone: 'warn', live: false }
-      return { key: 'idle', stage: 'idle', text: '未运行', tone: 'idle', live: false }
+      return { key: 'idle', stage: 'idle', text: '待命中', tone: 'idle', live: false }
     }
     function selectionFrom(state) {
       const c = (state && state.config) || {}
@@ -4991,6 +3826,64 @@ font-size:15px;line-height:18px;background:transparent;color:var(--dsw-alias-lab
           strataIdleUnloadSec: String(c.lazyLoad && c.lazyLoad.strataIdleUnloadSec != null ? c.lazyLoad.strataIdleUnloadSec : 300),
           strataMinFreeVramMB: String(c.lazyLoad && c.lazyLoad.strataMinFreeVramMB != null ? c.lazyLoad.strataMinFreeVramMB : 1024),
         },
+        computeBase: /^(vulkan|cuda|rocm)$/.test(String(c.computeBase || '').toLowerCase()) ? String(c.computeBase).toLowerCase() : '',
+        preferredGpu: c.preferredGpu != null && /^(?:\d+(?:,\d+)*|cpu)$/i.test(String(c.preferredGpu).trim()) ? String(c.preferredGpu).trim().toLowerCase() : '',
+        advancedHardwareMode: c.advancedHardwareMode === true,
+        tts: {
+          enabled: !!(c.tts && c.tts.enabled),
+          provider: String((c.tts && c.tts.provider) || 'auto'),
+          deviceId: String((c.tts && c.tts.deviceId) || ''),
+          model: String((c.tts && c.tts.model) || ''),
+          runtimeExe: String((c.tts && c.tts.runtimeExe) || ''),
+          alias: String((c.tts && c.tts.alias) || 'tts'),
+          keepLoaded: !!(c.tts && c.tts.keepLoaded),
+          tasks: Array.isArray(c.tts && c.tts.tasks) ? c.tts.tasks.slice() : ['tts', 'voice-clone'],
+          idleSec: String(c.tts && c.tts.idleSec != null ? c.tts.idleSec : 300),
+          sampleRate: String(c.tts && c.tts.sampleRate != null ? c.tts.sampleRate : 24000),
+          speed: String(c.tts && c.tts.speed != null ? c.tts.speed : 1),
+        },
+        scheduler: {
+          targetGpu: String((c.scheduler && c.scheduler.targetGpu) || ''),
+          vramBudgetMB: String(c.scheduler && c.scheduler.vramBudgetMB != null ? c.scheduler.vramBudgetMB : 0),
+          ramBudgetMB: String(c.scheduler && c.scheduler.ramBudgetMB != null ? c.scheduler.ramBudgetMB : 0),
+          preemptPolicy: String((c.scheduler && c.scheduler.preemptPolicy) || 'yield'),
+          evictSettleMs: String(c.scheduler && c.scheduler.evictSettleMs != null ? c.scheduler.evictSettleMs : 400),
+          keepCpuServices: c.scheduler ? c.scheduler.keepCpuServices !== false : true,
+        },
+        media: {
+          ffmpegExe: String((c.media && c.media.ffmpegExe) || ''),
+          projectsDir: String((c.media && c.media.projectsDir) || ''),
+          image: {
+            backend: String((c.media && c.media.image && c.media.image.backend) || 'auto'),
+            deviceId: String((c.media && c.media.image && c.media.image.deviceId) || ''),
+            exePath: String((c.media && c.media.image && c.media.image.exePath) || ''),
+            model: String((c.media && c.media.image && c.media.image.model) || ''),
+            endpoint: String((c.media && c.media.image && c.media.image.endpoint) || ''),
+            apiKey: '',
+            hasApiKey: !!(c.media && c.media.image && c.media.image.hasApiKey),
+          },
+          video: {
+            backend: String((c.media && c.media.video && c.media.video.backend) || 'auto'),
+            deviceId: String((c.media && c.media.video && c.media.video.deviceId) || ''),
+            endpoint: String((c.media && c.media.video && c.media.video.endpoint) || ''),
+            model: String((c.media && c.media.video && c.media.video.model) || ''),
+            apiKey: '',
+            hasApiKey: !!(c.media && c.media.video && c.media.video.hasApiKey),
+          },
+        },
+        workflow: {
+          scriptSlot: String((c.workflow && c.workflow.scriptSlot) || ''),
+          qaSlot: String((c.workflow && c.workflow.qaSlot) || ''),
+          burnSubtitles: !!(c.workflow && c.workflow.burnSubtitles),
+          bgmPath: String((c.workflow && c.workflow.bgmPath) || ''),
+        },
+        download: {
+          threads: String(c.download && c.download.threads != null ? c.download.threads : 0),
+          maxSpeedMBps: String(c.download && c.download.maxSpeedMBps != null ? c.download.maxSpeedMBps : 0),
+          retries: String(c.download && c.download.retries != null ? c.download.retries : 3),
+          mirror: String((c.download && c.download.mirror) || 'hf-mirror'),
+          keepPartialOnError: c.download ? c.download.keepPartialOnError !== false : true,
+        },
         frontPort: String(c.frontPort == null ? 47300 : c.frontPort),
         lanAccess: c.lanAccess === true,
         lanNoAuth: c.lanNoAuth === true,
@@ -5039,6 +3932,84 @@ font-size:15px;line-height:18px;background:transparent;color:var(--dsw-alias-lab
           strataIdleUnloadSec: Number(draft.lazyLoad.strataIdleUnloadSec) || 0,
           strataMinFreeVramMB: Number(draft.lazyLoad.strataMinFreeVramMB) || 0,
         },
+        computeBase: /^(vulkan|cuda|rocm)$/.test(t(draft.computeBase).toLowerCase()) ? t(draft.computeBase).toLowerCase() : '',
+        preferredGpu: /^(?:\d+(?:,\d+)*|cpu)$/i.test(t(draft.preferredGpu)) ? t(draft.preferredGpu).toLowerCase() : '',
+        advancedHardwareMode: draft.advancedHardwareMode === true,
+        tts: {
+          enabled: !!(draft.tts && draft.tts.enabled),
+          provider: t(draft.tts && draft.tts.provider) || 'auto',
+          deviceId: t(draft.tts && draft.tts.deviceId),
+          model: t(draft.tts && draft.tts.model),
+          runtimeExe: t(draft.tts && draft.tts.runtimeExe),
+          alias: t(draft.tts && draft.tts.alias) || 'tts',
+          keepLoaded: !!(draft.tts && draft.tts.keepLoaded),
+          tasks: Array.isArray(draft.tts && draft.tts.tasks) ? draft.tts.tasks.slice() : ['tts', 'voice-clone'],
+          idleSec: Number(t(draft.tts && draft.tts.idleSec) || 300) || 0,
+          sampleRate: Number(t(draft.tts && draft.tts.sampleRate) || 24000) || 24000,
+          speed: Number(t(draft.tts && draft.tts.speed) || 1) || 1,
+        },
+        ...(draft.scheduler ? {
+          scheduler: {
+            targetGpu: t(draft.scheduler.targetGpu),
+            vramBudgetMB: Number(t(draft.scheduler.vramBudgetMB) || 0) || 0,
+            ramBudgetMB: Number(t(draft.scheduler.ramBudgetMB) || 0) || 0,
+            preemptPolicy: t(draft.scheduler.preemptPolicy) || 'yield',
+            evictSettleMs: Number(t(draft.scheduler.evictSettleMs) || 400) || 0,
+            keepCpuServices: draft.scheduler.keepCpuServices !== false,
+          },
+        } : {}),
+        ...(draft.media ? {
+          media: {
+            ffmpegExe: t(draft.media.ffmpegExe),
+            projectsDir: t(draft.media.projectsDir),
+            image: draft.media.image ? {
+              backend: t(draft.media.image.backend) || 'auto',
+              deviceId: t(draft.media.image.deviceId),
+              exePath: t(draft.media.image.exePath),
+              model: t(draft.media.image.model),
+              endpoint: t(draft.media.image.endpoint),
+              ...(t(draft.media.image.apiKey) ? { apiKey: t(draft.media.image.apiKey) } : {}),
+            } : undefined,
+            video: draft.media.video ? {
+              backend: t(draft.media.video.backend) || 'auto',
+              deviceId: t(draft.media.video.deviceId),
+              endpoint: t(draft.media.video.endpoint),
+              model: t(draft.media.video.model),
+              ...(t(draft.media.video.apiKey) ? { apiKey: t(draft.media.video.apiKey) } : {}),
+            } : undefined,
+          },
+        } : {}),
+        ...(draft.workflow ? {
+          workflow: {
+            scriptSlot: t(draft.workflow.scriptSlot),
+            qaSlot: t(draft.workflow.qaSlot),
+            burnSubtitles: !!draft.workflow.burnSubtitles,
+            bgmPath: t(draft.workflow.bgmPath),
+          },
+        } : {}),
+        ...(draft.download ? {
+          download: {
+            threads: (() => {
+              const n = Number(t(draft.download.threads) || 0)
+              if (!Number.isInteger(n) || n < 0 || n > 16) throw new Error('并发下载线程数必须是 0–16 的整数（0 表示自动）。')
+              return n
+            })(),
+            maxSpeedMBps: (() => {
+              const raw = t(draft.download.maxSpeedMBps)
+              if (!raw || raw === '0') return 0
+              const n = Number(raw)
+              if (!Number.isFinite(n) || n < 0 || n > 10000) throw new Error('下载限速必须是 0–10000 的数字（单位 MB/s，0 表示不限速）。')
+              return Math.round(n * 100) / 100
+            })(),
+            retries: (() => {
+              const n = Number(t(draft.download.retries) || 0)
+              if (!Number.isInteger(n) || n < 0 || n > 10) throw new Error('失败自动重试次数必须是 0–10 的整数。')
+              return n
+            })(),
+            mirror: /^(hf-mirror|modelscope)$/i.test(t(draft.download.mirror)) ? t(draft.download.mirror).toLowerCase() : 'hf-mirror',
+            keepPartialOnError: draft.download.keepPartialOnError !== false,
+          },
+        } : {}),
         frontPort: port,
         lanAccess: !!draft.lanAccess,
         lanNoAuth: !!draft.lanNoAuth,
@@ -5054,7 +4025,22 @@ font-size:15px;line-height:18px;background:transparent;color:var(--dsw-alias-lab
     }
     function choicesFor(state, id) {
       const models = modelsOf(state)
+      if (id === 'onnx-tts') return models.filter((m) => m.backend === 'onnx-tts' && m.installed !== false)
+      if (id === 'sd-cpp') return models.filter((m) => (m.backend === 'sd-image' || m.backend === 'sd-video') && m.installed !== false)
       if (id === 'flm' || id === 'amd-hybrid') return models.filter((m) => m.backend === id && m.installed !== false)
+      if (isStrataFramework(id)) {
+        const seen = new Set()
+        const out = []
+        for (const m of models) {
+          if (!isStrataFramework(m.backend)) continue
+          if (m.installed === false) continue
+          const key = modelKey(m)
+          if (!key || seen.has(key)) continue
+          seen.add(key)
+          out.push(m)
+        }
+        return out
+      }
       /**
        * 1.9.16：按 modelKey 去重。
        *
@@ -5095,8 +4081,9 @@ font-size:15px;line-height:18px;background:transparent;color:var(--dsw-alias-lab
           return true
         }
       } catch { /* 落到 execCommand 降级 */ }
+      let area = null
       try {
-        const area = document.createElement('textarea')
+        area = document.createElement('textarea')
         area.value = value
         area.setAttribute('readonly', 'true')
         area.style.position = 'fixed'
@@ -5105,5449 +4092,5258 @@ font-size:15px;line-height:18px;background:transparent;color:var(--dsw-alias-lab
         document.body.appendChild(area)
         area.select()
         const ok = document.execCommand('copy')
-        document.body.removeChild(area)
         return !!ok
-      } catch { return false }
+      } catch {
+        return false
+      } finally {
+        if (area && area.parentNode) {
+          try { area.parentNode.removeChild(area) } catch {}
+        }
+      }
+    }
+
+    /* ----------------------------------------- shared GPU & slot helpers --- */
+    function extractPhysGpus(health, backends) {
+      const gpuItem = ((health && health.items) || []).find((x) => x && x.id === 'gpu') || {}
+      const rawPhys = Array.isArray(gpuItem.gpus) && gpuItem.gpus.length
+        ? gpuItem.gpus
+        : (backends && backends.hardware && Array.isArray(backends.hardware.gpus) ? backends.hardware.gpus : [])
+      return rawPhys.filter((g) => g && !g.virtual)
+    }
+    function mergeSlots(runtimeSlots, configSlots) {
+      const cfgList = Array.isArray(configSlots) ? configSlots : []
+      const rtList = Array.isArray(runtimeSlots) ? runtimeSlots : []
+      const byId = new Map()
+      for (const cs of cfgList) {
+        if (cs && cs.id) byId.set(cs.id, { ...cs })
+      }
+      for (const rs of rtList) {
+        if (!rs || !rs.id) continue
+        const cfgSl = byId.get(rs.id)
+        byId.set(rs.id, cfgSl
+          ? { ...cfgSl, ...rs, embed: cfgSl.embed === true || rs.embed === true, mmproj: rs.mmproj || cfgSl.mmproj || '', alias: rs.alias || cfgSl.alias || '' }
+          : { ...rs })
+      }
+      return Array.from(byId.values())
+    }
+
+    /* ----------------------------------------- compute base & GPU compat --- */
+    function isGpuNvidia(g) {
+      return String(gpuVendorTag(g && (g.canonicalName || g.displayName || g.name), g && g.vendor) || '').toLowerCase() === 'nvidia'
+    }
+    function isGpuAmd(g) {
+      return String(gpuVendorTag(g && (g.canonicalName || g.displayName || g.name), g && g.vendor) || '').toLowerCase() === 'amd'
+    }
+    function availableComputeBases(physGpus) {
+      const list = Array.isArray(physGpus) ? physGpus.filter((g) => g && !g.virtual) : []
+      const hasNv = list.some(isGpuNvidia)
+      const hasAmd = list.some(isGpuAmd)
+      if (hasNv && hasAmd) return ['vulkan', 'cuda', 'rocm']
+      if (hasNv) return ['cuda', 'vulkan']
+      if (hasAmd) return ['vulkan', 'rocm']
+      return ['vulkan']
+    }
+    function computeBaseLabel(base) {
+      return ({ vulkan: 'Vulkan（跨厂通用）', cuda: 'CUDA（NVIDIA 专用）', rocm: 'ROCm（AMD 专用）' })[String(base || '').toLowerCase()] || '未锁定 / 自动'
+    }
+    function gpuDriverModelOf(gpu, backends, physGpus) {
+      if (gpu && gpu.driverModel) return String(gpu.driverModel).toUpperCase()
+      const smi = backends && backends.hardware && Array.isArray(backends.hardware.nvidiaDriverModels)
+        ? backends.hardware.nvidiaDriverModels
+        : []
+      if (!smi.length || !isGpuNvidia(gpu)) return ''
+      if (gpu && gpu.busId) {
+        const byBus = smi.find((m) => m && m.busId && String(m.busId).toLowerCase() === String(gpu.busId).toLowerCase())
+        if (byBus && byBus.driverModel) return String(byBus.driverModel).toUpperCase()
+      }
+      const nvList = (Array.isArray(physGpus) ? physGpus : [gpu]).filter(isGpuNvidia)
+      if (nvList.length === 1 && smi.length === 1 && smi[0] && smi[0].driverModel) {
+        return String(smi[0].driverModel).toUpperCase()
+      }
+      const gn = String((gpu && (gpu.displayName || gpu.name)) || '').toLowerCase()
+      const byName = smi.find((m) => m && m.name && gn && (gn.includes(String(m.name).toLowerCase()) || String(m.name).toLowerCase().includes(gn)))
+      return (byName && byName.driverModel) ? String(byName.driverModel).toUpperCase() : ''
+    }
+    function evaluateGpuCompatibility(gpu, computeBase, backends, physGpus) {
+      const base = String(computeBase || '').trim().toLowerCase()
+      if (!/^(vulkan|cuda|rocm)$/.test(base)) return { compatible: true, tone: 'ok', badge: '', reason: '' }
+      const inv = inventoryForBackend(backends, 'llamacpp-' + base)
+      const invDevs = (inv && Array.isArray(inv.devices) && inv.devices.length) ? inv.devices : null
+      const sysVkDevs = (base === 'vulkan' && backends && backends.hardware && Array.isArray(backends.hardware.vulkanDevices) && backends.hardware.vulkanDevices.length)
+        ? backends.hardware.vulkanDevices
+        : null
+      const devs = invDevs || sysVkDevs
+      const matchesInv = () => {
+        if (!devs) return true
+        return devs.some((raw) => {
+          const hit = findPhysGpuForDevice('llamacpp-' + base, raw, physGpus || [gpu])
+          if (hit && hit.gpu) {
+            if (gpu.index != null && hit.gpu.index != null && Number(gpu.index) === Number(hit.gpu.index)) return true
+            if (String(hit.gpu.name || '') === String(gpu.name || '')) return true
+          }
+          const gn = String((gpu && (gpu.displayName || gpu.name)) || '').toLowerCase()
+          const rt = String(raw || '').toLowerCase()
+          return (gn && rt.includes(gn)) || (rt && gn.includes(rt))
+        })
+      }
+      if (base === 'cuda') {
+        if (!isGpuNvidia(gpu)) return { compatible: false, tone: 'warn', badge: '无法调用 CUDA', reason: '非 NVIDIA 显卡不支持 CUDA' }
+        if (!matchesInv()) return { compatible: false, tone: 'warn', badge: '无 CUDA 枚举', reason: 'CUDA 运行时未枚举到该显卡' }
+        return { compatible: true, tone: 'ok', badge: 'CUDA 可用', reason: '' }
+      }
+      if (base === 'rocm') {
+        if (!isGpuAmd(gpu)) return { compatible: false, tone: 'warn', badge: '无法调用 ROCm', reason: '非 AMD 显卡不支持 ROCm' }
+        if (!matchesInv()) return { compatible: false, tone: 'warn', badge: '无 ROCm 枚举', reason: 'ROCm 运行时未枚举到该显卡' }
+        return { compatible: true, tone: 'ok', badge: 'ROCm 可用', reason: '' }
+      }
+      // vulkan：TCC 模式必然无 Vulkan；其次按 llama-server / 系统 vulkaninfo 枚举校验
+      if (gpuDriverModelOf(gpu, backends, physGpus) === 'TCC') {
+        return { compatible: false, tone: 'warn', badge: '无 Vulkan 枚举', reason: '当前为 TCC 数据中心驱动模式，不暴露 Vulkan 枚举（更换含 Vulkan 的驱动/切 WDDM 后可用）' }
+      }
+      if (!matchesInv()) return { compatible: false, tone: 'warn', badge: '无 Vulkan 枚举', reason: '当前驱动没有 Vulkan 枚举（数据中心驱动需更换含 Vulkan 的驱动）' }
+      return { compatible: true, tone: 'ok', badge: 'Vulkan 可用', reason: '' }
+    }
+
+    /** 统一设备显示名格式化（LLM / TTS / 多模态全面板共用，消除各模态口径分裂） */
+    function formatDeviceLabel(raw) {
+      let s = String(raw || '').trim()
+      if (!s) return ''
+      s = s.replace(/^GPU\d+\s*[·•-]\s*/i, '')
+      s = s.replace(/^(NVIDIA|AMD\s+Radeon(?:\(TM\))?|Intel\(R\))\s+/i, '')
+      s = s.replace(/\s+\d+(?:\.\d+)?\s*(?:GB?|GiB|MiB|MB)$/i, '')
+      return s.trim() || String(raw || '').trim()
+    }
+
+    /** 统一模型目标/落卡设备解析（所有模态模型卡共用同一套规则） */
+    function resolveModelDeviceTag({ runtimeDevice, resolvedLabel, cpuOnly, backend, devicePref, preferredGpu, computeBase, gpus, physGpus, backends }) {
+      if (runtimeDevice) {
+        const label = formatDeviceLabel(runtimeDevice.deviceName || runtimeDevice.deviceId || 'GPU')
+        return { tone: runtimeDevice.onGpu === false ? 'warn' : 'neutral', text: label + (runtimeDevice.onGpu === false ? ' · CPU' : '') }
+      }
+      if (cpuOnly) return { tone: 'neutral', text: 'CPU' }
+      const b = String(backend || '').toLowerCase()
+      if (b === 'flm') return { tone: 'neutral', text: 'AMD NPU' }
+      if (b === 'amd-hybrid') return { tone: 'neutral', text: 'NPU + iGPU' }
+      const pref = String(devicePref || preferredGpu || '').trim().toLowerCase()
+      if (pref === 'cpu') return { tone: 'neutral', text: 'CPU' }
+      if (resolvedLabel) return { tone: 'neutral', text: formatDeviceLabel(resolvedLabel) }
+      const base = b.includes('cuda') ? 'cuda'
+        : (b.includes('rocm') || b.includes('hip')) ? 'rocm'
+          : b.includes('vulkan') ? 'vulkan'
+            : String(computeBase || '').trim().toLowerCase()
+      const list = Array.isArray(gpus) ? gpus : []
+      const compat = list.filter((g) => {
+        if (!g) return false
+        if (base === 'cuda') return isGpuNvidia(g)
+        if (base === 'rocm') return isGpuAmd(g)
+        if (base === 'vulkan') return evaluateGpuCompatibility(g, 'vulkan', backends, physGpus).compatible === true
+        return true
+      })
+      if (compat.length) {
+        if (pref && pref.includes(',')) {
+          const parts = pref.split(',').map((p) => p.trim()).filter(Boolean)
+          const hits = compat.filter((g, i) => parts.includes(String(g.index ?? i)))
+          if (hits.length >= 2) return { tone: 'neutral', text: '双卡 · ' + hits.map((g) => formatDeviceLabel(g.displayName || g.name)).join(' + ') }
+          if (hits.length === 1) return { tone: 'neutral', text: formatDeviceLabel(hits[0].displayName || hits[0].name) }
+        }
+        let picked = null
+        if (pref && pref !== 'auto' && pref !== 'all') {
+          picked = compat.find((g, i) => String(g.index ?? i) === pref || String(g.id || '').toLowerCase() === pref || String(g.name || '').toLowerCase().includes(pref))
+        }
+        if (!picked) picked = compat[0]
+        if (picked && (picked.displayName || picked.name)) return { tone: 'neutral', text: formatDeviceLabel(picked.displayName || picked.name) }
+      }
+      const m = modeOf(b)
+      return { tone: 'neutral', text: (m && m.device) || '自动' }
     }
 
     /* ----------------------------------------------------- primitives ---- */
-    function Btn({ label, icon, kind, small, loading, ...props }) {
-      const cls = 'nui-btn' + (kind ? ' ' + kind : '') + (small ? ' sm' : '') + (loading ? ' is-loading' : '')
-      const { children, ...rest } = props
-      return h('button', { type: 'button', className: cls, ...rest }, icon ? h(Icon, { name: icon }) : null, label != null ? label : children)
-    }
-    // 1.8.0：透传剩余属性（data-testid 等），否则设备落卡标记在测试与自动化里选中不到
-    function Tag({ tone, children, ...props }) {
-      return h('span', { className: 'nui-tag' + (tone ? ' ' + tone : ' neutral'), ...props }, children)
-    }
-    function Dot({ tone, live }) {
-      return h('span', { className: 'nui-dot' + (tone ? ' ' + tone : '') + (live ? ' is-live' : ''), 'aria-hidden': 'true' })
-    }
-    /**
-     * 1.9.17：运行状态灯带（用户要求「启动推理后状态灯显示当前进度」）。
-     *
-     * 四个阶段各一个灯，颜色含义固定，不看文案也能一眼看出卡在哪：
-     *   ① 框架   —— 正在准备推理运行时（下载/校验 llama.cpp / FLM）
-     *   ② 模型   —— 框架就绪，正在加载模型权重
-     *   ③ 就绪   —— 已能接受请求
-     *   ④ 异常   —— 启动失败（红）
-     * 停止推理后整条灯带**熄灭**（全部 dim），这是用户明确要的"停止后状态灯熄灭"。
-     *
-     * 已走过的阶段保持常亮（不是只亮当前一个），这样"进度条"的语义才成立；
-     * 当前阶段带呼吸动画表示进行中，避免看起来像卡死。
-     */
-    function StageLamp({ stage }) {
-      // 阶段 → 走到第几步（1-based）。0 = 熄灭
-      const STEPS = [
-        { id: 'pulling', label: '框架', tone: 'info' },
-        { id: 'loading-model', label: '模型', tone: 'info' },
-        { id: 'ready', label: '就绪', tone: 'ok' },
-      ]
-      const reached = stage === 'pulling' ? 1
-        : stage === 'loading-model' ? 2
-          : stage === 'ready' ? 3
-            : 0
-      const isError = stage === 'error'
-      const isStopping = stage === 'stopping'
-      return h('div', { className: 'dnp-lamp' + (isError ? ' is-error' : '') + (isStopping ? ' is-stopping' : ''), 'data-testid': 'dnp-status-lamp', 'data-stage': stage || 'idle' },
-        h('div', { className: 'dnp-lamp-track' },
-          STEPS.map((s, i) => {
-            const on = reached > i
-            const active = reached === i + 1
-            return h('span', {
-              key: 'lamp-' + s.id,
-              className: 'dnp-lamp-seg'
-                + (on ? ' is-on ' + s.tone : '')
-                + (active && !isError ? ' is-active' : '')
-                + (isError ? ' is-fail' : ''),
-              title: s.label,
-            })
-          })))
-      /**
-       * 1.9.107：**灯带不再自带文字**。
-       *
-       * 用户截图：右上角 Tag 写着「推理已就绪」，下面灯带右侧又写一遍——同一句话在一块卡里出现两次。
-       * 文字统一由右上角 Tag 负责（`view.text`），灯带只表示「走到第几步」。
-       * 异常原因也在 Tag 里，这里不再重复一份。
-       */
-    }
-    function Note({ tone, title, children, actions, testid }) {
-      return h('div', { className: 'nui-note' + (tone ? ' ' + tone : ''), role: tone === 'err' ? 'alert' : 'status', 'data-testid': testid },
-        h('div', { className: 'nui-note-main' },
-          title ? h('div', { className: 'nui-note-title' }, title) : null,
-          children),
-        actions ? h('div', { className: 'nui-inline' }, actions) : null)
-    }
-    function Row({ title, tags, desc, note, ctl, stack, testid }) {
-      return h('div', { className: 'nui-row' + (stack ? ' is-stack' : ''), 'data-testid': testid },
-        h('div', { className: 'nui-row-main' },
-          h('div', { className: 'nui-row-title' }, title, tags ? h('span', { className: 'dnp-tagline' }, tags) : null),
-          desc ? h('div', { className: 'nui-row-desc' }, desc) : null,
-          note ? h('div', { className: 'nui-row-note' }, note) : null),
-        ctl ? h('div', { className: 'nui-row-ctl' }, ctl) : null)
-    }
-    function Card({ title, side, children, testid, className }) {
-      return h('section', { className: 'nui-card' + (className ? ' ' + className : ''), 'data-testid': testid },
-        title ? h('div', { className: 'nui-card-head' }, title, side ? h('div', { className: 'nui-spacer' }) : null, side) : null,
-        h('div', { className: 'nui-card-body' }, children))
-    }
-    function Field({ id, label, value, onChange, disabled, hint, type, placeholder, wide, mono, testid, autoComplete, inputMode, onKeyDown }) {
-      const inputProps = {
-        id, type: type || 'text', className: 'nui-input' + (wide ? ' is-wide' : '') + (mono ? ' nui-mono' : ''),
-        value, disabled: !!disabled, placeholder, autoComplete, inputMode, 'data-testid': testid,
-        'aria-describedby': hint ? id + '-hint' : undefined,
-        onChange: (e) => { if (disabled) return; if (typeof onChange === 'function') onChange(e.target.value) },
-        // 1.9.89：搜索框用「回车」提交（用户要求去掉按钮）
-        ...(typeof onKeyDown === 'function' ? { onKeyDown } : {}),
+    function renderDynamicFrameworkParams(backend, addDlg, setModals, isAddSdImg, isAddSdVid) {
+      const bk = String(backend || '').toLowerCase()
+      const ep = (addDlg && addDlg.extraParams && typeof addDlg.extraParams === 'object') ? addDlg.extraParams : {}
+      const setEp = (k, v) => setModals((m) => {
+        if (!m.addSlot) return m
+        const next = { ...(m.addSlot.extraParams || {}) }
+        if (v === '' || v == null) delete next[k]
+        else next[k] = String(v)
+        return { ...m, addSlot: { ...m.addSlot, extraParams: next } }
+      })
+      const renderGroups = (groups) => groups.map((grp) => h('div', { key: grp.id, style: { display: 'flex', flexDirection: 'column', gap: 8, marginTop: 6 } },
+        h('div', { style: { fontSize: 12, fontWeight: 700, color: 'var(--hc-ink-2)' } }, grp.title),
+        (grp.items || []).map((item) => h('div', { key: item.key, className: 'hc-form-row' },
+          h('div', null,
+            h('div', { className: 'hc-form-label' }, item.label),
+            item.hint ? h('div', { className: 'hc-form-hint' }, item.hint) : null),
+          item.kind === 'select'
+            ? h('select', {
+              className: 'hc-select', value: ep[item.key] != null ? String(ep[item.key]) : '',
+              onChange: (e) => setEp(item.key, e.target.value),
+            }, (item.options || []).map((opt) => h('option', { key: String(opt), value: String(opt) }, opt === '' ? '默认' : String(opt))))
+            : h('input', {
+              type: item.kind === 'number' ? 'number' : 'text',
+              className: 'hc-input is-mono',
+              placeholder: item.placeholder || '',
+              value: ep[item.key] != null ? String(ep[item.key]) : '',
+              onChange: (e) => setEp(item.key, e.target.value),
+            })))))
+
+      let body = null
+      let title = '高级框架参数（跟随当前框架）'
+      if (bk.startsWith('llamacpp')) {
+        title = 'llama.cpp 全量框架参数'
+        body = h(React.Fragment, null, renderGroups([...PARAM_GROUPS, ...ADV_PARAM_GROUPS]))
+      } else if (isStrataFramework(bk)) {
+        title = 'Strata 全量框架参数'
+        body = renderGroups(STRATA_PARAM_GROUPS)
+      } else if (bk === 'flm') {
+        title = 'FastFlowLM（NPU）框架参数'
+        body = h('div', { className: 'hc-form-row' },
+          h('div', null, h('div', { className: 'hc-form-label' }, '思考模式'), h('div', { className: 'hc-form-hint' }, '控制是否输出思维链')),
+          h('select', { className: 'hc-select', value: ep.think || '', onChange: (e) => setEp('think', e.target.value) },
+            h('option', { value: '' }, '默认'), h('option', { value: 'true' }, '开启'), h('option', { value: 'false' }, '关闭')))
+      } else if (bk === 'amd-hybrid') {
+        title = 'AMD OGA 混合推理参数'
+        body = renderGroups(OGA_PARAM_GROUPS)
+      } else if (bk === 'onnx-tts') {
+        title = 'ONNX TTS 框架参数'
+        body = h(React.Fragment, null,
+          h('div', { className: 'hc-form-row' },
+            h('div', null, h('div', { className: 'hc-form-label' }, '采样率 (Hz)')),
+            h('input', { type: 'number', className: 'hc-input is-mono', placeholder: '24000', value: ep.sampleRate || '', onChange: (e) => setEp('sampleRate', e.target.value) })))
+      } else if (bk === 'sd-cpp' || isAddSdImg || isAddSdVid) {
+        title = 'stable-diffusion.cpp 框架参数'
+        body = h(React.Fragment, null,
+          h('div', { className: 'hc-form-row' },
+            h('div', null, h('div', { className: 'hc-form-label' }, 'CFG Scale')),
+            h('input', { type: 'number', step: 0.5, className: 'hc-input is-mono', placeholder: '7.0', value: ep.cfg_scale || '', onChange: (e) => setEp('cfg_scale', e.target.value) })),
+          h('div', { className: 'hc-form-row' },
+            h('div', null, h('div', { className: 'hc-form-label' }, '反向提示词')),
+            h('input', { type: 'text', className: 'hc-input', placeholder: '可选', value: ep.negative_prompt || '', onChange: (e) => setEp('negative_prompt', e.target.value) })))
+      } else {
+        title = (backend || '当前框架') + ' 自定义参数'
+        body = h('div', { className: 'hc-form-hint' }, '当前框架使用下方自定义命令行参数传入。')
       }
-      return h('div', { className: 'nui-row is-stack' },
-        h('div', { className: 'nui-row-main' },
-          h('label', { className: 'nui-row-title', htmlFor: id }, label),
-          hint ? h('div', { className: 'nui-row-desc', id: id + '-hint' }, hint) : null),
-        h('div', { className: 'nui-row-ctl' }, h('input', inputProps)))
-    }
-    function SwitchRow({ id, label, desc, checked, onChange, disabled, testid }) {
-      return h('div', { className: 'nui-row' },
-        h('div', { className: 'nui-row-main' },
-          h('div', { className: 'nui-row-title' }, label),
-          desc ? h('div', { className: 'nui-row-desc' }, desc) : null),
-        h('div', { className: 'nui-row-ctl' },
-          h('button', {
-            id, type: 'button', role: 'switch', 'aria-checked': !!checked, 'aria-label': label,
-            className: 'nui-switch' + (checked ? ' on' : ''), disabled: !!disabled, 'data-testid': testid,
-            onClick: () => onChange(!checked),
-          })))
+
+      return h('div', {
+        'data-testid': 'dnp-add-framework-params',
+        style: { marginTop: 10, paddingTop: 10, borderTop: '1px solid var(--hc-line, rgba(255,255,255,.1))', display: 'flex', flexDirection: 'column', gap: 8 },
+      },
+      h('div', { style: { fontSize: 12.5, fontWeight: 700, color: 'var(--hc-accent)' } }, title),
+      body,
+      h('div', { className: 'hc-form-row' },
+        h('div', null, h('div', { className: 'hc-form-label' }, '附加命令行参数'), h('div', { className: 'hc-form-hint' }, '直接追加给当前框架（空格分隔）')),
+        h('input', {
+          type: 'text', className: 'hc-input is-mono', placeholder: '例如 --no-mmap --threads 8',
+          value: String(addDlg.extraArgsText || ''),
+          onChange: (e) => setModals((m) => ({ ...m, addSlot: { ...m.addSlot, extraArgsText: e.target.value } })),
+        })))
     }
 
-    /* ------------------------------------------------------- PanelBody --- */
+    function BaseWizardModal(props) {
+      const { open, physGpus, backends, c, busy, conflict, error, onClose, onConfirm } = props
+      const choices = availableComputeBases(physGpus)
+      const choicesKey = choices.join(',')
+      const validInitBase = (c.computeBase && choices.includes(c.computeBase)) ? c.computeBase : (choices[0] || 'vulkan')
+      const validInitGpu = c.preferredGpu != null ? String(c.preferredGpu) : ''
+      const [pickBase, setPickBase] = useState(validInitBase)
+      const [pickGpu, setPickGpu] = useState(validInitGpu)
+
+      useEffect(() => {
+        if (!open) return
+        const nextChoices = availableComputeBases(physGpus)
+        setPickBase((c.computeBase && nextChoices.includes(c.computeBase)) ? c.computeBase : (nextChoices[0] || 'vulkan'))
+        setPickGpu(c.preferredGpu != null ? String(c.preferredGpu) : '')
+      }, [open, c.computeBase, c.preferredGpu, choicesKey])
+
+      const compats = physGpus.map((g) => evaluateGpuCompatibility(g, pickBase, backends, physGpus))
+      const allGreen = compats.length > 0 && compats.every((x) => x.compatible)
+
+      return h(Modal, {
+        open,
+        title: '选择计算基底与主显卡',
+        sub: '选定后所有自动下载与框架选择严格锁定该基底，避免混装 CUDA / ROCm / Vulkan；之后可在「设置 → 显卡与设备」随时更改。',
+        icon: 'cpu',
+        testid: 'dnp-base-wizard-modal',
+        onClose,
+        footer: h(React.Fragment, null,
+          h(Btn, { label: '稍后设置', kind: 'secondary', onClick: onClose }),
+          h(Btn, {
+            label: '确认并锁定基底', kind: 'primary', icon: 'check', 'data-testid': 'dnp-base-wizard-confirm',
+            disabled: busy || conflict || !pickBase,
+            onClick: () => onConfirm(pickBase, pickGpu),
+          })),
+        children: h('div', { className: 'hc-form-rows' },
+          error ? h(Banner, { tone: 'err', title: '操作未完成' }, error) : null,
+          h('div', { className: 'hc-form-row' },
+            h('div', null, h('div', { className: 'hc-form-label' }, '计算 API 基底'), h('div', { className: 'hc-form-hint' }, '已根据探测到的显卡厂商动态列出可用基底')),
+            h('div', { style: { display: 'flex', gap: 8, flexWrap: 'wrap' } },
+              choices.map((b) => h(Btn, {
+                key: b,
+                label: computeBaseLabel(b),
+                kind: pickBase === b ? 'primary' : 'secondary',
+                small: true,
+                'data-testid': 'dnp-wizard-base-' + b,
+                onClick: () => setPickBase(b),
+              })))),
+          h('div', { style: { display: 'flex', flexDirection: 'column', gap: 6 } },
+            physGpus.map((g, i) => {
+              const cm = compats[i]
+              return h('div', {
+                key: 'wb-' + (g.index ?? i),
+                style: { display: 'flex', alignItems: 'center', justifyContent: 'space-between', padding: '6px 10px', borderRadius: 8, background: 'var(--hc-inset)' },
+              },
+              h('span', { style: { fontSize: 12.5 } }, formatGpuOption(g, i)),
+              h(Pill, { tone: cm.tone, title: cm.reason || undefined }, cm.badge || '就绪'))
+            }),
+            physGpus.length >= 2
+              ? h('div', { className: 'hc-form-hint', style: { color: allGreen ? 'var(--hc-ok, #16a34a)' : 'var(--hc-warn, #d97706)' } },
+                allGreen ? '所有显卡均具备同一基底枚举，双卡可全绿协同。' : '部分显卡在当前基底下缺少枚举，将自动标注警告。')
+              : null),
+          h('div', { className: 'hc-form-row' },
+            h('div', null, h('div', { className: 'hc-form-label' }, '首选主显卡')),
+            h('select', {
+              className: 'hc-select', 'data-testid': 'dnp-wizard-gpu',
+              value: pickGpu,
+              onChange: (e) => setPickGpu(e.target.value),
+            },
+            h('option', { value: '' }, '自动'),
+            physGpus.map((g, i) => {
+              const cm = compats[i]
+              return h('option', { key: 'wg-' + (g.index ?? i), value: String(g.index ?? i) },
+                formatGpuOption(g, i) + (cm && !cm.compatible ? ('（' + cm.badge + '）') : ''))
+            })))),
+      })
+    }
+
+    function AddSlotSpecialOptions(props) {
+      const { addDlg, selectedAddBackend, setModals, postQuiet } = props
+      const [rec, setRec] = useState(null)
+      const model = (addDlg && addDlg.model) || ''
+      const modelBackend = (addDlg && addDlg.modelBackend) || selectedAddBackend || ''
+      const role = (addDlg && addDlg.role) || 'chat'
+
+      useEffect(() => {
+        setRec(null)
+        if (!model) return
+        let cancelled = false
+        const reqBody = { model, modelBackend, backend: selectedAddBackend, role, modelLabel: addDlg.modelLabel || '' }
+        const p = typeof postQuiet === 'function'
+          ? postQuiet('omni/recommend', reqBody).then((r) => (r && r.ok ? r.data : null))
+          : (typeof fetch === 'function'
+            ? fetch(ROUTE + '/omni/recommend', {
+              method: 'POST',
+              credentials: 'same-origin',
+              headers: { 'content-type': 'application/json' },
+              body: JSON.stringify(reqBody),
+            }).then((r) => (r && r.ok ? r.json() : null))
+            : Promise.resolve(null))
+        p.then((d) => {
+          if (cancelled) return
+          if (!d || !d.ok) { setRec(null); return }
+          setRec(d)
+        }).catch(() => { if (!cancelled) setRec(null) })
+        return () => { cancelled = true }
+      }, [model, modelBackend, selectedAddBackend, role])
+
+      const special = (rec && Array.isArray(rec.specialOptions)) ? rec.specialOptions : []
+      if (!special.length && !(rec && rec.defaults && rec.defaults.summary)) return null
+      const tableOpt = special.find((o) => o && o.key === 'tablePlacement')
+      const mtpOpt = special.find((o) => o && o.key === 'enableMtp')
+      const mmprojOpt = special.find((o) => o && o.key === 'enableMmproj')
+
+      return h(React.Fragment, null,
+        tableOpt
+          ? h('div', { className: 'hc-form-row', 'data-testid': 'dnp-add-table-placement-row' },
+            h('div', null,
+              h('div', { className: 'hc-form-label' }, tableOpt.label || 'NGM / PLE 特殊表存放位置'),
+              h('div', { className: 'hc-form-hint' }, tableOpt.sizeMB > 0
+                ? ('探测到特殊查找表约 ' + (tableOpt.sizeMB >= 1024 ? (tableOpt.sizeMB / 1024).toFixed(1) + ' GB' : tableOpt.sizeMB + ' MB') + '，不参与自动调优覆盖')
+                : '此类架构的查找表体积较大，请手动选择存放位置')),
+            h('select', {
+              className: 'hc-select', 'data-testid': 'dnp-add-table-placement',
+              value: addDlg.tablePlacement || tableOpt.defaultValue || 'ram',
+              onChange: (e) => setModals((m) => ({ ...m, addSlot: { ...m.addSlot, tablePlacement: e.target.value } })),
+            }, (tableOpt.options || []).map((opt) => h('option', { key: opt.value, value: opt.value }, opt.label))))
+          : null,
+        mtpOpt
+          ? h('div', { className: 'hc-form-row' },
+            h('div', null,
+              h('div', { className: 'hc-form-label' }, mtpOpt.label || 'MTP 投机解码草稿'),
+              h('div', { className: 'hc-form-hint' }, '已检测到：' + (mtpOpt.fileName || 'mtp.gguf'))),
+            h('label', { className: 'hc-route-check' },
+              h('input', {
+                type: 'checkbox', 'data-testid': 'dnp-add-enable-mtp',
+                checked: addDlg.enableMtp !== false,
+                onChange: (e) => setModals((m) => ({ ...m, addSlot: { ...m.addSlot, enableMtp: e.target.checked } })),
+              }),
+              h('span', null, addDlg.enableMtp !== false ? '挂载启用' : '暂不挂载')))
+          : null,
+        mmprojOpt
+          ? h('div', { className: 'hc-form-row' },
+            h('div', null,
+              h('div', { className: 'hc-form-label' }, mmprojOpt.label || '多模态视觉投影（mmproj）'),
+              h('div', { className: 'hc-form-hint' }, '已检测到：' + (mmprojOpt.fileName || 'mmproj.gguf'))),
+            h('label', { className: 'hc-route-check' },
+              h('input', {
+                type: 'checkbox', 'data-testid': 'dnp-add-enable-mmproj',
+                checked: addDlg.enableMmproj !== false,
+                onChange: (e) => setModals((m) => ({ ...m, addSlot: { ...m.addSlot, enableMmproj: e.target.checked } })),
+              }),
+              h('span', null, addDlg.enableMmproj !== false ? '挂载启用' : '暂不挂载')))
+          : null,
+        (rec && rec.defaults && rec.defaults.summary)
+          ? h('div', { className: 'hc-form-hint', style: { marginTop: 2 } }, '自动探测（通用参数）：' + rec.defaults.summary)
+          : null)
+    }
+
+    /* -------------------------------------------------- V4 Modals Suite --- */
+    function renderV4Modals(ctx) {
+      const {
+        busy, conflict, error, setError, setNotice, modals, setModals, post, postQuiet, refresh, refreshMultiSlots,
+        c, allModels, choicesForBackend, currentBackend, multiSlots, taskCatalog,
+        visibleModes, backends, health, autoTune,
+        pendingSwitch, confirmSwitch, cancelSwitch,
+        installPicker, setInstallPicker, confirmInstallPicker, runtimeVariantList,
+        hub, setHub, openHubRepo, hubDownload, hubBack, hubClose,
+        searchHub, setHubQuery, setHubFilter,
+        bootDlg, setBootDlg, confirmBootAction,
+        baseWizardDismissed, setBaseWizardDismissed, setSettings,
+      } = ctx
+      const npuPresent = ctx.npuPresent !== undefined ? ctx.npuPresent : hasNpu(ctx.s)
+
+      const closeModal = (k) => setModals((m) => ({ ...m, [k]: null }))
+
+      // 1. 切换框架确认（结构化「从 → 到」对照，遵守 1.9.47 & 1.9.50）
+      const fromMode = modeOf(c.backendPref)
+      const toMode = pendingSwitch ? modeOf(pendingSwitch) : null
+      const switchModal = h(Modal, {
+        open: !!pendingSwitch,
+        title: '切换推理框架',
+        sub: '切换后由新框架接管后续请求，未运行的引擎不会立即强拉。',
+        icon: 'zap',
+        testid: 'dnp-switch-confirm',
+        onClose: cancelSwitch,
+        footer: h(React.Fragment, null,
+          h(Btn, { label: '取消', kind: 'secondary', className: 'nui-btn secondary', 'data-testid': 'dnp-switch-cancel', disabled: busy, onClick: cancelSwitch }),
+          h(Btn, { label: '确认切换', kind: 'primary', icon: 'check', 'data-testid': 'dnp-switch-ok', disabled: busy || conflict, onClick: confirmSwitch })),
+        children: h(React.Fragment, null,
+          error ? h(Banner, { tone: 'err', title: '操作未完成' }, error) : null,
+          h('div', { className: 'dnp-modal-line' },
+            h('span', { style: { color: 'var(--hc-ink-3)' } }, '当前框架'),
+            h('strong', null, fromMode ? fromMode.label : (c.backendPref || '未设置'))),
+          h('div', { style: { textAlign: 'center', color: 'var(--hc-ink-3)' } }, h(Icon, { name: 'arrowDown', size: 16 })),
+          h('div', { className: 'dnp-modal-line is-to' },
+            h('span', { style: { color: 'var(--hc-accent)', fontWeight: 600 } }, '目标框架'),
+            h('strong', null, toMode ? toMode.label : String(pendingSwitch || ''))),
+          h('div', { style: { display: 'flex', alignItems: 'center', gap: 6, fontSize: 12, color: 'var(--hc-ink-3)' } },
+            h(Icon, { name: 'info', size: 13 }),
+            '原框架的模型配置会完整保留，随时可以切回。')),
+      })
+
+      // 2. 添加模型到工作台（用途 → 运行框架 → 匹配模型 → 运行设备 GPU/CPU）
+      const addDlg = modals.addSlot
+      const roleOptions = [
+        { id: 'chat', label: '工具对话' },
+        { id: 'vision', label: '多模态识图' },
+        { id: 'translate', label: '文本翻译' },
+        { id: 'memory', label: '向量检索' },
+        { id: 'organize', label: '文本整理' },
+        { id: 'tts', label: '语音克隆（TTS）' },
+        { id: 'image', label: '本地生图（Image）' },
+        { id: 'video', label: '本地生视频（Video）' },
+      ]
+      const rawSelectedAddBackend = (addDlg && addDlg.backend) || currentBackend
+      const matchesModelBackend = (fm, mb) => {
+        if (mb === 'onnx-tts') return fm.id === 'onnx-tts'
+        if (mb === 'sd-image' || mb === 'sd-video') return fm.id === 'sd-cpp'
+        if (isStrataFramework(mb)) return isStrataFramework(fm.id)
+        if (mb === 'flm' || mb === 'amd-hybrid') return fm.id === mb
+        return String(fm.id || '').startsWith('llamacpp')
+      }
+      const extraMediaModes = [
+        { id: 'onnx-tts', label: 'ONNX TTS · DirectML' },
+        { id: 'sd-cpp', label: 'SD · 自动匹配 GPU' },
+      ]
+      const baseFrameList = (Array.isArray(visibleModes) && visibleModes.length ? visibleModes : MODES)
+        .concat(extraMediaModes)
+      const fullFrameList = MODES.filter((m) => npuPresent || NPU_FRAMEWORKS.indexOf(m.id) < 0)
+        .concat(extraMediaModes)
+      const filteredAddFrames = (addDlg && addDlg.lockedModel && addDlg.modelBackend)
+        ? baseFrameList.filter((fm) => matchesModelBackend(fm, String(addDlg.modelBackend || '')))
+        : baseFrameList
+      const addFrameList = (addDlg && addDlg.lockedModel && addDlg.modelBackend && !filteredAddFrames.length)
+        ? fullFrameList.filter((fm) => matchesModelBackend(fm, String(addDlg.modelBackend || '')))
+        : filteredAddFrames
+      const selectedAddBackend = (addFrameList.length && !addFrameList.some((fm) => fm.id === rawSelectedAddBackend))
+        ? addFrameList[0].id
+        : rawSelectedAddBackend
+      const isAddStrata = isStrataFramework(selectedAddBackend)
+      const isAddLlama = String(selectedAddBackend || '').startsWith('llamacpp')
+      const isAddTts = selectedAddBackend === 'onnx-tts'
+      const isAddSdImg = !!(addDlg && addDlg.modelBackend === 'sd-image')
+      const isAddSdVid = !!(addDlg && addDlg.modelBackend === 'sd-video')
+      const isAddSd = selectedAddBackend === 'sd-cpp' || isAddSdImg || isAddSdVid
+      const addChoices = addDlg ? choicesForBackend(selectedAddBackend) : []
+      const addPhysGpus = extractPhysGpus(health, backends)
+      const addCpuModel = String(
+        (backends && backends.hardware && backends.hardware.cpu && (backends.hardware.cpu.model || backends.hardware.cpu.name)) || ''
+      ).trim()
+      const addCpuLabel = addCpuModel ? ('CPU · ' + addCpuModel + '（-ngl 0）') : 'CPU（-ngl 0）'
+      let addDeviceOptions = []
+      if (isAddStrata || isAddTts || isAddSd) {
+        addDeviceOptions = addPhysGpus.map((g, idx) => ({
+          value: String(g.index ?? idx),
+          label: formatGpuOption(g, idx),
+        }))
+      } else if (isAddLlama) {
+        const inv = inventoryForBackend(backends, selectedAddBackend)
+        const devs = inv && Array.isArray(inv.devices) ? inv.devices : []
+        addDeviceOptions = devs.map((raw) => {
+          const parsed = parseDeviceId(raw)
+          const hit = findPhysGpuForDevice(selectedAddBackend, raw, addPhysGpus)
+          return {
+            value: parsed.id,
+            physIndex: hit ? String(hit.gpu.index ?? hit.index) : '',
+            label: hit
+              ? (formatGpuOption(hit.gpu, hit.index) + '（' + parsed.id + '）')
+              : (deviceShortName(raw) + '（' + parsed.id + '）'),
+          }
+        })
+      }
+      const prefGpuIdx = c.preferredGpu != null ? String(c.preferredGpu).trim().toLowerCase() : ''
+      const isMultiGpuMode = /^\d+(?:,\d+)+$/.test(prefGpuIdx)
+      const isCpuPrefMode = prefGpuIdx === 'cpu'
+      if (isCpuPrefMode) {
+        addDeviceOptions = []
+      } else if (!isMultiGpuMode && addDeviceOptions.length > 1) {
+        let singleOpt = null
+        if (isAddStrata || isAddTts || isAddSd) {
+          singleOpt = prefGpuIdx ? addDeviceOptions.find((d) => String(d.value) === prefGpuIdx) : null
+        } else if (isAddLlama && prefGpuIdx) {
+          const prefPhys = addPhysGpus.find((g, idx) => String(g.index ?? idx) === prefGpuIdx)
+          singleOpt = addDeviceOptions.find((d) => d.physIndex === prefGpuIdx)
+            || (prefPhys ? addDeviceOptions.find((d) => d.label.includes(prefPhys.name) || d.value === prefGpuIdx) : null)
+        }
+        addDeviceOptions = [singleOpt || addDeviceOptions[0]]
+      } else if (isMultiGpuMode && isAddLlama && addDeviceOptions.length >= 2) {
+        addDeviceOptions.push({
+          value: addDeviceOptions.map((d) => d.value).join(','),
+          label: '双卡均衡（' + addDeviceOptions.map((d) => d.label).join(' + ') + '）',
+        })
+      }
+      const isSingleModelAdd = isAddStrata || selectedAddBackend === 'flm' || selectedAddBackend === 'amd-hybrid'
+      const hasExistingSingle = isSingleModelAdd && (Array.isArray(c.slots) ? c.slots : []).some((sl) => {
+        if (!sl) return false
+        if (isAddStrata) return isStrataFramework(sl.backend)
+        return sl.backend === selectedAddBackend
+      })
+      const addModal = h(Modal, {
+        open: !!addDlg,
+        title: hasExistingSingle ? '替换当前框架模型' : '添加模型到工作台',
+        sub: hasExistingSingle ? '该框架为单模型引擎，确认后会原地替换现有模型并保留常用参数' : '选择用途、运行框架、匹配模型与运行设备（GPU / CPU）',
+        icon: 'plus',
+        testid: 'dnp-add-slot-modal',
+        onClose: () => closeModal('addSlot'),
+        footer: addDlg ? h(React.Fragment, null,
+          h(Btn, { label: '取消', kind: 'secondary', onClick: () => closeModal('addSlot') }),
+          h(Btn, {
+            label: '添加并一键启动', kind: 'primary', icon: 'spark', 'data-testid': 'dnp-add-slot-autopilot',
+            disabled: busy || conflict || !addDlg.model,
+            onClick: () => {
+              const payload = {
+                model: addDlg.model,
+                modelLabel: addDlg.modelLabel || modelLeaf(addDlg.model),
+                modelBackend: addDlg.modelBackend || selectedAddBackend,
+                backend: isAddSd ? '' : selectedAddBackend,
+                role: addDlg.role,
+                device: String(addDlg.device || ''),
+                autoStart: true,
+                ...(addDlg.contextWindow ? { contextWindow: Number(addDlg.contextWindow) } : {}),
+                ...(addDlg.tablePlacement ? { tablePlacement: String(addDlg.tablePlacement) } : {}),
+                ...(addDlg.enableMtp === false ? { enableMtp: false } : (addDlg.enableMtp === true ? { enableMtp: true } : {})),
+                ...(addDlg.enableMmproj === false ? { enableMmproj: false } : (addDlg.enableMmproj === true ? { enableMmproj: true } : {})),
+                ...(addDlg.steps ? { steps: Number(addDlg.steps) } : {}),
+                ...(addDlg.size ? { size: String(addDlg.size) } : {}),
+                ...(addDlg.speed ? { speed: Number(addDlg.speed) } : {}),
+                ...(addDlg.extraParams && Object.keys(addDlg.extraParams).length ? { extraParams: addDlg.extraParams } : {}),
+                ...(String(addDlg.extraArgsText || '').trim() ? { extraArgs: String(addDlg.extraArgsText).trim() } : {}),
+              }
+              closeModal('addSlot')
+              post('omni/prepare-and-start', payload, '自动装框并启动', () => { refresh(true); refreshMultiSlots() })
+            },
+          }),
+          h(Btn, {
+            label: hasExistingSingle ? '替换当前模型' : '添加模型', kind: 'secondary', icon: hasExistingSingle ? 'refresh' : 'plus', 'data-testid': 'dnp-add-slot-confirm',
+            disabled: busy || conflict || !addDlg.model,
+            onClick: () => {
+              const targetBackend = selectedAddBackend
+              const chosenDev = String(addDlg.device || '')
+              if (isAddSdImg || isAddSdVid) {
+                const mediaKey = isAddSdImg ? 'image' : 'video'
+                const mediaPatch = {
+                  backend: 'sd-cpp',
+                  model: addDlg.model,
+                  steps: Number(addDlg.steps) || (isAddSdImg ? 20 : 12),
+                  ...(isAddSdImg && addDlg.size ? { size: String(addDlg.size) } : {}),
+                  ...(addDlg.extraParams && addDlg.extraParams.cfg_scale ? { cfgScale: Number(addDlg.extraParams.cfg_scale) } : {}),
+                  ...(addDlg.extraParams && addDlg.extraParams.negative_prompt ? { negativePrompt: String(addDlg.extraParams.negative_prompt) } : {}),
+                  ...(chosenDev === '__cpu__' ? { deviceId: 'cpu' } : (chosenDev ? { deviceId: chosenDev } : {})),
+                }
+                post('config', { patch: { media: { [mediaKey]: mediaPatch } } }, '加入媒体模型到工作台', () => { closeModal('addSlot'); refresh(true) })
+                return
+              }
+              if (isAddTts) {
+                const ttsPatch = {
+                  ...(c.tts || {}),
+                  enabled: true,
+                  model: addDlg.model,
+                  deviceId: chosenDev === '__cpu__' ? 'cpu' : chosenDev,
+                  ...(addDlg.speed ? { speed: Number(addDlg.speed) } : {}),
+                  ...(addDlg.extraParams && addDlg.extraParams.sampleRate ? { sampleRate: Number(addDlg.extraParams.sampleRate) } : {}),
+                }
+                post('config', { patch: { tts: ttsPatch } }, '加入语音模型到工作台', () => { closeModal('addSlot'); refresh(true) })
+                return
+              }
+              const body = {
+                role: addDlg.role,
+                model: addDlg.model,
+                backend: targetBackend,
+                ...(addDlg.contextWindow ? { contextWindow: Number(addDlg.contextWindow) } : {}),
+                ...(addDlg.tablePlacement ? { tablePlacement: String(addDlg.tablePlacement) } : {}),
+                ...(addDlg.enableMtp === false ? { disableMtp: true } : (addDlg.enableMtp === true ? { disableMtp: false } : {})),
+                ...(addDlg.enableMmproj === false ? { disableMmproj: true } : (addDlg.enableMmproj === true ? { disableMmproj: false } : {})),
+                ...(addDlg.extraParams && Object.keys(addDlg.extraParams).length ? { extraParams: addDlg.extraParams } : {}),
+                ...(String(addDlg.extraArgsText || '').trim() ? { extraArgs: String(addDlg.extraArgsText).trim() } : {}),
+              }
+              if (hasExistingSingle) body.replace = true
+              post('slot/add', body, hasExistingSingle ? '替换模型' : '添加模型', (data) => {
+                closeModal('addSlot')
+                const slotId = (data && data.slot && data.slot.id) || (addDlg.role + '-' + targetBackend)
+                if (chosenDev === '__cpu__' && isAddLlama) {
+                  const basePreset = (data && data.slot && data.slot.preset && typeof data.slot.preset === 'object') ? data.slot.preset : {}
+                  post('slot/args', { id: slotId, preset: { ...basePreset, 'n-gpu-layers': '0' } }, '设置 CPU 运行', () => { refresh(true); refreshMultiSlots() })
+                } else if (chosenDev && chosenDev !== '__cpu__' && (isAddStrata || isAddLlama)) {
+                  const bindKey = isAddStrata ? 'strata' : targetBackend
+                  post('config', { patch: { deviceBinding: { ...(c.deviceBinding || {}), [bindKey]: chosenDev } } }, '绑定运行设备', () => { refresh(true); refreshMultiSlots() })
+                } else {
+                  refresh(true)
+                  refreshMultiSlots()
+                }
+              })
+            },
+          })) : null,
+        children: addDlg ? h('div', { className: 'hc-form-rows' },
+          error ? h(Banner, { tone: 'err', title: '操作未完成' }, error) : null,
+          addDlg.lockedModel
+            ? h('div', { className: 'dnp-modal-line is-to', 'data-testid': 'dnp-add-locked-model' },
+              h('span', { style: { fontSize: 12, color: 'var(--hc-accent)', fontWeight: 650 } }, '目标模型'),
+              h('strong', { style: { overflowWrap: 'anywhere' } }, addDlg.modelLabel || modelLeaf(addDlg.model)))
+            : null,
+          h('div', { className: 'hc-form-row' },
+            h('div', null, h('div', { className: 'hc-form-label' }, '用途角色'), h('div', { className: 'hc-form-hint' }, '决定默认能力标签和卡片配色')),
+            h('select', {
+              className: 'hc-select', value: addDlg.role,
+              onChange: (e) => setModals((m) => ({ ...m, addSlot: { ...m.addSlot, role: e.target.value } })),
+            }, roleOptions.map((r) => h('option', { key: r.id, value: r.id }, r.label)))),
+          h('div', { className: 'hc-form-row' },
+            h('div', null, h('div', { className: 'hc-form-label' }, '运行框架'), h('div', { className: 'hc-form-hint' }, addDlg.lockedModel ? '已筛选出兼容该模型的框架' : '切换后自动刷新匹配的模型列表与设备')),
+            h('select', {
+              className: 'hc-select', 'data-testid': 'dnp-add-backend', value: selectedAddBackend,
+              onChange: (e) => setModals((m) => ({
+                ...m,
+                addSlot: {
+                  ...m.addSlot,
+                  backend: e.target.value,
+                  model: m.addSlot.lockedModel ? m.addSlot.model : '',
+                  modelBackend: m.addSlot.lockedModel ? m.addSlot.modelBackend : '',
+                  device: '',
+                  extraParams: {},
+                  extraArgsText: '',
+                  tablePlacement: '',
+                  enableMtp: undefined,
+                  enableMmproj: undefined,
+                },
+              })),
+            }, addFrameList.map((fm) => h('option', { key: fm.id, value: fm.id }, fm.label)))),
+          addDlg.lockedModel ? null : h('div', { className: 'hc-form-row' },
+            h('div', null, h('div', { className: 'hc-form-label' }, '选择模型'), h('div', { className: 'hc-form-hint' }, '仅列出当前所选框架支持的本地模型')),
+            h('select', {
+              className: 'hc-select', 'data-testid': 'dnp-add-model', value: addDlg.model,
+              onChange: (e) => {
+                const val = e.target.value
+                const picked = addChoices.find((ch) => ch.value === val)
+                setModals((m) => ({
+                  ...m,
+                  addSlot: {
+                    ...m.addSlot,
+                    model: val,
+                    modelLabel: picked ? picked.label : '',
+                    modelBackend: picked && picked.backend ? picked.backend : '',
+                    tablePlacement: '',
+                    enableMtp: undefined,
+                    enableMmproj: undefined,
+                  },
+                }))
+              },
+            },
+            h('option', { value: '' }, addChoices.length ? '请选择本地模型…' : '当前框架下暂无已安装模型'),
+            addChoices.map((ch) => h('option', { key: ch.value, value: ch.value }, ch.label)))),
+          h('div', { className: 'hc-form-row' },
+            h('div', null, h('div', { className: 'hc-form-label' }, '运行设备'), h('div', { className: 'hc-form-hint' }, isMultiGpuMode ? '选择 GPU 显卡或 CPU（自动交给引擎决定）' : (isCpuPrefMode ? '当前为纯 CPU 模式，零显存占用' : '当前为单卡模式，仅列出首选主显卡与 CPU'))),
+            h('select', {
+              className: 'hc-select', 'data-testid': 'dnp-add-device', value: addDlg.device || '',
+              onChange: (e) => setModals((m) => ({ ...m, addSlot: { ...m.addSlot, device: e.target.value } })),
+            },
+            h('option', { value: '' }, isMultiGpuMode ? '自动（GPU）' : (isCpuPrefMode ? '自动（CPU）' : '自动（首选主卡）')),
+            addDeviceOptions.map((d) => h('option', { key: d.value, value: d.value }, d.label)),
+            (isAddLlama || isAddTts || isAddSd) ? h('option', { value: '__cpu__' }, isAddTts ? 'CPU（零显存占用）' : addCpuLabel) : null)),
+          (!isAddTts && !isAddSd)
+            ? h('div', { className: 'hc-form-row' },
+              h('div', null, h('div', { className: 'hc-form-label' }, '上下文大小'), h('div', { className: 'hc-form-hint' }, '留空由后台按显存自动探测最优值')),
+              h('select', {
+                className: 'hc-select', 'data-testid': 'dnp-add-ctx', value: String(addDlg.contextWindow || ''),
+                onChange: (e) => setModals((m) => ({ ...m, addSlot: { ...m.addSlot, contextWindow: e.target.value } })),
+              },
+              h('option', { value: '' }, '自动探测（推荐）'),
+              h('option', { value: '4096' }, '4K (4096)'),
+              h('option', { value: '8192' }, '8K (8192)'),
+              h('option', { value: '16384' }, '16K (16384)'),
+              h('option', { value: '32768' }, '32K (32768)'),
+              h('option', { value: '65536' }, '64K (65536)'),
+              h('option', { value: '131072' }, '128K (131072)'),
+              h('option', { value: '262144' }, '256K (262144)'),
+              h('option', { value: '524288' }, '512K (524288)'),
+              h('option', { value: '1048576' }, '1M (1048576)')))
+            : null,
+          (!isAddTts && !isAddSd && addDlg && addDlg.model)
+            ? h(AddSlotSpecialOptions, { addDlg, selectedAddBackend, setModals, postQuiet })
+            : null,
+          c.advancedHardwareMode === true
+            ? renderDynamicFrameworkParams(selectedAddBackend, addDlg, setModals, isAddSdImg, isAddSdVid)
+            : null,
+          isAddSd
+            ? h('div', { className: 'hc-form-row' },
+              h('div', null, h('div', { className: 'hc-form-label' }, '采样步数'), h('div', { className: 'hc-form-hint' }, 'Turbo/蒸馏模型建议 8 步，常规建议 20 步')),
+              h('select', {
+                className: 'hc-select', 'data-testid': 'dnp-add-steps', value: String(addDlg.steps || ''),
+                onChange: (e) => setModals((m) => ({ ...m, addSlot: { ...m.addSlot, steps: e.target.value } })),
+              },
+              h('option', { value: '' }, '自动推荐'),
+              h('option', { value: '4' }, '4 步（极速）'),
+              h('option', { value: '8' }, '8 步（Turbo）'),
+              h('option', { value: '12' }, '12 步（均衡）'),
+              h('option', { value: '20' }, '20 步（标准）'),
+              h('option', { value: '30' }, '30 步（精细）')))
+            : null,
+          isAddSdImg
+            ? h('div', { className: 'hc-form-row' },
+              h('div', null, h('div', { className: 'hc-form-label' }, '默认分辨率'), h('div', { className: 'hc-form-hint' }, '显存 ≤8G 推荐 768×768')),
+              h('select', {
+                className: 'hc-select', 'data-testid': 'dnp-add-size', value: String(addDlg.size || '1024x1024'),
+                onChange: (e) => setModals((m) => ({ ...m, addSlot: { ...m.addSlot, size: e.target.value } })),
+              },
+              h('option', { value: '512x512' }, '512×512'),
+              h('option', { value: '768x768' }, '768×768'),
+              h('option', { value: '1024x1024' }, '1024×1024'),
+              h('option', { value: '1280x720' }, '1280×720')))
+            : null,
+          isAddTts
+            ? h('div', { className: 'hc-form-row' },
+              h('div', null, h('div', { className: 'hc-form-label' }, '默认语速'), h('div', { className: 'hc-form-hint' }, '其余显存/设备参数由后台自动管理')),
+              h('select', {
+                className: 'hc-select', 'data-testid': 'dnp-add-speed', value: String(addDlg.speed || '1'),
+                onChange: (e) => setModals((m) => ({ ...m, addSlot: { ...m.addSlot, speed: e.target.value } })),
+              },
+              h('option', { value: '0.85' }, '0.85x'),
+              h('option', { value: '1' }, '1.0x（推荐）'),
+              h('option', { value: '1.15' }, '1.15x'),
+              h('option', { value: '1.3' }, '1.3x')))
+            : null,
+          h('div', { className: 'hc-form-hint', style: { marginTop: 4 } },
+            '点击「添加并一键启动」时，后台会自动检查并安装缺失框架，按本机显存/内存探测最优底层参数（-ngl / MoE 分层 / Flash Attention），你只需关注上方关键值。')) : null,
+      })
+
+      // 3. 图形化启动参数弹窗（完整常用 / 高级 + 命令行 / Strata / ONNX TTS 自动切换）
+      const argsDlg = modals.args
+      const isArgsTts = !!(argsDlg && argsDlg.isTts)
+      const isArgsStrata = !!(argsDlg && isStrataFramework(argsDlg.backend))
+      const isArgsFlm = !!(argsDlg && !isArgsTts && argsDlg.backend === 'flm')
+      const isArgsOga = !!(argsDlg && !isArgsTts && argsDlg.backend === 'amd-hybrid')
+      const isArgsLlama = !!(argsDlg && !isArgsTts && !isArgsStrata && !isArgsFlm && !isArgsOga)
+      const setArgParam = (key, val) => setModals((m) => {
+        if (!m.args) return m
+        const next = { ...(m.args.params || {}) }
+        if (val === '' || val == null) delete next[key]
+        else next[key] = String(val)
+        return { ...m, args: { ...m.args, params: next } }
+      })
+      const setTtsArg = (key, val) => setModals((m) => {
+        if (!m.args) return m
+        return { ...m, args: { ...m.args, ttsParams: { ...(m.args.ttsParams || {}), [key]: String(val) } } }
+      })
+      const saveArgs = () => {
+        if (!argsDlg) return
+        if (argsDlg.isTts) {
+          const tp = argsDlg.ttsParams || {}
+          const speedNum = Number(tp.speed)
+          const srNum = Number(tp.sampleRate)
+          post('config', {
+            patch: {
+              tts: {
+                ...(c.tts || {}),
+                speed: Number.isFinite(speedNum) ? Math.max(0.5, Math.min(2.0, speedNum)) : 1.0,
+                sampleRate: Number.isFinite(srNum) ? srNum : 24000,
+                provider: String(tp.provider || 'auto'),
+                deviceId: String(tp.deviceId == null ? '' : tp.deviceId),
+              },
+            },
+          }, '保存语音参数', () => { closeModal('args'); refresh(true) })
+          return
+        }
+        const cleanPreset = {}
+        const errs = []
+        Object.entries(argsDlg.params || {}).forEach(([k, v]) => {
+          if (v === '' || v == null) return
+          const sv = String(v).trim()
+          const lim = typeof NUMERIC_PARAM_LIMITS !== 'undefined' && NUMERIC_PARAM_LIMITS.get ? NUMERIC_PARAM_LIMITS.get(k) : null
+          if (lim && !(k === 'n-gpu-layers' && /^(?:all|auto)$/i.test(sv))) {
+            const n = Number(sv)
+            if (!Number.isFinite(n) || (lim.min != null && n < lim.min) || (lim.max != null && n > lim.max)) {
+              errs.push(`${k} 须在 ${lim.min ?? '-∞'}–${lim.max ?? '+∞'} 之间（当前 ${sv}）`)
+            }
+          }
+          cleanPreset[k] = sv
+        })
+        if (errs.length) {
+          setError('启动参数校验失败：' + errs.join('；'))
+          return
+        }
+        const hasMmproj = !!argsDlg.availableMmproj
+        const hasMtp = !!argsDlg.availableMtp
+        const supportsAuxModules = isArgsLlama || isArgsStrata
+        const body = {
+          id: argsDlg.id,
+          argsText: argsDlg.raw,
+          preset: cleanPreset,
+          ...(supportsAuxModules && (hasMmproj || argsDlg.disableMmproj) ? { disableMmproj: !!argsDlg.disableMmproj } : {}),
+          ...(supportsAuxModules && (hasMtp || argsDlg.disableMtp) ? { disableMtp: !!argsDlg.disableMtp } : {}),
+        }
+        post('slot/args', body, '保存启动参数', (data) => {
+          const rejected = data && Array.isArray(data.presetRejected) ? data.presetRejected : []
+          const ignored = data && Array.isArray(data.ignored) ? data.ignored : []
+          if (rejected.length || ignored.length) {
+            const parts = []
+            if (rejected.length) parts.push('拒绝 ' + rejected.map((r) => (r && (r.key || r)) || '').filter(Boolean).join('、'))
+            if (ignored.length) parts.push('忽略 ' + ignored.join('、'))
+            setNotice('已保存启动参数（部分项未生效：' + parts.join('；') + '）')
+          }
+          closeModal('args'); refresh(true); refreshMultiSlots()
+        })
+      }
+      const renderParamItem = (item) => {
+        const curRaw = argsDlg && argsDlg.params ? argsDlg.params[item.key] : undefined
+        const hasVal = curRaw !== undefined && curRaw !== '' && curRaw !== null
+        const valStr = hasVal ? String(curRaw) : ''
+        const clearBtn = hasVal
+          ? h('button', { type: 'button', className: 'hc-param-clear', title: '恢复默认', onClick: () => setArgParam(item.key, '') }, '× 默认')
+          : null
+        if (item.kind === 'slider') {
+          const hwCpu = backends && backends.hardware && backends.hardware.cpu ? backends.hardware.cpu : null
+          const cpuMax = Math.max(4, Number((hwCpu && (hwCpu.physical || hwCpu.logical)) || 0) || 64)
+          const ml = (argsDlg && argsDlg.modelLimits) || {}
+          const modelCtxMax = Number(ml.contextLength) > 0 ? Number(ml.contextLength) : 0
+          const modelBlockMax = Number(ml.blockCount) > 0 ? Number(ml.blockCount) : 0
+          const formatCtxLabel = (n) => (n >= 1048576 && n % 1048576 === 0 ? (n / 1048576) + 'M' : (n >= 1024 && n % 1024 === 0 ? (n / 1024) + 'K' : String(n)))
+          const max = item.key === 'ctx-size'
+            ? (modelCtxMax > 0 ? modelCtxMax : 131072)
+            : (item.key === 'n-gpu-layers' ? (modelBlockMax > 0 ? modelBlockMax : 99) : (item.key === 'threads' ? cpuMax : Math.min(Number(item.max) || 64, 64)))
+          const min = item.key === 'ctx-size' ? Math.min(modelCtxMax > 0 ? Math.min(512, modelCtxMax) : 1024, max) : (Number(item.min) || 0)
+          const step = item.key === 'ctx-size' ? (max >= 4096 ? 1024 : 128) : (Number(item.step) || 1)
+          const isAll = item.allowAll && valStr === 'all'
+          const numVal = isAll ? max : (hasVal ? Number(valStr) : (item.fallback === 'all' ? max : (Number(item.fallback) || min)))
+          const ctxPresets = item.key === 'ctx-size' ? (() => {
+            const base = [2048, 4096, 8192, 16384, 32768, 65536, 131072, 262144, 524288, 1048576].filter((v) => v >= min && v <= max)
+            if (modelCtxMax > 0 && !base.includes(modelCtxMax)) base.push(modelCtxMax)
+            return base
+          })() : []
+          return h('div', { key: item.key, className: 'hc-param-cell is-wide' },
+            h('div', { className: 'hc-param-cell-top' },
+              h('span', { className: 'hc-param-label' }, item.label, ' ', h('span', { style: { fontSize: 10.5, color: 'var(--hc-ink-3)', fontWeight: 400 } }, '(' + item.key + ')')),
+              h('div', { className: 'hc-param-ctl' },
+                item.allowAll ? h('button', {
+                  type: 'button', className: 'hc-param-clear',
+                  style: isAll ? { color: 'var(--hc-accent)', fontWeight: 700 } : undefined,
+                  onClick: () => setArgParam(item.key, 'all'),
+                }, '全部 GPU') : null,
+                item.key === 'ctx-size'
+                  ? h('input', {
+                    type: 'number', className: 'hc-input is-mono', 'data-testid': 'dnp-param-ctx-size',
+                    min: 128, max: Math.max(max, 1048576), step: 128,
+                    style: { width: 96, padding: '2px 6px', height: 24, fontSize: 11.5 },
+                    value: valStr, placeholder: '默认',
+                    onChange: (e) => setArgParam(item.key, e.target.value),
+                  })
+                  : h('span', { className: 'hc-slider-val' }, hasVal ? (isAll ? 'all' : valStr) : '默认'),
+                clearBtn)),
+            h('input', {
+              type: 'range', className: 'hc-range', min, max, step,
+              'data-testid': item.key === 'ctx-size' ? 'dnp-slider-ctx-size' : undefined,
+              value: Math.max(min, Math.min(max, Number.isFinite(numVal) ? numVal : min)),
+              onChange: (e) => {
+                const v = Number(e.target.value)
+                setArgParam(item.key, item.allowAll && v >= max ? 'all' : v)
+              },
+            }),
+            item.key === 'ctx-size' || (item.key === 'n-gpu-layers' && modelBlockMax > 0)
+              ? h('div', { style: { display: 'flex', justifyContent: 'space-between', fontSize: 10.5, color: 'var(--hc-ink-3)', marginTop: 2 } },
+                h('span', null, item.key === 'ctx-size' ? formatCtxLabel(min) : String(min)),
+                h('span', { 'data-testid': item.key === 'ctx-size' ? 'dnp-ctx-scale-max' : undefined },
+                  item.key === 'ctx-size'
+                    ? (modelCtxMax > 0 ? ('模型文件上限 ' + modelCtxMax + ' (' + formatCtxLabel(modelCtxMax) + ')') : ('参考上限 ' + formatCtxLabel(max) + '（未读到模型头）'))
+                    : ('模型总层数 ' + modelBlockMax)))
+              : null,
+            ctxPresets.length
+              ? h('div', { 'data-testid': 'dnp-ctx-presets', style: { display: 'flex', flexWrap: 'wrap', gap: 4, marginTop: 4 } },
+                ctxPresets.map((v) => {
+                  const active = hasVal && Number(valStr) === v
+                  const isModelMax = modelCtxMax > 0 && v === modelCtxMax
+                  return h('button', {
+                    key: v, type: 'button', className: 'hc-param-clear',
+                    'data-testid': isModelMax ? 'dnp-ctx-preset-max' : ('dnp-ctx-preset-' + v),
+                    style: active ? { color: 'var(--hc-accent)', borderColor: 'var(--hc-accent)', fontWeight: 700 } : undefined,
+                    onClick: () => setArgParam('ctx-size', v),
+                  }, isModelMax ? (formatCtxLabel(v) + ' 最大') : formatCtxLabel(v))
+                }))
+              : null,
+            item.hint ? h('div', { className: 'hc-param-hint' }, item.hint) : null)
+        }
+        if (item.kind === 'select') {
+          return h('div', { key: item.key, className: 'hc-param-cell' },
+            h('div', { className: 'hc-param-cell-top' },
+              h('span', { className: 'hc-param-label' }, item.label),
+              clearBtn),
+            h('select', {
+              className: 'hc-select', style: { maxWidth: '100%' }, value: valStr,
+              'data-testid': 'dnp-param-' + item.key,
+              onChange: (e) => setArgParam(item.key, e.target.value),
+            }, (item.options || []).map((opt) => h('option', { key: String(opt), value: String(opt) }, opt === '' ? '默认（无）' : String(opt)))),
+            item.hint ? h('div', { className: 'hc-param-hint' }, item.hint) : null)
+        }
+        return h('div', { key: item.key, className: 'hc-param-cell' },
+          h('div', { className: 'hc-param-cell-top' },
+            h('span', { className: 'hc-param-label' }, item.label),
+            clearBtn),
+          h('input', {
+            type: item.kind === 'text' ? 'text' : 'number', className: 'hc-input is-mono', style: { maxWidth: '100%' },
+            value: valStr, placeholder: item.placeholder != null ? ('默认 ' + item.placeholder) : '默认',
+            ...(item.kind === 'text' ? {} : { min: item.min, max: item.max }),
+            'data-testid': 'dnp-param-' + item.key,
+            onChange: (e) => setArgParam(item.key, e.target.value),
+          }),
+          item.hint ? h('div', { className: 'hc-param-hint' }, item.hint) : null)
+      }
+      const basicGroups = isArgsStrata ? STRATA_PARAM_GROUPS : (isArgsFlm ? FLM_PARAM_GROUPS : (isArgsOga ? OGA_PARAM_GROUPS : PARAM_GROUPS))
+      const advGroups = isArgsLlama ? ADV_PARAM_GROUPS : []
+      const canAutoTune = !!(argsDlg && !isArgsTts && (isArgsStrata || String(argsDlg.backend || '').startsWith('llamacpp')))
+      const at = autoTune || { state: 'idle' }
+      const atRunning = at.state === 'running'
+      const atForThis = !!(argsDlg && at.slotId === argsDlg.id)
+      const atBar = canAutoTune ? h('div', { className: 'hc-autotune-bar', 'data-testid': 'dnp-args-autotune-bar' },
+        atRunning
+          ? h(React.Fragment, null,
+            h('div', { className: 'hc-autotune-row' },
+              h('span', { style: { fontSize: 12, fontWeight: 650, color: 'var(--hc-accent)', display: 'inline-flex', alignItems: 'center', gap: 6 } },
+                h('span', { className: 'hc-spin' }),
+                '正在实测寻优（' + (at.slotId || argsDlg.id) + '）…'),
+              h(Btn, {
+                label: '取消寻优', kind: 'danger', small: true, 'data-testid': 'dnp-args-autotune-cancel',
+                onClick: () => post('slot/auto-tune/cancel', {}, '取消自动寻优', () => refresh(true)),
+              })),
+            h('div', { className: 'hc-progress is-indet' }, h('i', null)),
+            at.line ? h('div', { className: 'hc-autotune-log', title: at.line }, at.line) : null)
+          : h(React.Fragment, null,
+            h('div', { className: 'hc-autotune-row' },
+              h('div', { style: { minWidth: 0 } },
+                h('div', { style: { fontSize: 12, fontWeight: 680, color: 'var(--hc-ink)', display: 'inline-flex', alignItems: 'center', gap: 5 } },
+                  h(Icon, { name: 'spark', size: 13 }), '自动最优参数'),
+                h('div', { className: 'hc-param-hint' }, '复用实测寻优脚本（' + (isArgsStrata ? 'auto-tune-strata.mjs' : 'auto-tune.mjs') + '）自动测速并写入最优 preset，约 2–4 分钟')),
+              argsDlg.confirmTune
+                ? h('div', { style: { display: 'inline-flex', gap: 6 } },
+                  h(Btn, { label: '取消', kind: 'ghost', small: true, onClick: () => setModals((m) => ({ ...m, args: { ...m.args, confirmTune: false } })) }),
+                  h(Btn, {
+                    label: '确认开始', kind: 'primary', small: true, icon: 'zap', 'data-testid': 'dnp-args-autotune-confirm',
+                    disabled: busy || conflict,
+                    onClick: () => {
+                      setModals((m) => ({ ...m, args: { ...m.args, confirmTune: false } }))
+                      post('slot/auto-tune/start', { id: argsDlg.id }, '启动自动寻优', () => refresh(true))
+                    },
+                  }))
+                : h(Btn, {
+                  label: '自动最优', kind: 'secondary', small: true, icon: 'zap', 'data-testid': 'dnp-args-autotune-btn',
+                  disabled: busy || conflict,
+                  onClick: () => setModals((m) => ({ ...m, args: { ...m.args, confirmTune: true } })),
+                })),
+            argsDlg.confirmTune
+              ? h('div', { className: 'hc-param-hint', style: { color: 'var(--hc-warn)' } }, '将先暂停当前推理引擎以释放显存测速，寻优完成后自动写回配置。')
+              : null,
+            atForThis && at.state === 'done'
+              ? h('div', { className: 'hc-autotune-row', style: { color: 'var(--hc-ok)', fontSize: 11.5 } },
+                h('span', null, '✓ ' + (at.line || '已完成自动寻优并写入配置')),
+                h(Btn, {
+                  label: '回填到表单', kind: 'ok', small: true,
+                  onClick: () => {
+                    const latestSlot = (Array.isArray(c.slots) ? c.slots : []).find((sl) => sl && sl.id === argsDlg.id)
+                    if (latestSlot) {
+                      setModals((m) => ({
+                        ...m,
+                        args: {
+                          ...m.args,
+                          disableMmproj: !!latestSlot.disableMmproj,
+                          disableMtp: !!latestSlot.disableMtp,
+                          mmproj: String(latestSlot.mmproj || ''),
+                          mtp: String(latestSlot.mtp || ''),
+                          availableMmproj: String(latestSlot.availableMmproj || latestSlot.mmproj || ''),
+                          availableMtp: String(latestSlot.availableMtp || latestSlot.mtp || ''),
+                          modelLimits: latestSlot.modelLimits && typeof latestSlot.modelLimits === 'object' ? { ...latestSlot.modelLimits } : m.args.modelLimits,
+                          params: { ...(latestSlot.preset || {}) },
+                          raw: Array.isArray(latestSlot.extraArgs) ? latestSlot.extraArgs.join(' ') : '',
+                        },
+                      }))
+                    }
+                  },
+                }))
+              : null,
+            atForThis && at.state === 'failed'
+              ? h('div', { className: 'hc-autotune-log', style: { color: 'var(--hc-err)' }, title: at.error || at.line }, '寻优失败：' + (at.error || at.line || '未知错误'))
+              : null)) : null
+      const argsModal = h(Modal, {
+        open: !!argsDlg,
+        title: '模型启动参数',
+        sub: argsDlg ? (argsDlg.name + ' · ' + (isArgsTts ? 'ONNX TTS 引擎' : (isArgsStrata ? 'Strata 引擎' : (isArgsFlm ? 'FastFlowLM NPU 引擎' : (isArgsOga ? 'AMD OGA 混合引擎' : 'llama.cpp 引擎')))) + ' · 留空使用默认值') : '',
+        icon: 'sliders',
+        width: isArgsTts ? 520 : 660,
+        testid: 'dnp-args-modal',
+        onClose: () => closeModal('args'),
+        footer: argsDlg ? h(React.Fragment, null,
+          h(Btn, { label: '取消', kind: 'secondary', onClick: () => closeModal('args') }),
+          h(Btn, { label: '保存参数', kind: 'primary', icon: 'check', 'data-testid': 'dnp-args-save', disabled: busy || conflict, onClick: saveArgs })) : null,
+        children: argsDlg ? h(React.Fragment, null,
+          error ? h(Banner, { tone: 'err', title: '操作未完成' }, error) : null,
+          (isArgsTts
+          ? h('div', { className: 'hc-form-rows' },
+            h('div', { className: 'hc-form-row' },
+              h('div', null, h('div', { className: 'hc-form-label' }, '默认语速'), h('div', { className: 'hc-form-hint' }, '范围 0.5–2.0（默认 1.0）')),
+              h('input', {
+                type: 'number', min: 0.5, max: 2.0, step: 0.1,
+                className: 'hc-input is-mono', style: { maxWidth: 140 },
+                value: (argsDlg.ttsParams && argsDlg.ttsParams.speed) ?? '1.0',
+                onChange: (e) => setTtsArg('speed', e.target.value),
+              })),
+            h('div', { className: 'hc-form-row' },
+              h('div', null, h('div', { className: 'hc-form-label' }, '采样率'), h('div', { className: 'hc-form-hint' }, '与当前模型原生采样率匹配')),
+              h('select', {
+                className: 'hc-select', style: { maxWidth: 180 },
+                value: (argsDlg.ttsParams && argsDlg.ttsParams.sampleRate) || '24000',
+                onChange: (e) => setTtsArg('sampleRate', e.target.value),
+              },
+              h('option', { value: '16000' }, '16000 Hz'),
+              h('option', { value: '22050' }, '22050 Hz'),
+              h('option', { value: '24000' }, '24000 Hz'))),
+            h('div', { className: 'hc-form-row' },
+              h('div', null, h('div', { className: 'hc-form-label' }, '推理后端'), h('div', { className: 'hc-form-hint' }, '推荐自动或 DirectML')),
+              h('select', {
+                className: 'hc-select', style: { maxWidth: 180 },
+                value: (argsDlg.ttsParams && argsDlg.ttsParams.provider) || 'auto',
+                onChange: (e) => setTtsArg('provider', e.target.value),
+              },
+              h('option', { value: 'auto' }, '自动'),
+              h('option', { value: 'dml' }, 'DirectML'),
+              h('option', { value: 'cuda' }, 'CUDA'),
+              h('option', { value: 'cpu' }, '纯 CPU'))),
+            h('div', { className: 'hc-form-row' },
+              h('div', null, h('div', { className: 'hc-form-label' }, '绑定设备'), h('div', { className: 'hc-form-hint' }, '双卡建议与主模型分开')),
+              h('select', {
+                className: 'hc-select', style: { maxWidth: 260 },
+                value: (argsDlg.ttsParams && argsDlg.ttsParams.deviceId) || '',
+                onChange: (e) => setTtsArg('deviceId', e.target.value),
+              },
+              h('option', { value: '' }, '自动分流'),
+              h('option', { value: 'cpu' }, '纯 CPU（零显存占用）'),
+              (Array.isArray(addPhysGpus) ? addPhysGpus : []).map((g, i) => {
+                const idx = g.index != null ? g.index : i
+                return h('option', { key: idx, value: String(idx) }, formatGpuOption(g, i))
+              }))),
+            h('div', { className: 'hc-form-row' },
+              h('div', null, h('div', { className: 'hc-form-label' }, '模型目录'), h('div', { className: 'hc-form-hint' }, '打开 Mods/TTS 文件夹查看或放置模型包')),
+              h(Btn, { label: '打开目录', kind: 'secondary', small: true, icon: 'folder', disabled: busy, onClick: () => post('tts/open-dir', {}, '打开 TTS 目录') })))
+          : h(React.Fragment, null,
+          atBar,
+          h('div', { className: 'hc-subtabs' },
+            h('button', { type: 'button', className: 'hc-subtab', 'data-testid': 'dnp-args-tab-gui', 'aria-pressed': argsDlg.mode !== 'raw', onClick: () => setModals((m) => ({ ...m, args: { ...m.args, mode: 'gui' } })) }, '常用参数'),
+            h('button', { type: 'button', className: 'hc-subtab', 'data-testid': 'dnp-args-tab-raw', 'aria-pressed': argsDlg.mode === 'raw', onClick: () => setModals((m) => ({ ...m, args: { ...m.args, mode: 'raw' } })) }, isArgsLlama ? '高级与命令行' : '高级命令行')),
+          argsDlg.mode === 'raw'
+            ? h('div', { style: { display: 'flex', flexDirection: 'column', gap: 14 } },
+              advGroups.map((g) => h('div', { key: g.id, className: 'hc-param-group' },
+                h('div', { className: 'hc-param-group-head' },
+                  h('span', { className: 'hc-param-group-title' }, g.title),
+                  g.desc ? h('span', { className: 'hc-param-group-desc' }, g.desc) : null),
+                h('div', { className: 'hc-param-grid' }, g.items.map(renderParamItem)))),
+              h('div', { className: 'hc-param-group' },
+                h('div', { className: 'hc-param-group-head' },
+                  h('span', { className: 'hc-param-group-title' }, '额外命令行参数（extraArgs）'),
+                  h('span', { className: 'hc-param-group-desc' }, '优先级高于上方图形化参数')),
+                h('input', {
+                  className: 'hc-input is-mono', style: { maxWidth: '100%' },
+                  value: argsDlg.raw,
+                  placeholder: isArgsStrata ? '空格分隔，例如：--effort high --parallel 2' : (isArgsFlm ? '空格分隔，例如：--pmode performance' : '空格分隔，例如：--flash-attn on --cache-type-k q8_0'),
+                  onChange: (e) => setModals((m) => ({ ...m, args: { ...m.args, raw: e.target.value } })),
+                })))
+            : h('div', { style: { display: 'flex', flexDirection: 'column', gap: 14 } },
+              (isArgsLlama || isArgsStrata) ? (() => {
+                const hasMmprojModule = !!argsDlg.availableMmproj
+                const hasMtpModule = !!argsDlg.availableMtp
+                if (!hasMmprojModule && !hasMtpModule) return null
+                const mmprojEnabled = !argsDlg.disableMmproj
+                const mtpEnabled = !argsDlg.disableMtp
+                const mmprojFile = String(argsDlg.availableMmproj || argsDlg.mmproj || '').split(/[\\/]/).pop()
+                const mtpFile = String(argsDlg.availableMtp || argsDlg.mtp || '').split(/[\\/]/).pop()
+                const activeMtpItems = isArgsStrata ? STRATA_MTP_PARAM_ITEMS : MTP_PARAM_ITEMS
+                const mtpSetCount = activeMtpItems.filter((it) => {
+                  const v = argsDlg.params && argsDlg.params[it.key]
+                  return v !== undefined && v !== null && String(v).trim() !== ''
+                }).length
+                const visionName = isArgsStrata ? 'Vision 视觉' : 'mmproj 视觉'
+                const modTitle = hasMmprojModule && hasMtpModule
+                  ? ('已检测到附加模块（' + visionName + ' / MTP 投机解码）')
+                  : (hasMmprojModule ? ('已检测到附加模块（' + visionName + '投影）') : '已检测到附加模块（MTP 投机解码）')
+                return h('div', { className: 'hc-param-group', 'data-testid': 'dnp-args-modules-group' },
+                  h('div', { className: 'hc-param-group-head' },
+                    h('span', { className: 'hc-param-group-title' }, modTitle),
+                    h('span', { className: 'hc-param-group-desc' }, '仅在检测到同目录或已配置模块文件时展示对应开关与参数')),
+                  h('div', { className: 'hc-form-rows' },
+                    hasMmprojModule ? h(React.Fragment, null,
+                      h('div', { className: 'hc-form-row', 'data-testid': 'dnp-args-mmproj-row' },
+                        h('div', null,
+                          h('div', { className: 'hc-form-label' }, isArgsStrata ? '加载视觉模块（Vision / mmproj）' : '加载 mmproj 视觉投影模块'),
+                          h('div', { className: 'hc-form-hint' }, mmprojEnabled
+                            ? ('模块文件：' + mmprojFile)
+                            : ('已禁用：' + mmprojFile + '（关闭可省显存并禁用识图）'))),
+                        h(Switch, {
+                          id: 'dnp-args-enable-mmproj',
+                          checked: mmprojEnabled,
+                          disabled: busy,
+                          onChange: (on) => setModals((m) => (m.args ? { ...m, args: { ...m.args, disableMmproj: !on } } : m)),
+                        })),
+                      !isArgsStrata && mmprojEnabled && MMPROJ_OFFLOAD_ITEM
+                        ? h('div', { className: 'hc-param-grid', style: { paddingTop: 4 } }, renderParamItem(MMPROJ_OFFLOAD_ITEM))
+                        : null) : null,
+                    hasMtpModule ? h(React.Fragment, null,
+                      h('div', { className: 'hc-form-row', 'data-testid': 'dnp-args-mtp-row' },
+                        h('div', null,
+                          h('div', { className: 'hc-form-label' }, '加载 MTP 投机解码模块'),
+                          h('div', { className: 'hc-form-hint' }, mtpEnabled
+                            ? ('模块文件：' + mtpFile)
+                            : ('已禁用：' + mtpFile + '（关闭后不挂载草稿模型及 MTP 参数）'))),
+                        h(Switch, {
+                          id: 'dnp-args-enable-mtp',
+                          checked: mtpEnabled,
+                          disabled: busy,
+                          onChange: (on) => setModals((m) => (m.args ? {
+                            ...m,
+                            args: { ...m.args, disableMtp: !on, mtpParamsOpen: on ? true : false },
+                          } : m)),
+                        })),
+                      mtpEnabled
+                        ? h('div', { className: 'hc-param-group', 'data-testid': 'dnp-args-mtp-entry', style: { marginTop: 4 } },
+                          h('div', { className: 'hc-param-group-head', style: { alignItems: 'center', justifyContent: 'space-between' } },
+                            h('div', null,
+                              h('span', { className: 'hc-param-group-title' }, 'MTP 投机解码参数设置'),
+                              h('span', { className: 'hc-param-group-desc', style: { marginLeft: 8 } }, mtpSetCount ? ('已自定义 ' + mtpSetCount + ' 项') : '当前使用默认 MTP 参数')),
+                            h('div', { style: { display: 'inline-flex', gap: 6, alignItems: 'center' } },
+                              h(Btn, {
+                                label: argsDlg.mtpParamsOpen ? '收起 MTP 参数' : '配置 MTP 参数',
+                                kind: argsDlg.mtpParamsOpen ? 'ghost' : 'secondary',
+                                small: true,
+                                'data-testid': 'dnp-args-mtp-toggle',
+                                onClick: () => setModals((m) => (m.args ? { ...m, args: { ...m.args, mtpParamsOpen: !m.args.mtpParamsOpen } } : m)),
+                              }),
+                              isArgsLlama ? h(Btn, {
+                                label: '高级查找表',
+                                kind: 'ghost',
+                                small: true,
+                                'data-testid': 'dnp-args-mtp-adv-jump',
+                                onClick: () => setModals((m) => (m.args ? { ...m, args: { ...m.args, mode: 'raw' } } : m)),
+                              }) : null)),
+                          argsDlg.mtpParamsOpen
+                            ? h('div', { className: 'hc-param-grid', 'data-testid': 'dnp-args-mtp-panel' }, activeMtpItems.map(renderParamItem))
+                            : null)
+                        : null) : null))
+              })() : null,
+              basicGroups.map((g) => h('div', { key: g.id, className: 'hc-param-group' },
+                h('div', { className: 'hc-param-group-head' },
+                  h('span', { className: 'hc-param-group-title' }, g.title),
+                  g.desc ? h('span', { className: 'hc-param-group-desc' }, g.desc) : null),
+                h('div', { className: 'hc-param-grid' }, g.items.map(renderParamItem)))))) )) : null,
+      })
+
+      // 4. 任务能力勾选器（严格遵守 1.9.76 自绘 SVG 勾选框契约）
+      const taskDlg = modals.tasks
+      const isTaskTts = !!(taskDlg && taskDlg.isTts)
+      const taskList = isTaskTts
+        ? [
+          { id: 'tts', label: '语音合成' },
+          { id: 'voice-clone', label: '原声克隆' },
+          { id: 'cross-lingual', label: '跨语种配音' },
+          { id: 'streaming', label: '实时流式' },
+        ]
+        : (Array.isArray(taskCatalog) && taskCatalog.length
+          ? taskCatalog.flatMap((g) => g.tasks || [])
+          : [
+            { id: 'chat', label: '工具对话' },
+            { id: 'vision', label: '图片理解' },
+            { id: 'translate', label: '文字翻译' },
+            { id: 'image-translate', label: '图片翻译' },
+            { id: 'transcribe', label: '语音转写' },
+            { id: 'embedding', label: '向量检索' },
+            { id: 'ocr', label: '文字识别' },
+            { id: 'layout', label: '版面解析' },
+          ])
+      const taskModal = h(Modal, {
+        open: !!taskDlg,
+        title: '配置模型能力',
+        sub: taskDlg ? (taskDlg.name + ' · 决定其他插件何时路由到此模型') : '',
+        icon: 'spark',
+        testid: 'dnp-task-editor',
+        onClose: () => closeModal('tasks'),
+        footer: taskDlg ? h(React.Fragment, null,
+          h(Btn, { label: '取消', kind: 'secondary', onClick: () => closeModal('tasks') }),
+          h(Btn, {
+            label: '保存能力', kind: 'primary', icon: 'check',
+            disabled: busy || conflict,
+            onClick: () => isTaskTts
+              ? post('config', { patch: { tts: { ...(c.tts || {}), tasks: taskDlg.tasks } } }, '保存语音能力', () => { closeModal('tasks'); refresh(true) })
+              : post('slot/tasks', { id: taskDlg.id, tasks: taskDlg.tasks }, '保存模型能力', () => { closeModal('tasks'); refresh(); refreshMultiSlots() }),
+          })) : null,
+        children: taskDlg ? h(React.Fragment, null,
+          error ? h(Banner, { tone: 'err', title: '操作未完成' }, error) : null,
+          h('div', { className: 'dnp-task-grid' },
+          taskList.map((tk) => {
+            const on = taskDlg.tasks.includes(tk.id)
+            return h('label', { key: tk.id, className: 'dnp-task-chip' + (on ? ' is-on' : '') },
+              h('input', {
+                type: 'checkbox', checked: on, 'data-testid': 'dnp-task-input-' + tk.id,
+                onChange: () => setModals((m) => {
+                  const prev = m.tasks.tasks
+                  const next = prev.includes(tk.id) ? prev.filter((x) => x !== tk.id) : prev.concat([tk.id])
+                  return { ...m, tasks: { ...m.tasks, tasks: next } }
+                }),
+              }),
+              h('span', { className: 'dnp-task-box', 'aria-hidden': 'true' },
+                h(Icon, { name: on ? 'check' : 'square', size: 14 })),
+              h('span', null, tk.label || tk.id))
+          }))) : null,
+      })
+
+      // 5. 空闲 CD（冷却时间）预设弹窗
+      const idleDlg = modals.idle
+      const idlePresets = [0, 2, 5, 10, 30, 60]
+      const idleModal = h(Modal, {
+        open: !!idleDlg,
+        title: '空闲冷却时间（CD）',
+        sub: idleDlg ? (idleDlg.name + ' · 0 表示不自动按时间回收') : '',
+        icon: 'clock',
+        width: 440,
+        testid: 'dnp-idle-modal',
+        onClose: () => closeModal('idle'),
+        footer: idleDlg ? h(React.Fragment, null,
+          h(Btn, { label: '取消', kind: 'secondary', onClick: () => closeModal('idle') }),
+          h(Btn, {
+            label: '保存', kind: 'primary', icon: 'check', disabled: busy || conflict,
+            onClick: () => idleDlg.isTts
+              ? post('config', { patch: { tts: { ...(c.tts || {}), idleSec: Math.max(0, Number(idleDlg.minutes) || 0) * 60 } } }, '保存语音冷却时间', () => { closeModal('idle'); refresh(true) })
+              : post('slot/idle', { id: idleDlg.id, minutes: Math.max(0, Number(idleDlg.minutes) || 0) }, '设置空闲 CD', () => { closeModal('idle'); refresh(); refreshMultiSlots() }),
+          })) : null,
+        children: idleDlg ? h(React.Fragment, null,
+          error ? h(Banner, { tone: 'err', title: '操作未完成' }, error) : null,
+          h('div', { className: 'hc-preset-grid' },
+            idlePresets.map((min) => h(Btn, {
+              key: min, label: min === 0 ? '关闭 CD' : (min + ' 分钟'),
+              kind: Number(idleDlg.minutes) === min ? 'primary' : 'secondary', small: true,
+              onClick: () => setModals((m) => ({ ...m, idle: { ...m.idle, minutes: min } })),
+            }))),
+          h('div', { className: 'hc-form-row' },
+            h('div', { className: 'hc-form-label' }, '自定义分钟'),
+            h('input', {
+              type: 'number', min: 0, max: IDLE_CD_MAX_MINUTES, className: 'hc-input is-mono', style: { maxWidth: 140 },
+              value: idleDlg.minutes,
+              onChange: (e) => setModals((m) => ({ ...m, idle: { ...m.idle, minutes: e.target.value } })),
+            }))) : null,
+      })
+
+      // 6. 槽位改名弹窗
+      const renameDlg = modals.rename
+      const renameModal = h(Modal, {
+        open: !!renameDlg,
+        title: '设置调用别名',
+        sub: '其他插件或 OpenAI 请求中通过 model 字段填写此名称。',
+        icon: 'edit',
+        width: 440,
+        testid: 'dnp-rename-modal',
+        onClose: () => closeModal('rename'),
+        footer: renameDlg ? h(React.Fragment, null,
+          h(Btn, { label: '取消', kind: 'secondary', onClick: () => closeModal('rename') }),
+          h(Btn, {
+            label: '保存别名', kind: 'primary', icon: 'check', disabled: busy || conflict || !String(renameDlg.alias || '').trim(),
+            onClick: () => renameDlg.isTts
+              ? post('config', { patch: { tts: { ...(c.tts || {}), alias: String(renameDlg.alias || '').trim() || 'tts' } } }, '修改语音别名', () => { closeModal('rename'); refresh(true) })
+              : post('slot/rename', { id: renameDlg.id, alias: String(renameDlg.alias || '').trim() }, '设置调用别名', () => { closeModal('rename'); refresh(true); refreshMultiSlots() }),
+          })) : null,
+        children: renameDlg ? h(React.Fragment, null,
+          error ? h(Banner, { tone: 'err', title: '操作未完成' }, error) : null,
+          h('input', {
+            className: 'hc-input is-mono', style: { maxWidth: '100%' },
+            value: renameDlg.alias, placeholder: '例如 chat / translate / vision',
+            onChange: (e) => setModals((m) => ({ ...m, rename: { ...m.rename, alias: e.target.value } })),
+          })) : null,
+      })
+
+      // 7. 运行时版本选择弹窗
+      const installModal = h(Modal, {
+        open: !!installPicker,
+        title: '安装运行时版本',
+        sub: installPicker ? ('选择要安装的 ' + installPicker.family + ' 后端变体') : '',
+        icon: 'download',
+        testid: 'dnp-install-picker',
+        onClose: () => setInstallPicker(null),
+        footer: installPicker ? h(React.Fragment, null,
+          h(Btn, { label: '取消', kind: 'secondary', onClick: () => setInstallPicker(null) }),
+          h(Btn, { label: '开始安装', kind: 'primary', icon: 'download', disabled: busy || conflict, onClick: confirmInstallPicker })) : null,
+        children: installPicker ? h('div', { style: { display: 'flex', flexDirection: 'column', gap: 8 } },
+          error ? h(Banner, { tone: 'err', title: '操作未完成' }, error) : null,
+          runtimeVariantList(installPicker.family).map((v) => h('button', {
+            key: v.id, type: 'button',
+            className: 'dnp-modal-line' + (installPicker.variant === v.id ? ' is-to' : ''),
+            style: { cursor: 'pointer', width: '100%', textAlign: 'left' },
+            onClick: () => setInstallPicker((p) => ({ ...p, variant: v.id })),
+          },
+          h('strong', null, v.label),
+          h('span', { style: { fontSize: 11.5, color: 'var(--hc-ink-3)' } }, v.desc || v.id)))) : null,
+      })
+
+      // 8. HuggingFace GGUF 文件选择弹窗
+      const hubModal = h(Modal, {
+        open: !!(hub && hub.open),
+        title: hub && hub.repo ? hub.repo : '选择模型文件',
+        sub: (hub && (hub.files || []).some((f) => f && f.format === 'Strata'))
+          ? 'Strata 仓库已按「主模型 / 配套 PLE 表 / 视觉 / MTP 草稿」分组，推荐直接整套下载主模型 + 配套 PLE。'
+          : '选择适合你显存容量的量化文件下载到本地 Mods 目录。',
+        icon: 'download',
+        width: 620,
+        testid: 'dnp-hub-picker',
+        onClose: hubClose,
+        footer: h(Btn, { label: '关闭', kind: 'secondary', onClick: hubClose }),
+        children: hub && hub.open ? (
+          hub.loading ? h('div', { className: 'hc-empty' }, h('span', { className: 'hc-spin' }), '正在读取仓库文件清单…')
+            : (hub.files || []).length
+              ? (() => {
+                const roleOf = (f) => f.role || (f.ple ? 'ple' : (f.mmproj ? 'vision' : (f.mtp ? 'mtp' : 'main')))
+                const groups = [
+                  { id: 'main', title: '主模型（必选其一）' },
+                  { id: 'ple', title: '配套 PLE / NG 嵌入表（Strata 必需）' },
+                  { id: 'vision', title: '可选视觉模块（Vision / mmproj）' },
+                  { id: 'mtp', title: '可选 MTP 投机解码草稿（按需选 1 个）' },
+                ]
+                const allFiles = hub.files || []
+                const isStrataHub = allFiles.some((f) => f && f.format === 'Strata')
+                const pleFiles = allFiles.filter((f) => roleOf(f) === 'ple').sort((a, b) => (Number(a.size) || 0) - (Number(b.size) || 0))
+                const mtpFiles = allFiles.filter((f) => roleOf(f) === 'mtp').sort((a, b) => (Number(a.size) || 0) - (Number(b.size) || 0))
+                const visionFiles = allFiles.filter((f) => roleOf(f) === 'vision').sort((a, b) => (Number(a.size) || 0) - (Number(b.size) || 0))
+                const defaultMtpFile = mtpFiles.find((m) => !/ptq/i.test(m.path)) || mtpFiles[0] || null
+                const defaultVisionFile = visionFiles[0] || null
+                const pleChoice = hub.pleChoice || 'auto'
+                const includeMtp = hub.includeMtp !== false
+                const includeVision = hub.includeVision === true
+                const pickedMtpFile = includeMtp
+                  ? (mtpFiles.find((m) => m.path === hub.mtpPath) || defaultMtpFile)
+                  : null
+                const pickedVisionFile = includeVision
+                  ? (visionFiles.find((v) => v.path === hub.visionPath) || defaultVisionFile)
+                  : null
+                const presentGroups = groups.filter((g) => allFiles.some((f) => roleOf(f) === g.id))
+                const showHeaders = presentGroups.length > 1
+                const pleTagOf = (p) => {
+                  const name = String(p.label || p.path || '')
+                  if (/q8/i.test(name)) return 'Q8'
+                  if (/q4/i.test(name)) return 'Q4'
+                  return p.quant || name.replace(/^.*[\\/]/, '')
+                }
+                const bundleOptsPanel = (pleFiles.length > 0 || mtpFiles.length > 0 || visionFiles.length > 0)
+                  ? h('div', {
+                    'data-testid': 'dnp-hub-bundle-opts',
+                    style: {
+                      display: 'flex', flexDirection: 'column', gap: 8, padding: '10px 12px',
+                      border: '1px solid var(--hc-line)', borderRadius: 10, background: 'var(--hc-inset)',
+                    },
+                  },
+                  h('div', { style: { fontSize: 12, fontWeight: 700, color: 'var(--hc-ink)' } }, '整套下载配置（点击主模型「整套下载」时生效）'),
+                  pleFiles.length > 0 ? h('div', { style: { display: 'flex', flexWrap: 'wrap', alignItems: 'center', gap: 6 } },
+                    h('span', { style: { fontSize: 11.5, color: 'var(--hc-ink-2)', minWidth: 88 } }, 'NG / PLE 精度：'),
+                    h('button', {
+                      type: 'button',
+                      className: 'hc-seg-btn' + (pleChoice === 'auto' ? ' is-active' : ''),
+                      'data-testid': 'dnp-hub-ple-auto',
+                      onClick: () => setHub && setHub((prev) => ({ ...prev, pleChoice: 'auto' })),
+                    }, '自动推荐'),
+                    pleFiles.map((p) => {
+                      const tag = pleTagOf(p)
+                      const tid = /q8/i.test(tag) ? 'dnp-hub-ple-q8' : (/q4/i.test(tag) ? 'dnp-hub-ple-q4' : undefined)
+                      return h('button', {
+                        key: p.path,
+                        type: 'button',
+                        className: 'hc-seg-btn' + (pleChoice === p.path ? ' is-active' : ''),
+                        'data-testid': tid,
+                        title: p.label || p.path,
+                        onClick: () => setHub && setHub((prev) => ({ ...prev, pleChoice: p.path })),
+                      }, tag + '（' + hubSizeText(p.size) + '）')
+                    })) : null,
+                  mtpFiles.length > 0 ? h('div', { style: { display: 'flex', flexWrap: 'wrap', alignItems: 'center', gap: 8 } },
+                    h('label', { className: 'hc-route-check', style: { fontSize: 12 } },
+                      h('input', {
+                        type: 'checkbox',
+                        'data-testid': 'dnp-hub-include-mtp',
+                        checked: includeMtp,
+                        onChange: (e) => setHub && setHub((prev) => ({ ...prev, includeMtp: e.target.checked })),
+                      }),
+                      h('span', null, '默认包含 MTP 投机解码模块')),
+                    (includeMtp && mtpFiles.length > 1)
+                      ? h('select', {
+                        className: 'hc-select hc-select-sm',
+                        'data-testid': 'dnp-hub-mtp-select',
+                        value: (pickedMtpFile && pickedMtpFile.path) || '',
+                        onChange: (e) => setHub && setHub((prev) => ({ ...prev, mtpPath: e.target.value })),
+                      }, mtpFiles.map((m) => h('option', { key: m.path, value: m.path }, (m.label || m.path) + '（' + hubSizeText(m.size) + '）')))
+                      : (pickedMtpFile ? h('span', { style: { fontSize: 11, color: 'var(--hc-ink-3)' } }, (pickedMtpFile.label || pickedMtpFile.path) + '（' + hubSizeText(pickedMtpFile.size) + '）') : null)) : null,
+                  visionFiles.length > 0 ? h('div', { style: { display: 'flex', flexWrap: 'wrap', alignItems: 'center', gap: 8 } },
+                    h('label', { className: 'hc-route-check', style: { fontSize: 12 } },
+                      h('input', {
+                        type: 'checkbox',
+                        'data-testid': 'dnp-hub-include-vision',
+                        checked: includeVision,
+                        onChange: (e) => setHub && setHub((prev) => ({ ...prev, includeVision: e.target.checked })),
+                      }),
+                      h('span', null, '同时包含 Vision 视觉模块（mmproj）')),
+                    (includeVision && visionFiles.length > 1)
+                      ? h('select', {
+                        className: 'hc-select hc-select-sm',
+                        'data-testid': 'dnp-hub-vision-select',
+                        value: (pickedVisionFile && pickedVisionFile.path) || '',
+                        onChange: (e) => setHub && setHub((prev) => ({ ...prev, visionPath: e.target.value })),
+                      }, visionFiles.map((v) => h('option', { key: v.path, value: v.path }, (v.label || v.path) + '（' + hubSizeText(v.size) + '）')))
+                      : (pickedVisionFile ? h('span', { style: { fontSize: 11, color: 'var(--hc-ink-3)' } }, (pickedVisionFile.label || pickedVisionFile.path) + '（' + hubSizeText(pickedVisionFile.size) + '）') : null)) : null)
+                  : null
+
+                const renderFileRow = (f) => {
+                  const isMainRole = roleOf(f) === 'main'
+                  const isStrataMain = f.format === 'Strata' && isMainRole
+                  const pickedPleFile = isStrataMain
+                    ? (pleChoice === 'auto'
+                      ? (pleFiles.find((p) => p.path === f.recommendedPle) || null)
+                      : (pleFiles.find((p) => p.path === pleChoice) || null))
+                    : null
+                  const bundlePaths = []
+                  const seenP = new Set()
+                  const addBundlePath = (p) => { if (p && !seenP.has(p)) { seenP.add(p); bundlePaths.push(p) } }
+                  if (isMainRole) {
+                    if (Array.isArray(f.paths) && f.paths.length > 1) {
+                      f.paths.forEach(addBundlePath)
+                    } else {
+                      addBundlePath(f.path)
+                    }
+                    if (pickedPleFile) addBundlePath(pickedPleFile.path)
+                    if (pickedVisionFile) addBundlePath(pickedVisionFile.path)
+                    if (pickedMtpFile) addBundlePath(pickedMtpFile.path)
+                  }
+                  const hasExtras = !!(pickedPleFile || pickedVisionFile || pickedMtpFile)
+                  const showBundle = isMainRole && hasExtras && bundlePaths.length > 1
+                  const bundleParts = []
+                  if (pickedPleFile) bundleParts.push(pleTagOf(pickedPleFile))
+                  if (pickedVisionFile) bundleParts.push('Vision')
+                  if (pickedMtpFile) bundleParts.push('MTP')
+                  const bundleTotal = (Number(f.size) || 0)
+                    + (pickedPleFile ? Number(pickedPleFile.size) || 0 : 0)
+                    + (pickedVisionFile ? Number(pickedVisionFile.size) || 0 : 0)
+                    + (pickedMtpFile ? Number(pickedMtpFile.size) || 0 : 0)
+                  const bundleLabelNames = [f.label || f.name || f.path]
+                    .concat(pickedPleFile ? [pickedPleFile.label || pickedPleFile.path] : [])
+                    .concat(pickedVisionFile ? [pickedVisionFile.label || pickedVisionFile.path] : [])
+                    .concat(pickedMtpFile ? [pickedMtpFile.label || pickedMtpFile.path] : [])
+                    .join(' + ')
+
+                  const isInstalled = !!f.installed
+                  const isResumable = !isInstalled && (!!f.resumable || Number(f.partBytes) > 0)
+                  return h('div', { key: f.path || f.label || f.name, className: 'dnp-modal-line' },
+                    h('div', { style: { minWidth: 0, flex: 1 } },
+                      h('div', { style: { fontWeight: 620, overflowWrap: 'anywhere' } }, f.label || f.name || f.path),
+                      h('div', { style: { display: 'flex', flexWrap: 'wrap', alignItems: 'center', gap: 6, marginTop: 4, fontSize: 11, color: 'var(--hc-ink-3)' } },
+                        isInstalled ? h(Pill, { tone: 'ok' }, '已下载') : null,
+                        isResumable ? h(Pill, { tone: 'warn' }, '未完成' + (Number(f.partBytes) > 0 ? (' · 已下 ' + hubSizeText(f.partBytes)) : '')) : null,
+                        f.format === 'Strata' ? h(Pill, { tone: 'neutral' }, 'Strata') : null,
+                        f.quant ? h(Pill, { tone: 'neutral' }, f.quant) : null,
+                        f.ple ? h(Pill, { tone: 'warn' }, 'PLE 配套') : null,
+                        f.mmproj ? h(Pill, { tone: 'info' }, f.roleLabel || '视觉 mmproj') : null,
+                        f.mtp ? h(Pill, { tone: 'neutral' }, f.roleLabel || '草稿 MTP') : null,
+                        h('span', null, hubSizeText(f.size) + (f.shards > 1 ? (' · ' + f.shards + ' 个分片') : '')),
+                        showBundle
+                          ? h('span', { style: { color: 'var(--hc-accent)' } }, '整套含：' + bundleParts.join(' + ') + '（共 ' + hubSizeText(bundleTotal) + '）')
+                          : null)),
+                    showBundle
+                      ? h('div', { style: { display: 'flex', gap: 6, flexShrink: 0 } },
+                        h(Btn, { label: isResumable ? '继续主模型' : '仅主模型', kind: 'secondary', small: true, disabled: busy, onClick: () => hubDownload(f) }),
+                        h(Btn, {
+                          label: isResumable ? '继续整套' : '整套下载', kind: 'primary', small: true, icon: isResumable ? 'play' : 'download', disabled: busy, 'data-testid': 'dnp-hub-bundle-dl',
+                          title: '同时下载：' + bundleLabelNames + '（共 ' + hubSizeText(bundleTotal) + '）',
+                          onClick: () => hubDownload({
+                            ...f,
+                            label: bundleLabelNames,
+                            paths: bundlePaths,
+                          }),
+                        }))
+                      : h(Btn, {
+                        label: isResumable ? '继续下载' : (isInstalled ? '重新校验' : '下载'),
+                        kind: isInstalled ? 'secondary' : 'primary',
+                        small: true,
+                        icon: isResumable ? 'play' : 'download',
+                        disabled: busy,
+                        onClick: () => hubDownload(f),
+                      }))
+                }
+                const offlineBanner = hub.offlineFallback
+                  ? h('div', {
+                    'data-testid': 'dnp-hub-offline-banner',
+                    style: {
+                      display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: 10,
+                      padding: '10px 12px', border: '1px solid var(--hc-warn, var(--hc-line))', borderRadius: 10,
+                    },
+                  },
+                  h('div', { style: { fontSize: 12, color: 'var(--hc-ink-2)' } },
+                    '远端仓库文件列表暂时读取失败' + (hub.remoteError ? ('（' + hub.remoteError + '）') : '') + '，已列出本地未完成文件供直接续传。'),
+                  openHubRepo ? h(Btn, { label: '重试读取', kind: 'secondary', small: true, 'data-testid': 'dnp-hub-retry', onClick: () => openHubRepo(hub.repo) }) : null)
+                  : null
+                return h('div', { style: { display: 'flex', flexDirection: 'column', gap: 12 } },
+                  offlineBanner,
+                  bundleOptsPanel,
+                  presentGroups.map((g) => h('div', { key: g.id, style: { display: 'flex', flexDirection: 'column', gap: 6 } },
+                    showHeaders ? h('div', { style: { fontSize: 12, fontWeight: 700, color: 'var(--hc-ink-2)', paddingLeft: 2 } }, g.title) : null,
+                    allFiles.filter((f) => roleOf(f) === g.id).map(renderFileRow))))
+              })()
+              : hub.error
+                ? h('div', { className: 'hc-empty', 'data-testid': 'dnp-hub-error', style: { display: 'flex', flexDirection: 'column', alignItems: 'center', gap: 10 } },
+                  h('div', { style: { color: 'var(--hc-err)' } }, '读取仓库文件列表失败：' + hub.error),
+                  openHubRepo ? h(Btn, { label: '重试读取文件列表', kind: 'primary', small: true, 'data-testid': 'dnp-hub-retry', onClick: () => openHubRepo(hub.repo) }) : null)
+                : (hub.skippedWeights && hub.skippedWeights.count > 0)
+                  ? (() => {
+                    const fmts = Array.isArray(hub.skippedWeights.formats) && hub.skippedWeights.formats.length
+                      ? hub.skippedWeights.formats.join(' / ')
+                      : 'safetensors'
+                    const rawLeaf = String(hub.repo || '').split('/').pop() || String(hub.repo || '')
+                    const cleanLeaf = rawLeaf.replace(/-(FP8|FP16|BF16|INT8|INT4|Instruct|Base)$/i, '') || rawLeaf
+                    return h('div', { className: 'hc-empty', 'data-testid': 'dnp-hub-raw-weights' },
+                      h('div', null, `该仓库仅包含 ${fmts} 原始权重（共 ${hub.skippedWeights.count} 个文件），不含本插件可直接运行的 GGUF / Strata / ONNX / FLM 模型文件。`),
+                      (typeof searchHub === 'function' && cleanLeaf)
+                        ? h(Btn, {
+                          label: '搜索同名 GGUF 量化仓库',
+                          kind: 'primary',
+                          small: true,
+                          icon: 'search',
+                          'data-testid': 'dnp-hub-search-gguf',
+                          onClick: () => {
+                            if (typeof hubClose === 'function') hubClose()
+                            if (typeof setHubFilter === 'function') setHubFilter('gguf')
+                            if (typeof setHubQuery === 'function') setHubQuery(cleanLeaf)
+                            searchHub(cleanLeaf, 'gguf')
+                          },
+                        })
+                        : null)
+                  })()
+                  : h('div', { className: 'hc-empty' }, '该仓库没有可下载的模型文件。')
+        ) : null,
+      })
+
+      // 9. 开机自启动两步安全确认弹窗
+      const bootModal = h(Modal, {
+        open: !!bootDlg,
+        title: bootDlg && bootDlg.step === 'disable' ? '关闭开机自启动' : '开启开机自启动',
+        sub: bootDlg && bootDlg.step === 'confirm' ? '第二步：最终安全确认' : '第一步：了解行为',
+        icon: 'shield',
+        testid: 'dnp-boot-modal',
+        onClose: () => setBootDlg(null),
+        footer: bootDlg ? h(React.Fragment, null,
+          h(Btn, { label: '取消', kind: 'secondary', onClick: () => setBootDlg(null) }),
+          h(Btn, {
+            label: bootDlg.step === 'disable' ? '确认关闭' : (bootDlg.step === 'confirm' ? '确认开启' : '继续'),
+            kind: bootDlg.step === 'disable' ? 'danger' : 'primary',
+            disabled: busy || conflict,
+            onClick: confirmBootAction,
+          })) : null,
+        children: bootDlg ? h(React.Fragment, null,
+          error ? h(Banner, { tone: 'err', title: '操作未完成' }, error) : null,
+          h('p', { style: { margin: 0, fontSize: 13, color: 'var(--hc-ink-2)' } },
+          bootDlg.step === 'disable'
+            ? '关闭后服务将随 DSH 主进程启动和退出。'
+            : bootDlg.step === 'confirm'
+              ? '确认在当前 Windows 登录会话注册开机自启动任务？（需要已设置固定端口）'
+              : '开启后每次登录 Windows 会按当前配置自动拉起推理引擎和已启用的模型。')) : null,
+      })
+
+      // 10. 首次启动 / 更改计算基底向导（仅在真实首次空数据无 backendPref 或用户主动点「打开向导」时弹出）
+      const wizPhysGpus = extractPhysGpus(health, backends)
+      const isTrueFirstRun = !!(ctx.state && !c.computeBase && !c.backendPref && !(Array.isArray(c.slots) && c.slots.length) && wizPhysGpus.length && !baseWizardDismissed)
+      const baseWizardOpen = !!(modals.baseWizard || isTrueFirstRun)
+      const baseWizardModal = h(BaseWizardModal, {
+        open: baseWizardOpen,
+        physGpus: wizPhysGpus,
+        backends,
+        c,
+        busy,
+        conflict,
+        error,
+        onClose: () => {
+          if (typeof setBaseWizardDismissed === 'function') setBaseWizardDismissed(true)
+          setModals((m) => ({ ...m, baseWizard: false }))
+        },
+        onConfirm: (nextBase, nextGpu) => {
+          if (typeof setBaseWizardDismissed === 'function') setBaseWizardDismissed(true)
+          setModals((m) => ({ ...m, baseWizard: false }))
+          const patch = {
+            computeBase: nextBase,
+            preferredGpu: nextGpu,
+          }
+          if (typeof setSettings === 'function') {
+            setSettings((prev) => (prev ? { ...prev, computeBase: nextBase, preferredGpu: nextGpu } : prev))
+          }
+          post('config', { patch }, '锁定计算基底为 ' + nextBase.toUpperCase(), () => refresh(true))
+        },
+      })
+
+      const slotBackendDlg = modals.slotBackend
+      const isSbTts = !!(slotBackendDlg && slotBackendDlg.isTts)
+      const slotBackendCandidates = (() => {
+        if (!slotBackendDlg) return []
+        if (isSbTts) {
+          return [
+            { id: 'auto', label: 'ONNX TTS · 自动选择' },
+            { id: 'dml', label: 'ONNX TTS · DirectML（AMD / Intel / NVIDIA）' },
+            { id: 'cuda', label: 'ONNX TTS · CUDA（NVIDIA 专用）' },
+            { id: 'cpu', label: 'ONNX TTS · 纯 CPU（零显存占用）' },
+          ]
+        }
+        const mPath = String(slotBackendDlg.model || '').replace(/\\/g, '/').toLowerCase()
+        const curBe = String(slotBackendDlg.backend || '').toLowerCase()
+        if (mPath.endsWith('.strata') || mPath.includes('/mods/strata/') || isStrataFramework(curBe)) {
+          return MODES.filter((m) => isStrataFramework(m.id))
+        }
+        if (/\.gguf$/i.test(mPath) || curBe.startsWith('llamacpp')) {
+          return [{ id: 'llamacpp', label: '跟随当前框架（自动）' }].concat(MODES.filter((m) => String(m.id || '').startsWith('llamacpp-')))
+        }
+        return MODES
+      })()
+      const isSbInstalled = (id) => {
+        if (isSbTts || id === 'llamacpp') return true
+        if (isStrataFramework(id)) {
+          const inst = Array.isArray(c.strataInstalledBackends) ? c.strataInstalledBackends : []
+          return !!(backends && backends.strata && backends.strata.available && (inst.length === 0 || inst.includes(id)))
+        }
+        return ((backends && backends.list) || []).some((b) => b && b.id === id && b.installed)
+      }
+      const slotBackendModal = h(Modal, {
+        open: !!slotBackendDlg,
+        title: '设置运行框架',
+        sub: slotBackendDlg ? (slotBackendDlg.name + ' · 切换后下次启动生效') : '',
+        icon: 'cpu',
+        width: 460,
+        testid: 'dnp-slot-backend-modal',
+        onClose: () => closeModal('slotBackend'),
+        footer: slotBackendDlg ? h(React.Fragment, null,
+          h(Btn, { label: '取消', kind: 'secondary', onClick: () => closeModal('slotBackend') }),
+          h(Btn, {
+            label: '保存', kind: 'primary', icon: 'check',
+            'data-testid': 'dnp-slot-backend-save',
+            disabled: busy || conflict || !slotBackendDlg.backend,
+            onClick: () => isSbTts
+              ? post('config', { patch: { tts: { ...(c.tts || {}), provider: slotBackendDlg.backend } } }, '设置语音运行框架', () => {
+                closeModal('slotBackend')
+                refresh(true)
+              })
+              : post('slot/backend', { id: slotBackendDlg.id, backend: slotBackendDlg.backend }, '设置运行框架', () => {
+                closeModal('slotBackend')
+                refresh(true)
+                refreshMultiSlots()
+              }),
+          })) : null,
+        children: slotBackendDlg ? h('div', { className: 'hc-form-rows' },
+          error ? h(Banner, { tone: 'err', title: '操作未完成' }, error) : null,
+          h('div', { className: 'hc-form-row' },
+            h('div', null,
+              h('div', { className: 'hc-form-label' }, '目标运行框架'),
+              h('div', { className: 'hc-form-hint' }, isSbTts
+                ? '选择 ONNX Runtime 推理后端（保存后下次启动 TTS 生效）'
+                : (c.computeBase
+                  ? ('当前已锁定计算基底：' + String(c.computeBase).toUpperCase() + '（手动指定仅影响此模型）')
+                  : '仅影响此模型下次启动时拉起的运行框架'))),
+            h('select', {
+              className: 'hc-select', 'data-testid': 'dnp-slot-backend-select',
+              value: String(slotBackendDlg.backend || ''),
+              disabled: busy,
+              onChange: (e) => setModals((m) => ({ ...m, slotBackend: { ...m.slotBackend, backend: e.target.value } })),
+            },
+            slotBackendCandidates.map((m) => h('option', { key: m.id, value: m.id }, m.label + ((isSbTts || m.id === 'llamacpp') ? '' : (isSbInstalled(m.id) ? '（已安装）' : '（未安装）')))),
+            slotBackendDlg.backend && !slotBackendCandidates.some((m) => m.id === slotBackendDlg.backend)
+              ? h('option', { value: slotBackendDlg.backend }, slotBackendDlg.backend + '（当前值）')
+              : null))) : null,
+      })
+
+      return h(React.Fragment, null, switchModal, addModal, argsModal, taskModal, idleModal, renameModal, installModal, hubModal, bootModal, baseWizardModal, slotBackendModal)
+    }
+
+    /* -------------------------------------------------- V4 Primary Views --- */
+    function renderOverviewView(ctx) {
+      const {
+        state, view, c, rt, slots, slotReadyCount, busy, conflict, pending,
+        startBlockReason, stopBlockReason, visibleModes, currentBackend,
+        startSelected, stopRuntime, refresh, requestSwitch, post, setModals,
+        multiSlots, goto, apiBase, copyAddress, confirming, setConfirming,
+        inference,
+      } = ctx
+
+      const unifiedSlots = mergeSlots(slots, c.slots).filter((x) => x && x.enabled !== false)
+      const unifiedReadyCount = unifiedSlots.filter((x) => x && x.ready === true).length
+      const canStop = unifiedSlots.some((x) => x && (x.ready || x.pid)) || view.key === 'running' || view.key === 'warm'
+      const notReady = unifiedSlots.filter((x) => x && x.ready !== true && x.enabled !== false)
+      const hasActivity = !!pending || !state || view.key === 'starting' || view.key === 'switching' || view.key === 'stopping'
+      const liveNow = view.live || view.key === 'starting' || view.key === 'switching' || view.key === 'stopping'
+
+      const displayReadyCount = Math.max(slotReadyCount, unifiedReadyCount)
+      const runtimePaused = c && c.runtimeEnabled === false
+      const heroTitle = !state ? '正在读取本地推理状态'
+        : runtimePaused ? '按需推理已暂停'
+          : view.key === 'running' ? (displayReadyCount > 0 ? ('已有 ' + displayReadyCount + ' 个模型运行中') : '推理服务已就绪')
+            : view.key === 'warm' ? '推理引擎待命中'
+              : view.key === 'starting' ? '正在加载本地模型'
+                : view.key === 'switching' ? '正在切换运行框架'
+                  : view.key === 'stopping' ? '正在停止推理服务'
+                    : view.key === 'error' ? '最近一次推理请求异常'
+                      : '按需待命中'
+
+      const heroDesc = !state ? '首次打开正在枚举本机硬件与模型，几秒后自动就绪。'
+        : runtimePaused ? '已关闭自动拉起，点击右侧「恢复按需服务」后将随请求自动加载模型。'
+          : view.key === 'running' ? '所有就绪模型正通过统一 OpenAI 兼容端点分流，空闲后将按 CD 自动卸载释放显存。'
+            : view.key === 'warm' ? '收到请求即自动加载权重，无调用时自动回收显存。'
+              : view.key === 'starting' ? '首次加载大模型通常需要 30–90 秒，请稍候。'
+                : view.key === 'error' ? '可前往「诊断」查看服务端返回原因与最近日志。'
+                  : (slots.length ? '无需手动启动，发起调用时自动加载模型，空闲后自动卸载释放显存。' : '点击下方「添加模型」挂载你的第一个本地模型。')
+
+      // 把 runtime slots 与 /slots 的别名、能力、空闲 CD 合为统一模型卡数据
+      const metaById = new Map((multiSlots || []).map((ms) => [ms.id, ms]))
+      const roleColorName = (r) => ({ chat: '工具对话', vision: '多模态识别', translate: '文本翻译', memory: '向量检索', organize: '文本整理' }[r] || r || '通用模型')
+      const slotCardState = (x) => {
+        if (!x) return 'idle'
+        if (x.ready) return 'ok'
+        if (x.starting || slotLoadState(x) === 'loading' || (Number(x.busy) || 0) > 0) return 'warn'
+        if (x.lastError) return 'err'
+        return 'idle'
+      }
+
+      const diagnoseSlotError = (lastError) => {
+        if (!lastError || !lastError.message) return null
+        const msg = String(lastError.message || '')
+        const status = Number(lastError.status) || 0
+        if (status === 507 || /out of memory|\boom\b|cuda.*alloc|hip.*alloc|vulkan.*memory|显存不足/i.test(msg)) {
+          return { kind: 'oom', text: '显存不足：建议减小上下文长度或增加 CPU 卸载', action: 'args', actionLabel: '调整参数' }
+        }
+        if (/\bdll\b|cublas|cudart|rocblas|vulkan-1|not found|找不到/i.test(msg)) {
+          return { kind: 'deps', text: '运行环境缺少依赖或驱动组件', action: 'models', actionLabel: '检查引擎' }
+        }
+        return { kind: 'other', text: msg.slice(0, 100), action: 'diag', actionLabel: '查看诊断' }
+      }
+
+      const renderWorkbenchCard = (item, idx) => h('article', {
+        key: item.key,
+        className: 'hc-model-card' + (item.isBusy ? ' is-busy' : '') + (item.pinned ? ' is-pinned' : ''),
+        style: { animationDelay: (Math.min(idx, 8) * 0.04) + 's' },
+        'data-role': item.role,
+        'data-state': item.state,
+        'data-busy': item.isBusy ? '1' : undefined,
+        'data-testid': item.testid,
+      },
+      h('div', { className: 'hc-mc-head' },
+        h('div', { className: 'hc-mc-badges' },
+          h(StatusDot, { tone: item.state, live: item.state === 'ok' || item.isBusy }),
+          h('span', { className: 'hc-role-badge', 'data-testid': item.roleTestId || undefined }, item.roleLabel),
+          h('span', { className: 'hc-alias-chip', title: 'API 调用名：' + item.alias }, item.alias),
+          item.runningEq ? h('span', { className: 'hc-eq', 'aria-label': '推理中' }, h('i'), h('i'), h('i')) : null),
+        h('div', { className: 'hc-mc-head-right' },
+          h('span', { className: 'hc-mc-state-pill is-' + item.stateTone }, item.stateText),
+          h('button', {
+            type: 'button', className: 'hc-pin-btn', 'aria-pressed': item.pinned,
+            'data-testid': item.pinTestId || undefined,
+            title: item.pinned ? '已设为常驻（空闲时不回收）' : '点击设为常驻（空闲时不回收）',
+            disabled: busy || conflict,
+            onClick: item.onPin,
+          }, h(Icon, { name: 'pin', size: 11 }), item.pinned ? '常驻 ON' : '常驻 OFF'))),
+      h('div', { className: 'hc-mc-title-block' },
+        h('div', { className: 'hc-mc-name', title: item.title }, item.name),
+        h('div', { className: 'hc-mc-spec-bar' },
+          h('span', { className: 'hc-mc-spec-item is-strong', 'data-testid': item.frameTestId || undefined }, item.frameShort),
+          item.specTag ? h('span', { className: 'hc-mc-spec-item' }, item.specTag) : null,
+          item.deviceTag ? h('span', { className: 'hc-mc-spec-item' + (item.deviceTag.tone === 'warn' ? ' is-warn' : '') }, item.deviceTag.text) : null,
+          (item.extraTags || []).map((t, ti) => h('span', { key: ti, className: 'hc-mc-spec-item' }, t.text)))),
+      item.tasks.length
+        ? h('div', { className: 'hc-mc-tasks' },
+          item.tasks.slice(0, 4).map((t) => h('span', { key: t, className: 'hc-cap-chip' }, item.taskLabel(t))),
+          item.tasks.length > 4 ? h('span', { className: 'hc-cap-chip is-more' }, '+' + (item.tasks.length - 4)) : null)
+        : null,
+      (() => {
+        if (item.state === 'ok' || !item.lastError) return null
+        const diag = diagnoseSlotError(item.lastError)
+        if (!diag) return null
+        return h('div', {
+          'data-testid': 'dnp-slot-error',
+          className: 'hc-mc-err',
+        },
+        h('span', { className: 'hc-mc-err-text' }, diag.text),
+        h(Btn, {
+          label: diag.actionLabel, kind: 'ghost', small: true,
+          onClick: () => {
+            if (diag.action === 'args') item.onArgs()
+            else if (diag.action === 'models' && ctx.goto) ctx.goto('models')
+            else if (ctx.goto) ctx.goto('diag')
+          },
+        }))
+      })(),
+      h('div', { className: 'hc-mc-foot' },
+        h('div', { className: 'hc-mc-actions' },
+          h(Btn, { label: '参数', kind: 'ghost', small: true, icon: 'sliders', disabled: busy || conflict, onClick: item.onArgs }),
+          h(Btn, { label: item.idleMin ? ('CD ' + item.idleMin + 'm') : '无 CD', kind: 'ghost', small: true, icon: 'clock', disabled: busy || conflict, onClick: item.onIdle }),
+          h(Btn, { label: '框架', kind: 'ghost', small: true, icon: 'cpu', 'data-testid': item.backendTestId, disabled: busy || conflict, onClick: item.onBackend }),
+          h(Btn, { label: '能力', kind: 'ghost', small: true, icon: 'spark', 'data-testid': item.roleEditTestId || undefined, disabled: busy || conflict, onClick: item.onTasks }),
+          h(Btn, { label: '改名', kind: 'ghost', small: true, icon: 'edit', disabled: busy || conflict, onClick: item.onRename })),
+        h('div', { className: 'hc-mc-life' },
+          h(Btn, { label: '释放', kind: 'ghost', small: true, icon: 'stop', title: item.evictTitle, disabled: item.evictDisabled, onClick: item.onEvict }),
+          confirming === item.removeKey
+            ? h(React.Fragment, null,
+              h(Btn, { label: '确认', kind: 'danger', small: true, disabled: busy, onClick: () => { setConfirming(''); item.onRemove() } }),
+              h(Btn, { label: '取消', kind: 'ghost', small: true, onClick: () => setConfirming('') }))
+            : h(Btn, { icon: 'trash', iconOnly: true, kind: 'ghost', small: true, title: item.removeTitle, disabled: busy || conflict, onClick: () => setConfirming(item.removeKey) }))))
+
+      const physGpus = extractPhysGpus(ctx.health, ctx.backends)
+      const schedGpus = (state && state.scheduler && Array.isArray(state.scheduler.gpus)) ? state.scheduler.gpus : []
+      const allGpus = physGpus.length ? physGpus : schedGpus
+      const deviceTagFor = (opts) => resolveModelDeviceTag({
+        ...opts,
+        preferredGpu: c && c.preferredGpu,
+        computeBase: c && c.computeBase,
+        gpus: allGpus,
+        physGpus,
+        backends: ctx.backends,
+      })
+
+      const workbenchItems = unifiedSlots.map((x) => {
+        const cfgSlot = (c.slots || []).find((sl) => sl && sl.id === x.id) || {}
+        const ms = metaById.get(x.id) || {}
+        const role = String(x.role || cfgSlot.role || ms.role || 'chat')
+        const alias = String(ms.callAs || ms.alias || cfgSlot.alias || role || x.id)
+        const name = (String(x.backend || '').startsWith('strata') && x.name) ? String(x.name) : (modelLeaf(x.model) || modelLeaf(cfgSlot.model) || x.id)
+        const pinned = x.keepLoaded !== undefined ? x.keepLoaded === true : !!cfgSlot.keepLoaded
+        const isBusyNow = !!(x.starting || slotLoadState(x) === 'loading' || (Number(x.busy) || 0) > 0)
+        const st = slotCardState(x)
+        const frameShort = ((modeOf(x.backend) || {}).short || String(x.backend || '—'))
+        const tasks = Array.isArray(ms.tasks) ? ms.tasks : (Array.isArray(cfgSlot.tasks) ? cfgSlot.tasks : [])
+        const idleMin = cfgSlot.idleSec != null ? Math.round((Number(cfgSlot.idleSec) || 0) / 60) : (ms.idleSec != null ? Math.round((Number(ms.idleSec) || 0) / 60) : 5)
+        const ctxK = ms.contextWindow ? Math.round(ms.contextWindow / 1024) + 'K' : (cfgSlot.contextWindow ? Math.round(cfgSlot.contextWindow / 1024) + 'K' : '')
+
+        return {
+          key: x.id,
+          testid: 'dnp-slot-' + x.id,
+          roleTestId: 'dnp-slot-role-' + x.id,
+          pinTestId: 'dnp-slot-pin-' + x.id,
+          frameTestId: 'dnp-slot-frame-' + x.id,
+          backendTestId: 'dnp-slot-backend-' + x.id,
+          roleEditTestId: 'dnp-role-edit-' + x.id,
+          role,
+          roleLabel: roleColorName(role),
+          alias,
+          name,
+          title: String(x.model || name),
+          state: st,
+          stateTone: st === 'ok' ? 'ok' : (isBusyNow ? 'info' : 'neutral'),
+          stateText: slotStateText(x),
+          isBusy: isBusyNow,
+          runningEq: (Number(x.busy) || 0) > 0,
+          pinned,
+          frameShort,
+          deviceTag: deviceTagFor({
+            runtimeDevice: x.device,
+            cpuOnly: !!(x.cpuOnly || cfgSlot.cpuOnly),
+            backend: x.backend || cfgSlot.backend || currentBackend,
+            devicePref: cfgSlot.device,
+          }),
+          specTag: ctxK ? (ctxK + ' 上下文') : '',
+          extraTags: x.via === 'router' ? [{ tone: 'neutral', text: '共享' }] : [],
+          tasks,
+          taskLabel: taskLabelShort,
+          idleMin,
+          lastError: x.lastError || null,
+          onPin: () => post('slot/keep', { id: x.id, on: !pinned }, '常驻 ' + x.id, () => refresh()),
+          onArgs: () => setModals((m) => ({
+            ...m,
+            args: {
+              id: x.id, name, backend: x.backend || currentBackend, mode: 'gui',
+              disableMmproj: !!cfgSlot.disableMmproj,
+              disableMtp: !!cfgSlot.disableMtp,
+              mmproj: String(cfgSlot.mmproj || ''),
+              mtp: String(cfgSlot.mtp || ''),
+              availableMmproj: String(cfgSlot.availableMmproj || cfgSlot.mmproj || ''),
+              availableMtp: String(cfgSlot.availableMtp || cfgSlot.mtp || ''),
+              modelLimits: cfgSlot.modelLimits && typeof cfgSlot.modelLimits === 'object' ? { ...cfgSlot.modelLimits } : null,
+              mtpParamsOpen: !!(cfgSlot.availableMtp || cfgSlot.mtp) && !cfgSlot.disableMtp,
+              params: { ...(cfgSlot.preset || {}) },
+              raw: Array.isArray(cfgSlot.extraArgs)
+                ? cfgSlot.extraArgs.map((a) => {
+                  const s = String(a)
+                  return /\s/.test(s) ? '"' + s.replace(/"/g, '\\"') + '"' : s
+                }).join(' ')
+                : '',
+            },
+          })),
+          onIdle: () => setModals((m) => ({ ...m, idle: { id: x.id, name, minutes: idleMin } })),
+          onBackend: () => setModals((m) => ({
+            ...m,
+            slotBackend: {
+              id: x.id,
+              name,
+              model: String(x.model || cfgSlot.model || ''),
+              backend: String(cfgSlot.backend || x.backend || currentBackend || 'llamacpp-vulkan'),
+            },
+          })),
+          onTasks: () => setModals((m) => ({ ...m, tasks: { id: x.id, name, tasks: tasks.slice() } })),
+          onRename: () => setModals((m) => ({ ...m, rename: { id: x.id, alias } })),
+          evictDisabled: busy || conflict || (st !== 'ok' && !isBusyNow),
+          evictTitle: '卸载此模型并释放显存',
+          onEvict: () => post('slot/evict', { id: x.id, confirm: true }, '释放 ' + x.id, () => { refresh(true); ctx.refreshMultiSlots() }),
+          removeKey: 'rm:' + x.id,
+          removeTitle: '移除模型槽位',
+          onRemove: () => post('slot/remove', { id: x.id }, '移除模型', () => { refresh(); ctx.refreshMultiSlots() }),
+        }
+      })
+
+      if (ctx.tts && ctx.tts.enabled && ctx.tts.activeModel) {
+        const ttsCfg = c.tts || {}
+        const ttsAlias = String(ttsCfg.alias || 'tts').trim() || 'tts'
+        const ttsPinned = !!ttsCfg.keepLoaded
+        const ttsIdleMin = ttsCfg.idleSec != null ? Math.round((Number(ttsCfg.idleSec) || 0) / 60) : 5
+        const ttsTasks = Array.isArray(ttsCfg.tasks) && ttsCfg.tasks.length ? ttsCfg.tasks : ['tts', 'voice-clone']
+        const ttsTaskLabel = (t) => ({ tts: '语音合成', 'voice-clone': '原声克隆', 'cross-lingual': '跨语种配音', streaming: '实时流式' }[t] || t)
+        const ttsState = ctx.tts.state === 'ready' ? 'ok' : (ctx.tts.state === 'standby' ? 'idle' : 'warn')
+        const ttsName = ctx.tts.activeModel.name || ctx.tts.activeModel.id
+        const ttsSrK = ttsCfg.sampleRate ? Math.round(Number(ttsCfg.sampleRate) / 1000) + 'K' : '24K'
+        workbenchItems.push({
+          key: 'tts-workbench-card',
+          testid: 'dnp-tts-workbench-card',
+          backendTestId: 'dnp-slot-backend-tts',
+          role: 'tts',
+          roleLabel: '语音克隆',
+          alias: ttsAlias,
+          name: ttsName,
+          title: ttsName,
+          state: ttsState,
+          stateTone: ttsState === 'ok' ? 'ok' : (ttsState === 'warn' ? 'warn' : 'neutral'),
+          stateText: ctx.tts.state === 'ready' ? '运行中' : (ctx.tts.state === 'standby' ? '未加载' : '待安装'),
+          isBusy: false,
+          runningEq: false,
+          pinned: ttsPinned,
+          frameShort: 'ONNX TTS',
+          deviceTag: deviceTagFor({
+            resolvedLabel: ctx.tts.resolvedDevice && ctx.tts.resolvedDevice.label,
+            cpuOnly: String(ttsCfg.provider || '').toLowerCase() === 'cpu',
+            backend: ttsCfg.provider || currentBackend,
+            devicePref: ttsCfg.deviceId != null ? String(ttsCfg.deviceId) : '',
+          }),
+          specTag: ttsSrK + 'Hz',
+          extraTags: [],
+          tasks: ttsTasks,
+          taskLabel: ttsTaskLabel,
+          idleMin: ttsIdleMin,
+          onPin: () => post('config', { patch: { tts: { ...ttsCfg, keepLoaded: !ttsPinned } } }, '常驻 ' + ttsAlias, () => refresh(true)),
+          onArgs: () => setModals((m) => ({
+            ...m,
+            args: {
+              id: 'tts', isTts: true, name: ttsName, backend: 'onnx-tts',
+              ttsParams: {
+                speed: ttsCfg.speed != null ? String(ttsCfg.speed) : '1.0',
+                sampleRate: ttsCfg.sampleRate != null ? String(ttsCfg.sampleRate) : '24000',
+                provider: String(ttsCfg.provider || 'auto'),
+                deviceId: String(ttsCfg.deviceId == null ? '' : ttsCfg.deviceId),
+              },
+            },
+          })),
+          onIdle: () => setModals((m) => ({ ...m, idle: { id: 'tts', isTts: true, name: ttsName, minutes: ttsIdleMin } })),
+          onBackend: () => setModals((m) => ({
+            ...m,
+            slotBackend: {
+              id: 'tts',
+              isTts: true,
+              name: ttsName,
+              model: String(ttsCfg.model || ''),
+              backend: String(ttsCfg.provider || 'auto'),
+            },
+          })),
+          onTasks: () => setModals((m) => ({ ...m, tasks: { id: 'tts', isTts: true, name: ttsName, tasks: ttsTasks.slice() } })),
+          onRename: () => setModals((m) => ({ ...m, rename: { id: 'tts', isTts: true, alias: ttsAlias } })),
+          evictDisabled: busy || !ctx.tts.running,
+          evictTitle: '卸载 TTS 模型并释放显存',
+          onEvict: () => post('tts/stop', {}, '释放语音模型', () => refresh(true)),
+          removeKey: 'rm:tts',
+          removeTitle: '从工作台移除',
+          onRemove: () => post('config', { patch: { tts: { ...ttsCfg, enabled: false } } }, '移除语音模型', () => refresh(true)),
+        })
+      }
+
+      return h('div', { className: 'hc-view', 'data-screen': 'home' },
+        // 1. 顶部融合指挥舱：按需状态 + 推理管线 + 实时遥测一体面板
+        h('section', { className: 'hc-launchpad hc-command-deck' + (liveNow ? ' is-live' : '') + (runtimePaused ? ' is-paused' : ''), 'data-testid': 'dnp-start-card', 'aria-label': '推理服务状态与实时遥测', 'aria-busy': hasActivity ? 'true' : undefined },
+          hasActivity ? h('div', { className: 'hc-activity', role: 'progressbar', 'aria-label': heroTitle }, h('i', null)) : h('div', { className: 'hc-aurora', 'aria-hidden': 'true' }),
+          h('div', { className: 'hc-ambient', 'aria-hidden': 'true' }),
+          h('div', { className: 'hc-deck-head' },
+            h('div', { className: 'hc-deck-head-left' },
+              h('div', { className: 'hc-launch-top' },
+                h(Pill, { tone: runtimePaused ? 'warn' : (view.tone || 'idle'), dot: true, 'data-testid': 'dnp-status-pill' },
+                  h('span', { 'data-testid': 'dnp-status-text', role: 'status', 'aria-live': 'polite' }, runtimePaused ? '按需已暂停' : view.text)),
+                h(StageRail, { stage: view.stage })),
+              h('div', { className: 'hc-launch-main' },
+                h('h2', { className: 'hc-launch-title' }, heroTitle),
+                h('p', { className: 'hc-launch-desc' }, heroDesc))),
+            h('div', { className: 'hc-launch-actions hc-deck-actions' },
+              runtimePaused
+                ? h(Btn, {
+                  label: pending === '恢复按需服务' ? '恢复中…' : '恢复按需服务',
+                  kind: 'primary', icon: 'play', loading: pending === '恢复按需服务',
+                  'data-testid': 'dnp-resume-btn',
+                  disabled: busy || conflict,
+                  onClick: () => post('runtime/start', {}, '恢复按需服务', () => { refresh(true); ctx.refreshMultiSlots() }),
+                })
+                : null,
+              canStop
+                ? h(Btn, {
+                  label: pending === '停止推理' ? '停止中…' : '停止服务',
+                  kind: 'secondary', icon: 'stop',
+                  'data-testid': 'dnp-stop-btn',
+                  disabled: !!stopBlockReason || busy || conflict, onClick: stopRuntime,
+                })
+                : null,
+              slotReadyCount > 0 && !busy
+                ? (confirming === 'evict-home'
+                  ? h(React.Fragment, null,
+                    h(Btn, { label: '确认释放显存', kind: 'danger', small: true, 'data-testid': 'dnp-overview-evict-confirm', disabled: busy || conflict, onClick: () => { setConfirming(''); post('slot/evict', {}, '释放显存', () => { refresh(true); ctx.refreshMultiSlots() }) } }),
+                    h(Btn, { label: '取消', kind: 'ghost', small: true, onClick: () => setConfirming('') }))
+                  : h(Btn, { label: '释放显存', kind: 'ghost', icon: 'trash', 'data-testid': 'dnp-overview-evict', disabled: busy || conflict, onClick: () => setConfirming('evict-home') }))
+                : null,
+              h(Btn, { label: '刷新', kind: 'ghost', icon: 'refresh', 'data-testid': 'dnp-refresh-btn', disabled: busy, onClick: () => refresh(true) }),
+              h(Btn, { label: '模型库', kind: 'ghost', icon: 'layers', onClick: () => goto('models') }))),
+          h(ConsoleCard, {
+            embedded: true,
+            view,
+            slots,
+            c,
+            rt,
+            backendId: inference.selected || c.backendPref,
+            scheduler: state && state.scheduler,
+            health: ctx.health,
+            backends: ctx.backends,
+            conflict,
+            goto,
+          })),
+
+        // 2. 统一分层运行池（紧接顶部指挥舱下方，仅展示当前基底兼容设备与内存）
+        renderSchedulerStrip(ctx),
+
+        // 3. 统一交互式模型工作台
+        h('section', { 'aria-label': '模型工作台' },
+          h('div', { className: 'hc-sect-head', style: { marginBottom: 12 } },
+            h('div', { className: 'hc-sect-title-row' },
+              h('h3', { className: 'hc-sect-title' }, '模型工作台'),
+              h(Pill, { tone: unifiedReadyCount ? 'ok' : 'neutral' }, unifiedReadyCount + ' / ' + unifiedSlots.length + ' 已就绪'),
+              h('span', { className: 'hc-sect-sub' }, '统一工作台 · 调用时自动拉起对应框架')),
+            h('div', { className: 'hc-sect-actions' },
+              h(Btn, {
+                label: '添加模型', kind: 'primary', small: true, icon: 'plus',
+                'data-testid': 'dnp-open-add-slot',
+                disabled: busy || conflict,
+                onClick: () => setModals((m) => ({ ...m, addSlot: { role: 'chat', backend: currentBackend, model: '', device: '' } })),
+              }))),
+          (ctx.s && ctx.s.autopilot && ctx.s.autopilot.running)
+            ? h('div', { className: 'hc-card', style: { marginBottom: 12 }, 'data-testid': 'dnp-autopilot-progress' },
+              h('div', { className: 'hc-card-body' },
+                h('div', { style: { display: 'flex', justifyContent: 'space-between', marginBottom: 6, fontSize: 12.5 } },
+                  h('strong', null, ctx.s.autopilot.phaseLabel || '正在后台准备模型…'),
+                  h('span', { className: 'hc-mono' }, (ctx.s.autopilot.percent != null ? ctx.s.autopilot.percent + '%' : '进行中'))),
+                h('div', { className: 'hc-progress' },
+                  h('i', { style: { width: (Number(ctx.s.autopilot.percent) || 15) + '%' } }))))
+            : null,
+          workbenchItems.length
+            ? h('div', { className: 'hc-model-grid', role: 'list' }, workbenchItems.map(renderWorkbenchCard))
+            : h('div', { className: 'hc-empty' },
+              h('div', null, '工作台还没有挂载模型。点击右上「添加模型」或前往模型库下载。'),
+              h(Btn, { label: '添加第一个模型', kind: 'primary', icon: 'plus', disabled: busy || conflict, onClick: () => setModals((m) => ({ ...m, addSlot: { role: 'chat', backend: currentBackend, model: '', device: '' } })) }))))
+    }
+
+    function taskLabelShort(id) {
+      return {
+        chat: '对话', vision: '识图', caption: '图说', vqa: '图问',
+        translate: '翻译', 'image-translate': '图译',
+        transcribe: '转写', asr: '转写', tts: '语音', 'voice-clone': '声纹',
+        embedding: '检索', rerank: '重排', ocr: 'OCR',
+        layout: '版面', 'parse-layout': '版面解析',
+        summarize: '摘要', organize: '整理', extract: '抽取', classify: '分类',
+        code: '代码', reason: '推理',
+      }[id] || id
+    }
+
+    function renderModelsView(ctx) {
+      const {
+        modelPane, setModelPane, busy, conflict, allModels, currentBackend,
+        hubQuery, setHubQuery, hubResults, hubSearching, searchHub, openHubRepo,
+        updates, installRuntime, openInstallPicker, refresh, post, setModals,
+        backends, strataUpdate, confirming, setConfirming,
+      } = ctx
+
+      const hotWords = ['Qwen3', 'DeepSeek', 'Gemma', 'Embedding', 'OCR', 'Translate']
+      const cCfg = (ctx.s && ctx.s.config) || {}
+      const llamaItem = ((updates && updates.items) || []).find((x) => x && x.id === 'llamacpp')
+      const flmItem = ((updates && updates.items) || []).find((x) => x && x.id === 'flm')
+      const strataUp = (updates && updates.strata) || null
+      const su = strataUpdateDisplay(strataUpdate)
+      const sdUp = (updates && updates.sd) || null
+      const ttsUp = (updates && updates.tts) || null
+      const sdInfo = (ctx.s && ctx.s.sd) || null
+      const sdJob = (ctx.s && ctx.s.sdUpdate) || null
+      const sdRunning = !!(sdJob && sdJob.state === 'running')
+      const ttsInst = (ctx.tts && ctx.tts.install) || { state: 'idle' }
+      const ttsReady = !!(ctx.tts && ctx.tts.runtime && ctx.tts.runtime.available)
+      const ttsRunning = ttsInst.state === 'running'
+      const ogaJob = (ctx.s && ctx.s.ogaSetup) || null
+      const ogaRunning = !!(ogaJob && (ogaJob.status === 'running' || ogaJob.running || ogaJob.state === 'running'))
+      const ogaFailed = !!(ogaJob && (ogaJob.status === 'failed' || ogaJob.state === 'error' || ogaJob.error))
+      const ogaInf = (ctx.s && ctx.s.inference) || {}
+      const ogaOpt = Array.isArray(ogaInf.options) ? ogaInf.options.find((o) => o && o.id === 'amd-hybrid') : null
+      const ogaMeta = ogaInf.oga || null
+      const ogaReady = !!(
+        (ogaOpt && (ogaOpt.installed || ogaOpt.available || ogaOpt.ready))
+        || (ogaMeta && (ogaMeta.installed || ogaMeta.available || ogaMeta.ready))
+        || (ctx.s && ctx.s.hybrid && ctx.s.hybrid.available)
+        || ((backends && backends.list) || []).some((b) => b && b.id === 'amd-hybrid' && b.installed)
+      )
+      const flmInstalled = ((backends && backends.list) || []).some((b) => b && b.id === 'flm' && b.installed)
+      const llamaInstalled = ((backends && backends.list) || []).some((b) => b && String(b.id || '').startsWith('llamacpp-') && b.installed)
+      const strataInstalled = !!(backends && backends.strata && backends.strata.available)
+      const sdInstalled = !!(sdInfo && sdInfo.available)
+      const ttsModelCount = (ctx.tts && Array.isArray(ctx.tts.models)) ? ctx.tts.models.length : 0
+
+      const upProg = (updates && updates.progress && typeof updates.progress === 'object') ? updates.progress : null
+      const llamaUpProg = (upProg && upProg.id === 'llamacpp') ? upProg : null
+      const flmUpProg = (upProg && upProg.id === 'flm') ? upProg : null
+      const llamaUpRunning = !!(llamaUpProg && llamaUpProg.state === 'running')
+      const flmUpRunning = !!(flmUpProg && flmUpProg.state === 'running')
+      const dlJob = (backends && backends.download && backends.download.runtime) ? backends.download : null
+      const llamaDlJob = (dlJob && String(dlJob.runtime || '').startsWith('llamacpp-')) ? dlJob : null
+      const flmDlJob = (dlJob && dlJob.runtime === 'flm') ? dlJob : null
+      const llamaRunning = !!(llamaDlJob && llamaDlJob.state === 'running') || llamaUpRunning
+      const flmRunning = !!(flmDlJob && flmDlJob.state === 'running') || flmUpRunning
+      const fmtTransferRate = (bps) => {
+        const n = Number(bps) || 0
+        if (n <= 0) return ''
+        if (n >= 1048576) return (n / 1048576).toFixed(1) + ' MB/s'
+        if (n >= 1024) return (n / 1024).toFixed(0) + ' KB/s'
+        return Math.round(n) + ' B/s'
+      }
+      const fmtTransferEta = (got, total, speed) => {
+        const g = Number(got) || 0
+        const t = Number(total) || 0
+        const sp = Number(speed) || 0
+        if (sp <= 0 || t <= g) return ''
+        const sec = Math.ceil((t - g) / sp)
+        if (sec >= 3600) return '剩余约 ' + Math.floor(sec / 3600) + ' 小时 ' + Math.floor((sec % 3600) / 60) + ' 分'
+        if (sec >= 60) return '剩余约 ' + Math.floor(sec / 60) + ' 分 ' + (sec % 60) + ' 秒'
+        return '剩余约 ' + sec + ' 秒'
+      }
+      const renderRuntimeProgress = (info, testId) => {
+        if (!info) return null
+        const pct = typeof info.percent === 'number' && Number.isFinite(info.percent)
+          ? Math.max(0, Math.min(100, Math.round(info.percent)))
+          : null
+        const got = Number(info.got) || 0
+        const total = Number(info.total) || 0
+        const speed = Number(info.speed) || 0
+        const rateTxt = fmtTransferRate(speed)
+        const sizeTxt = got > 0
+          ? (hubSizeText(got) + (total > 0 ? (' / ' + hubSizeText(total)) : ''))
+          : ''
+        const etaTxt = fmtTransferEta(got, total, speed)
+        const metaParts = []
+        if (rateTxt) metaParts.push(rateTxt)
+        if (sizeTxt) metaParts.push(sizeTxt)
+        if (etaTxt) metaParts.push(etaTxt)
+        if (pct != null) metaParts.push(pct + '%')
+        const stageText = String(info.phaseLabel || info.runningLabel || '正在处理…')
+          .replace(/[（:]\s*\d+%\s*）?\s*$/, '')
+          .replace(/：\s*\d+%\s*$/, '')
+          .trim() || '正在处理…'
+        const lineText = String(info.line || '').trim()
+        const isDupDlLine = /^downloading\s+(?:the\s+)?(?:engine|Control)\b.*\d+%/i.test(lineText)
+        const showLine = lineText && !isDupDlLine && !stageText.includes(lineText) && lineText !== sizeTxt
+        const noByteHint = (got <= 0 && total <= 0 && pct != null && /^下载/.test(stageText))
+          ? '该引擎仅上报百分比（未返回大小/速度）'
+          : ''
+        return h('div', { style: { marginTop: 8, width: '100%' } },
+          h('div', { style: { display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: 8, flexWrap: 'wrap' } },
+            h('span', { className: 'hc-form-hint', style: { margin: 0 } }, stageText),
+            metaParts.length
+              ? h('span', {
+                className: 'hc-form-hint is-mono',
+                style: { margin: 0, fontVariantNumeric: 'tabular-nums', whiteSpace: 'nowrap' },
+              }, metaParts.join(' · '))
+              : null),
+          h('div', {
+            className: 'hc-progress' + (pct == null ? ' is-indet' : ''),
+            style: { marginTop: 6, width: '100%' },
+            'data-testid': testId || undefined,
+          }, h('i', { style: pct != null ? { width: pct + '%' } : undefined })),
+          (noByteHint || showLine)
+            ? h('div', { className: 'hc-form-hint', style: { marginTop: 4, opacity: 0.78, overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' } }, noByteHint || lineText)
+            : null)
+      }
+
+      const normDlJob = (job, fallbackLabel) => job ? {
+        state: job.state,
+        phaseLabel: job.phaseLabel || fallbackLabel || '',
+        percent: job.percent != null ? job.percent : (job.total > 0 ? Math.min(100, Math.round((Number(job.got) / Number(job.total)) * 100)) : null),
+        got: Number(job.got) || 0,
+        total: Number(job.total) || 0,
+        speed: Number(job.speed) || 0,
+        line: job.line || '',
+        error: job.error || job.reason || '',
+      } : null
+
+      const familyItems = [
+        {
+          id: 'flm', category: 'llm', badge: 'NPU', name: 'FastFlowLM', desc: 'AMD Ryzen AI NPU 专属低功耗推理引擎',
+          installed: flmInstalled,
+          job: normDlJob(flmDlJob, flmRunning ? '正在下载 FastFlowLM…' : ''),
+          variants: flmInstalled ? [{ key: 'flm', label: 'FastFlowLM', route: 'runtime/remove', body: { id: 'flm' } }] : [],
+          actionLabel: flmRunning ? '安装中…' : (flmInstalled ? '重新安装' : '安装'),
+          actionDisabled: busy || conflict || flmRunning,
+          onAction: () => installRuntime('flm'),
+        },
+        {
+          id: 'llamacpp', category: 'llm', badge: 'LLM', name: 'llama.cpp', desc: '通用 GGUF 推理引擎（Vulkan / ROCm / CUDA）',
+          installed: llamaInstalled,
+          job: normDlJob(llamaDlJob, llamaRunning ? ('正在下载 ' + (llamaDlJob ? llamaDlJob.runtime : 'llama.cpp') + '…') : ''),
+          variants: ((backends && backends.list) || [])
+            .filter((b) => b && String(b.id || '').startsWith('llamacpp-') && b.installed)
+            .map((b) => ({
+              key: b.id,
+              label: b.label || String(b.id).replace(/^llamacpp-/, '').toUpperCase(),
+              route: 'runtime/remove',
+              body: { id: b.id },
+            })),
+          actionLabel: llamaRunning ? '安装中…' : (llamaInstalled ? '安装其他版本' : '安装'),
+          actionDisabled: busy || conflict || llamaRunning,
+          onAction: () => openInstallPicker('llamacpp'),
+        },
+        {
+          id: 'strata', category: 'llm', badge: 'MoE', name: 'Strata', desc: '稀疏 MoE 高速推理引擎（Qwen4 / Flash）',
+          installed: strataInstalled,
+          job: strataUpdate ? {
+            state: strataUpdate.state,
+            phaseLabel: strataUpdate.phaseLabel || su.label || '正在安装 Strata…',
+            percent: su.percent,
+            got: Number(strataUpdate.got) || 0,
+            total: Number(strataUpdate.total) || 0,
+            speed: Number(strataUpdate.speed) || 0,
+            line: strataUpdate.line || '',
+            error: su.error || strataUpdate.error || '',
+          } : null,
+          variants: strataInstalled
+            ? ((Array.isArray(cCfg.strataInstalledBackends) && cCfg.strataInstalledBackends.length)
+              ? cCfg.strataInstalledBackends.map((v) => ({
+                key: v,
+                label: 'Strata ' + String(v).replace(/^strata-/, '').toUpperCase() + (backends && backends.strata && backends.strata.version ? (' · ' + backends.strata.version) : ''),
+                route: 'strata/remove',
+                body: { variant: v },
+              }))
+              : [{
+                key: 'strata',
+                label: 'Strata Terminal' + (backends && backends.strata && backends.strata.version ? (' · ' + backends.strata.version) : ''),
+                route: 'strata/remove',
+                body: { variant: 'strata' },
+              }])
+            : [],
+          actionLabel: su.running ? '安装中…' : (strataInstalled ? '安装其他版本' : '安装'),
+          actionTestId: 'dnp-runtime-install-other-strata',
+          actionDisabled: busy || conflict || su.running,
+          onAction: () => openInstallPicker('strata'),
+        },
+        {
+          id: 'sd-cpp', category: 'media', badge: 'Media', name: 'stable-diffusion.cpp', desc: '本地图像与视频扩散引擎（CUDA / Vulkan / ROCm / CPU）',
+          installed: sdInstalled,
+          job: normDlJob(sdJob, '正在安装 stable-diffusion.cpp…'),
+          variants: ((sdInfo && Array.isArray(sdInfo.installedVariants)) ? sdInfo.installedVariants : []).map((v) => ({
+            key: v.variant,
+            label: String(v.variant).replace(/^sd-cpp-/, '').toUpperCase() + (v.version ? (' · ' + v.version) : ''),
+            route: 'sd/remove',
+            body: { variant: v.variant },
+          })),
+          actionLabel: sdRunning ? '安装中…' : (sdInstalled ? '安装其他版本' : '安装'),
+          actionTestId: 'dnp-runtime-install-other-sd',
+          actionDisabled: busy || conflict || sdRunning,
+          onAction: () => openInstallPicker('sd-cpp'),
+        },
+        {
+          id: 'amd-hybrid', category: 'llm', badge: 'Hybrid', name: 'AMD OGA 混合', desc: 'NPU 预填充 + iGPU 解码混合推理引擎',
+          installed: ogaReady,
+          job: ogaJob && (ogaRunning || ogaFailed) ? (() => {
+            const activeStep = Array.isArray(ogaJob.steps) ? ogaJob.steps.find((st) => st && st.id === ogaJob.current) : null
+            const lastTail = Array.isArray(ogaJob.tail) && ogaJob.tail.length ? String(ogaJob.tail[ogaJob.tail.length - 1] || '') : ''
+            return {
+              state: ogaRunning ? 'running' : 'error',
+              phaseLabel: (activeStep && activeStep.title) || ogaJob.phaseLabel || ogaJob.step || ogaJob.message || '正在部署 AMD OGA 环境…',
+              percent: typeof ogaJob.percent === 'number' ? ogaJob.percent : null,
+              got: Number(ogaJob.got) || 0,
+              total: Number(ogaJob.total) || 0,
+              speed: Number(ogaJob.speed) || 0,
+              line: lastTail || ogaJob.line || ogaJob.log || '',
+              error: ogaJob.error || (ogaFailed ? '部署失败，请检查诊断日志' : ''),
+            }
+          })() : null,
+          variants: ogaReady ? [{ key: 'amd-hybrid', label: 'AMD OGA 环境', route: 'oga/remove', body: {} }] : [],
+          actionLabel: ogaRunning ? '安装中…' : (ogaReady ? '重新安装' : '安装'),
+          actionDisabled: busy || conflict || ogaRunning,
+          onAction: () => post('oga/setup/start', {}, '部署 AMD OGA 环境', () => refresh(true)),
+        },
+        {
+          id: 'tts', category: 'tts', badge: 'TTS', name: 'ONNX TTS', desc: '内置语音合成与原声克隆引擎（DirectML · 已检测 ' + ttsModelCount + ' 个模型包）',
+          installed: ttsReady,
+          job: ttsInst && ttsInst.state !== 'idle' ? { state: ttsInst.state, phaseLabel: ttsInst.phaseLabel || ttsInst.line || '正在安装 ONNX TTS…', percent: ttsInst.percent != null ? ttsInst.percent : null, got: 0, total: 0, speed: 0, error: ttsInst.error || ttsInst.line || '' } : null,
+          variants: ttsReady ? [{ key: 'tts', label: 'DirectML · ONNX', route: 'tts/remove', body: {} }] : [],
+          actionLabel: ttsRunning ? '安装中…' : (ttsReady ? '重新安装' : '安装'),
+          actionDisabled: busy || conflict || ttsRunning,
+          onAction: () => post('tts/install', {}, '安装 ONNX TTS 运行时', () => refresh(true)),
+        },
+      ]
+
+      const hubData = (ctx.s && ctx.s.hub) || {}
+      const hubFrameworksMap = hubData.frameworks || {}
+      const hubJobsMap = hubData.jobs || {}
+      const hubLatestMap = hubData.latest || {}
+      const hubItems = Object.values(hubFrameworksMap).filter(Boolean).map((fw) => {
+        const job = hubJobsMap[fw.id] || null
+        const isJobRunning = !!(job && job.state === 'running')
+        const hasMulti = Array.isArray(fw.variants) && fw.variants.length > 1
+        return {
+          id: fw.id,
+          category: fw.category || 'tools',
+          badge: fw.badge || 'Hub',
+          name: fw.name,
+          desc: fw.desc,
+          installed: !!fw.available,
+          job,
+          variants: (Array.isArray(fw.installedVariants) ? fw.installedVariants : []).map((v) => ({
+            key: v.variant,
+            label: v.label.replace(/^[^·]+·\s*/, '') + (v.version ? (' · ' + v.version) : ''),
+            route: 'hub/remove',
+            body: { id: fw.id, variant: v.variant },
+          })),
+          actionLabel: isJobRunning ? '安装中…' : (fw.available ? (hasMulti ? '安装其他版本' : '重新安装') : '安装'),
+          actionDisabled: busy || conflict || isJobRunning,
+          onAction: () => hasMulti
+            ? openInstallPicker(fw.id)
+            : post('hub/install', { id: fw.id, variant: fw.variants && fw.variants[0] ? fw.variants[0].id : '' }, '安装 ' + fw.name, () => refresh(true)),
+        }
+      })
+      const allFamilyItems = familyItems.concat(hubItems)
+      const runtimeCat = ctx.runtimeCategory || 'all'
+      const setRuntimeCat = ctx.setRuntimeCategory || (() => {})
+      const catTabs = [
+        { id: 'all', label: '全部' },
+        { id: 'llm', label: '大语言模型' },
+        { id: 'media', label: '生图与生视频' },
+        { id: 'tts', label: '语音合成 TTS' },
+        { id: 'asr', label: '语音识别 ASR' },
+        { id: 'tools', label: '媒体工具' },
+      ]
+      const filteredFamilyItems = runtimeCat === 'all'
+        ? allFamilyItems
+        : allFamilyItems.filter((x) => x.category === runtimeCat)
+
+      const hubUpdateRows = Object.values(hubFrameworksMap)
+        .filter((fw) => fw && (fw.available || (hubJobsMap[fw.id] && (hubJobsMap[fw.id].state === 'running' || hubJobsMap[fw.id].state === 'error'))))
+        .map((fw) => {
+          const job = hubJobsMap[fw.id] || null
+          const lat = hubLatestMap[fw.id] || null
+          const jobError = (job && job.state === 'error') ? (job.error || '操作失败') : ''
+          const checkError = (lat && lat.error) || ''
+          return {
+            id: 'hub-' + fw.id,
+            name: fw.name,
+            testid: 'dnp-update-' + fw.id,
+            btnTestId: 'dnp-runtime-update-' + fw.id,
+            installed: !!fw.available,
+            current: fw.available ? ((fw.variant || '') + (fw.version ? (' · ' + fw.version) : '')) : '',
+            latest: (lat && lat.latest) || '',
+            checked: !!(lat && lat.checked),
+            available: !!(lat && lat.available),
+            running: !!(job && job.state === 'running'),
+            progress: normDlJob(job, '正在安装 ' + fw.name + '…'),
+            jobError,
+            error: jobError || (fw.available ? checkError : ''),
+            onUpdate: () => post('hub/update', { id: fw.id, variant: fw.variant || (fw.variants && fw.variants[0] ? fw.variants[0].id : '') }, '更新 ' + fw.name, () => refresh(true)),
+          }
+        })
+
+      const llamaJobErr = (llamaDlJob && llamaDlJob.state === 'error' ? (llamaDlJob.error || '操作失败') : '')
+        || (llamaUpProg && llamaUpProg.state === 'error' ? (llamaUpProg.error || '操作失败') : '')
+      const flmJobErr = (flmDlJob && flmDlJob.state === 'error' ? (flmDlJob.error || '操作失败') : '')
+        || (flmUpProg && flmUpProg.state === 'error' ? (flmUpProg.error || '操作失败') : '')
+      const strataHasInstalled = strataInstalled || !!(strataUp && strataUp.installed)
+      const sdJobErr = (sdJob && sdJob.state === 'error') ? (sdJob.error || sdJob.reason || '操作失败') : ''
+      const ttsJobErr = ttsInst.state === 'error' ? (ttsInst.error || ttsInst.line || '操作失败') : ''
+
+      const updateRows = [
+        {
+          id: 'llamacpp', name: 'llama.cpp', testid: 'dnp-update-llamacpp', btnTestId: 'dnp-update-install-llamacpp',
+          installed: llamaInstalled,
+          current: llamaItem && llamaItem.current,
+          latest: llamaItem && llamaItem.latest,
+          checked: !!(llamaItem && llamaItem.latest),
+          available: !!(llamaItem && llamaItem.available),
+          running: llamaRunning,
+          progress: normDlJob(llamaDlJob && llamaDlJob.state === 'running' ? llamaDlJob : llamaUpProg, '正在更新 llama.cpp…'),
+          progressTestId: 'dnp-runtime-progress-llamacpp',
+          jobError: llamaJobErr,
+          error: llamaJobErr || (llamaInstalled ? ((llamaItem && llamaItem.error) || '') : ''),
+          onUpdate: () => post('update', { id: 'llamacpp' }, '更新 llama.cpp', () => refresh()),
+        },
+        {
+          id: 'strata', name: 'Strata', testid: 'dnp-update-strata', btnTestId: 'dnp-runtime-update-strata',
+          installed: strataHasInstalled,
+          current: (strataUp && strataUp.current) || (backends && backends.strata && backends.strata.version) || '',
+          latest: (strataUp && strataUp.latest) || '',
+          checked: !!(strataUp && strataUp.checked),
+          available: !!(strataUp && strataUp.available),
+          running: su.running,
+          progress: su.running ? {
+            phaseLabel: (strataUpdate && strataUpdate.phaseLabel) || su.label || '正在更新 Strata…',
+            percent: su.percent,
+            got: Number(strataUpdate && strataUpdate.got) || 0,
+            total: Number(strataUpdate && strataUpdate.total) || 0,
+            speed: Number(strataUpdate && strataUpdate.speed) || 0,
+            line: (strataUpdate && strataUpdate.line) || '',
+          } : null,
+          progressTestId: 'dnp-runtime-progress-strata',
+          jobError: su.error || '',
+          error: su.error || (strataHasInstalled ? ((strataUp && strataUp.error) || '') : ''),
+          onUpdate: () => post('strata/update', {}, '更新 Strata', () => refresh()),
+        },
+        {
+          id: 'sd-cpp', name: 'stable-diffusion.cpp', testid: 'dnp-update-sd', btnTestId: 'dnp-runtime-update-sd',
+          installed: sdInstalled,
+          current: sdInfo && sdInfo.available ? ((sdInfo.variant || 'manual') + (sdInfo.version ? (' · ' + sdInfo.version) : '')) : '',
+          latest: (sdUp && sdUp.latest) || '',
+          checked: !!(sdUp && sdUp.checked),
+          available: !!(sdUp && sdUp.available),
+          running: sdRunning,
+          progress: normDlJob(sdJob, '正在更新 stable-diffusion.cpp…'),
+          progressTestId: 'dnp-runtime-progress-sd',
+          jobError: sdJobErr,
+          error: sdJobErr || (sdInstalled ? ((sdUp && sdUp.error) || '') : ''),
+          onUpdate: () => (sdInfo && sdInfo.source === 'managed')
+            ? post('sd/update', { variant: sdInfo.variant }, '更新 stable-diffusion.cpp', () => refresh())
+            : openInstallPicker('sd-cpp'),
+        },
+        {
+          id: 'flm', name: 'FastFlowLM', testid: 'dnp-update-flm', btnTestId: 'dnp-update-install-flm',
+          installed: flmInstalled,
+          current: (flmItem && flmItem.current) || '',
+          latest: (flmItem && flmItem.latest) || '',
+          checked: !!(flmItem && flmItem.latest),
+          available: !!(flmItem && flmItem.available),
+          running: flmRunning,
+          progress: normDlJob(flmDlJob && flmDlJob.state === 'running' ? flmDlJob : flmUpProg, '正在更新 FastFlowLM…'),
+          progressTestId: 'dnp-runtime-progress-flm',
+          jobError: flmJobErr,
+          error: flmJobErr || (flmInstalled ? ((flmItem && flmItem.error) || '') : ''),
+          onUpdate: () => post('update', { id: 'flm' }, '更新 FastFlowLM', () => refresh()),
+        },
+        {
+          id: 'tts', name: 'ONNX TTS', testid: 'dnp-update-tts', btnTestId: 'dnp-runtime-install-tts',
+          installed: ttsReady,
+          current: (ttsUp && ttsUp.current) || (ctx.tts && ctx.tts.runtime && ctx.tts.runtime.version) || (ttsReady ? 'DirectML · ONNX' : ''),
+          latest: (ttsUp && ttsUp.latest) || '',
+          checked: !!(ttsUp && ttsUp.checked),
+          available: !!(ttsUp && ttsUp.available),
+          running: ttsRunning,
+          progress: ttsRunning ? { phaseLabel: ttsInst.phaseLabel || ttsInst.line || '正在更新 ONNX TTS…', percent: ttsInst.percent != null ? ttsInst.percent : null, got: 0, total: 0, speed: 0, line: ttsInst.line || '' } : null,
+          progressTestId: 'dnp-runtime-progress-tts',
+          jobError: ttsJobErr,
+          error: ttsJobErr || (ttsReady ? ((ttsUp && ttsUp.error) || '') : ''),
+          onUpdate: () => post('tts/install', {}, '更新 ONNX TTS', () => refresh(true)),
+        },
+      ]
+
+      const renderUpdateRow = (item) => {
+        const hint = item.running
+          ? ''
+          : (item.error
+            ? ('操作失败：' + item.error)
+            : (item.installed
+              ? ('当前 ' + (item.current || '已安装') + (item.latest ? (' · 最新 ' + item.latest) : ''))
+              : '未安装 · 可在下方引擎卡片安装'))
+        const actionNode = item.running
+          ? h(Btn, { label: '更新中…', kind: 'secondary', small: true, disabled: true, 'data-testid': item.btnTestId })
+          : (!item.installed
+            ? h(Pill, { tone: 'neutral' }, '未安装')
+            : (item.available
+              ? h(Btn, { label: item.latest ? ('更新到 ' + item.latest) : '安装更新', kind: 'primary', small: true, icon: 'download', 'data-testid': item.btnTestId, disabled: busy || conflict, onClick: item.onUpdate })
+              : (item.checked
+                ? h(Pill, { tone: 'ok' }, '已是最新')
+                : h(Pill, { tone: item.error ? 'err' : 'neutral' }, item.error ? '检查失败' : '未检查'))))
+        return h('div', { key: item.id, className: 'dnp-modal-line', 'data-testid': item.testid, style: { flexDirection: 'column', alignItems: 'stretch', gap: 0 } },
+          h('div', { style: { display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: 12, width: '100%' } },
+            h('div', { style: { flex: 1, minWidth: 0 } },
+              h('strong', null, item.name),
+              hint ? h('div', { className: 'hc-form-hint', style: item.error ? { color: 'var(--hc-err)' } : undefined }, hint) : null),
+            h('div', { style: { flexShrink: 0 } }, actionNode)),
+          item.running ? renderRuntimeProgress(item.progress, item.progressTestId) : null)
+      }
+
+      const visibleUpdateRows = updateRows.concat(hubUpdateRows).filter((item) => item && (item.installed || item.running || !!item.jobError))
+
+      const activeModelDl = (ctx.s && ctx.s.download && !ctx.s.download.runtime)
+        ? ctx.s.download
+        : ((backends && backends.download && !backends.download.runtime) ? backends.download : null)
+      const hubTypeFilters = [
+        { id: 'all', label: '全部类型' },
+        { id: 'gguf', label: 'GGUF' },
+        { id: 'strata', label: 'Strata' },
+        { id: 'onnx', label: 'ONNX' },
+        { id: 'diffusion', label: '生图 / 生视频' },
+        { id: 'audio', label: '语音 TTS / ASR' },
+      ]
+      const curHubFilter = ctx.hubFilter || 'all'
+      const setHubFilter = ctx.setHubFilter || (() => {})
+      return h('div', { className: 'hc-view', 'data-screen': 'models' },
+        h('div', { className: 'hc-subtabs', role: 'group', 'aria-label': '模型与引擎视图' },
+          h('button', { type: 'button', className: 'hc-subtab', 'aria-pressed': modelPane !== 'runtimes', 'data-testid': 'dnp-models-pane-library', onClick: () => setModelPane('library') },
+            h(Icon, { name: 'search', size: 13 }), '模型库与下载'),
+          h('button', { type: 'button', className: 'hc-subtab', 'aria-pressed': modelPane === 'runtimes', 'data-testid': 'dnp-models-pane-runtimes', onClick: () => setModelPane('runtimes') },
+            h(Icon, { name: 'cpu', size: 13 }), '推理引擎与更新')),
+
+        modelPane === 'runtimes'
+          ? h(React.Fragment, null,
+            // 统一运行时更新中心（只展示已安装或正在安装/失败的框架，卸载后不再残留）
+            h('section', { className: 'hc-card', 'data-testid': 'dnp-updates-card' },
+              h('div', { className: 'hc-card-head' },
+                h('div', { className: 'hc-card-title' }, h(Icon, { name: 'refresh', size: 15 }), '运行时更新中心'),
+                h('div', { className: 'hc-card-side' },
+                  h(Btn, { label: '检查更新', kind: 'secondary', small: true, icon: 'refresh', disabled: busy || conflict, onClick: () => post('updates/check', {}, '检查更新', () => refresh()) }))),
+              h('div', { className: 'hc-card-body' },
+                visibleUpdateRows.length
+                  ? visibleUpdateRows.map(renderUpdateRow)
+                  : h('div', { className: 'hc-form-hint' }, '暂无已安装的推理引擎，可在下方引擎卡片按需安装，或在添加模型时自动安装。'))),
+            // 模态分类筛选栏（LLM / 生图与生视频 / TTS / ASR / 媒体工具）
+            h('div', { className: 'hc-chip-row', role: 'group', 'aria-label': '框架分类筛选', 'data-testid': 'dnp-runtime-categories' },
+              catTabs.map((ct) => {
+                const count = ct.id === 'all' ? allFamilyItems.length : allFamilyItems.filter((x) => x.category === ct.id).length
+                const active = runtimeCat === ct.id
+                return h('button', {
+                  key: ct.id, type: 'button',
+                  className: 'hc-quick-chip' + (active ? ' is-active' : ''),
+                  'aria-pressed': active,
+                  onClick: () => setRuntimeCat(ct.id),
+                }, ct.label + ' (' + count + ')')
+              })),
+            // 统一 AI 模型运行框架卡片网格
+            h('div', { className: 'hc-list-grid' },
+              filteredFamilyItems.map((fam) => h('div', { key: fam.id, className: 'hc-item-card', 'data-testid': 'dnp-runtime-' + fam.id },
+                h('div', { style: { display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: 8 } },
+                  h('span', { className: 'hc-item-title' }, fam.name),
+                  h('div', { style: { display: 'flex', alignItems: 'center', gap: 6 } },
+                    fam.badge ? h(Pill, { tone: 'neutral' }, fam.badge) : null,
+                    h(Pill, { tone: fam.installed ? 'ok' : 'neutral' }, fam.installed ? '已安装' : '未安装'))),
+                h('div', { className: 'hc-item-sub' }, fam.desc),
+                fam.job && fam.job.state === 'running'
+                  ? renderRuntimeProgress(fam.job)
+                  : (fam.job && fam.job.state === 'error'
+                    ? h('div', { className: 'hc-form-hint', style: { marginTop: 6, color: 'var(--hc-err)' } }, '操作失败：' + (fam.job.error || '未知错误'))
+                    : null),
+                fam.variants.length > 0
+                  ? h('div', { style: { display: 'flex', flexDirection: 'column', gap: 6, marginTop: 8 } },
+                    fam.variants.map((item) => {
+                      const cKey = 'rm-rt:' + item.key
+                      const isConfirm = confirming === cKey
+                      return h('div', {
+                        key: item.key,
+                        style: { display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: 8 },
+                        'data-testid': 'dnp-runtime-variant-' + item.key,
+                      },
+                      h(Pill, { tone: 'neutral' }, item.label),
+                      isConfirm
+                        ? h('div', { style: { display: 'flex', alignItems: 'center', gap: 4 } },
+                          h(Btn, {
+                            label: '确认卸载', kind: 'danger', small: true,
+                            'data-testid': 'dnp-runtime-remove-confirm-' + item.key,
+                            disabled: busy || conflict,
+                            onClick: () => { setConfirming(''); post(item.route, item.body, '卸载 ' + item.label, () => refresh(true)) },
+                          }),
+                          h(Btn, { label: '取消', kind: 'ghost', small: true, onClick: () => setConfirming('') }))
+                        : h(Btn, {
+                          label: '卸载', kind: 'ghost', small: true,
+                          'data-testid': 'dnp-runtime-remove-' + item.key,
+                          disabled: busy || conflict,
+                          onClick: () => setConfirming(cKey),
+                        }))
+                    }))
+                  : null,
+                h('div', { className: 'hc-item-foot' },
+                  h(Btn, {
+                    label: fam.actionLabel,
+                    kind: fam.installed ? 'secondary' : 'primary', small: true, icon: 'download',
+                    'data-testid': fam.actionTestId || undefined,
+                    disabled: fam.actionDisabled,
+                    onClick: fam.onAction,
+                  }),
+                  h(Btn, { label: '目录', kind: 'ghost', small: true, icon: 'folder', disabled: busy, onClick: () => post('runtime/open-dir', { family: fam.id }, '打开 ' + fam.name + ' 目录') }),
+                  h(Btn, { label: '设备设置', kind: 'ghost', small: true, onClick: () => { ctx.goto('settings'); if (ctx.setSettingsPane) ctx.setSettingsPane('devices') } }))))))
+          : h(React.Fragment, null,
+            // 实时下载进度条（如有正在运行的模型下载任务）
+            activeModelDl && activeModelDl.state === 'error'
+              ? (() => {
+                const dl = activeModelDl
+                const canRetry = !!(dl.repo || dl.filePath || dl.url || (Array.isArray(dl.files) && dl.files.length))
+                const isResumable = !!dl.resumable
+                const savedGot = Number(dl.got) || 0
+                const savedTotal = Number(dl.total) || 0
+                return h('section', { className: 'hc-card', 'data-testid': 'dnp-download-error' },
+                  h('div', { className: 'hc-card-head' },
+                    h('div', { className: 'hc-card-title', style: { color: 'var(--hc-err)' } }, h(Icon, { name: 'alert', size: 15 }), '模型下载中断：' + (dl.file || dl.repo || '')),
+                    h('div', { className: 'hc-card-side' },
+                      canRetry ? h(Btn, {
+                        label: isResumable ? '继续下载' : '重试下载',
+                        kind: 'primary', small: true, icon: 'play', 'data-testid': 'dnp-download-retry',
+                        onClick: () => (ctx.resumeDownload ? ctx.resumeDownload(dl) : post('model/download', {
+                          ...(dl.repo ? { repo: dl.repo } : {}),
+                          ...(dl.url && !dl.repo ? { url: dl.url } : {}),
+                          file: (Array.isArray(dl.files) && dl.files[0]) || dl.filePath || dl.file || '',
+                          ...(Array.isArray(dl.files) && dl.files.length > 1 ? { files: dl.files } : {}),
+                          async: true,
+                        }, isResumable ? '继续下载' : '重试下载', () => refresh(true))),
+                      }) : null,
+                      isResumable ? h(Btn, {
+                        label: '清除残留', kind: 'danger', small: true, 'data-testid': 'dnp-download-clear',
+                        onClick: () => (ctx.cancelDownload ? ctx.cancelDownload(false) : post('model/download/cancel', { pause: false }, '清除未完成文件', () => refresh(true))),
+                      }) : null,
+                      h(Btn, { label: '知道了', kind: 'ghost', small: true, onClick: () => refresh(true) }))),
+                  h('div', { className: 'hc-card-body' },
+                    h('div', { className: 'hc-form-hint', style: { color: 'var(--hc-err)' } }, dl.error || '模型下载失败'),
+                    isResumable && savedGot > 0
+                      ? h('div', { className: 'hc-form-hint', style: { marginTop: 4 } },
+                        '已保留本地进度：' + hubSizeText(savedGot) + (savedTotal > 0 ? (' / ' + hubSizeText(savedTotal)) : '') + '，点击「继续下载」将从断点续传。')
+                      : null))
+              })()
+              : null,
+            activeModelDl && (activeModelDl.state === 'running' || activeModelDl.state === 'paused')
+              ? (() => {
+                const dl = activeModelDl
+                const isPaused = dl.state === 'paused'
+                const total = Number(dl.total) || 0
+                const got = Number(dl.got) || 0
+                const pct = total > 0 ? Math.min(100, Math.round((got / total) * 100)) : null
+                const fileCount = Array.isArray(dl.files) ? dl.files.length : 0
+                const fileIdx = Number(dl.index) || 0
+                const speed = Number(dl.speed) || 0
+                const threads = Number(dl.threads) || 0
+                const etaSec = (!isPaused && speed > 0 && total > got) ? Math.ceil((total - got) / speed) : 0
+                const fmtEta = (sec) => {
+                  if (sec >= 3600) return `剩余约 ${Math.floor(sec / 3600)} 小时 ${Math.floor((sec % 3600) / 60)} 分`
+                  if (sec >= 60) return `剩余约 ${Math.floor(sec / 60)} 分 ${sec % 60} 秒`
+                  return `剩余约 ${sec} 秒`
+                }
+                const speedText = !isPaused && speed > 0 ? (`${hubSizeText(speed)}/s`) : ''
+                const capText = Number(dl.maxSpeedMBps) > 0 ? (`限速 ${dl.maxSpeedMBps} MB/s`) : ''
+                const threadText = !isPaused && threads > 1 ? (`${threads} 线程`) : ''
+                const etaText = etaSec > 0 ? fmtEta(etaSec) : ''
+                const extras = [speedText, capText, threadText, etaText].filter(Boolean).join(' · ')
+                const batchPrefix = fileCount > 1 ? (`第 ${Math.min(fileIdx + 1, fileCount)}/${fileCount} 个文件 · `) : ''
+                return h('section', { className: 'hc-card', 'data-testid': 'dnp-download-progress' },
+                  h('div', { className: 'hc-card-head' },
+                    h('div', { className: 'hc-card-title' },
+                      h(Icon, { name: 'download', size: 15 }),
+                      (isPaused ? '已暂停：' : '正在下载：') + (dl.file || dl.repo || '模型文件')),
+                    h('div', { className: 'hc-card-side' },
+                      isPaused
+                        ? h(Btn, {
+                          label: '继续下载', kind: 'primary', small: true, icon: 'play', 'data-testid': 'dnp-download-resume',
+                          onClick: () => (ctx.resumeDownload ? ctx.resumeDownload(dl) : post('model/download', {
+                            repo: dl.repo || '',
+                            file: (Array.isArray(dl.files) && dl.files[0]) || dl.filePath || dl.file || '',
+                            ...(Array.isArray(dl.files) && dl.files.length > 1 ? { files: dl.files } : {}),
+                            async: true,
+                          }, '继续下载', () => refresh(true))),
+                        })
+                        : h(Btn, {
+                          label: '暂停', kind: 'ghost', small: true, 'data-testid': 'dnp-download-pause',
+                          onClick: () => (ctx.cancelDownload ? ctx.cancelDownload(true) : post('model/download/cancel', { pause: true }, '暂停下载', () => refresh(true))),
+                        }),
+                      h(Btn, {
+                        label: '取消', kind: 'danger', small: true, 'data-testid': 'dnp-download-cancel',
+                        onClick: () => (ctx.cancelDownload ? ctx.cancelDownload(false) : post('model/download/cancel', { pause: false }, '取消下载', () => refresh(true))),
+                      }))),
+                  h('div', { className: 'hc-card-body' },
+                    h('div', { className: 'hc-progress' + (!isPaused && pct == null ? ' is-indet' : '') },
+                      h('i', { style: pct != null ? { width: pct + '%' } : (isPaused ? { width: '0%' } : undefined) })),
+                    h('div', { className: 'hc-form-hint' },
+                      batchPrefix
+                      + hubSizeText(got)
+                      + (total > 0 ? (' / ' + hubSizeText(total) + '（' + pct + '%）') : '（已下载）')
+                      + (extras ? (' · ' + extras) : '')
+                      + (isPaused ? ' · 已暂停，可随时继续' : ''))))
+              })()
+              : null,
+            // 双镜像模型全格式搜索与下载
+            (() => {
+              const cfgMirror = String(ctx.hubMirror || (ctx.c && ctx.c.download && ctx.c.download.mirror) || 'hf-mirror').toLowerCase()
+              const mirrorLabel = cfgMirror === 'modelscope' ? 'ModelScope（魔搭）' : 'hf-mirror'
+              return h('section', { className: 'hc-card' },
+              h('div', { className: 'hc-card-head' },
+                h('div', { className: 'hc-card-title' }, h(Icon, { name: 'download', size: 15 }), '搜索并下载模型', h(Pill, { tone: cfgMirror === 'modelscope' ? 'warn' : 'info' }, mirrorLabel)),
+                h('div', { className: 'hc-card-side' },
+                  h(Btn, { label: '下载设置', kind: 'ghost', small: true, icon: 'sliders', 'data-testid': 'dnp-goto-download-settings', onClick: () => { ctx.goto('settings'); if (ctx.setSettingsPane) ctx.setSettingsPane('download') } }),
+                  h(Btn, { label: '打开目录', kind: 'ghost', small: true, icon: 'folder', disabled: busy, onClick: () => post('mods/open', {}, '打开模型目录') }),
+                  h(Btn, { label: '整理目录', kind: 'ghost', small: true, icon: 'spark', disabled: busy || conflict, onClick: () => post('mods/tidy', {}, '整理模型目录', () => refresh()) }))),
+              h('div', { className: 'hc-card-body' },
+                h('div', { className: 'hc-search-bar' },
+                  h(Icon, { name: 'search', size: 15 }),
+                  h('input', {
+                    value: hubQuery, placeholder: `搜索 ${mirrorLabel} 模型仓库，例如 Qwen4、DeepSeek、IndexTTS、Flux…`,
+                    onChange: (e) => setHubQuery(e.target.value),
+                    onKeyDown: (e) => { if (e.key === 'Enter') searchHub(hubQuery, curHubFilter) },
+                  }),
+                  h(Btn, { label: hubSearching ? '搜索中…' : '搜索', kind: 'primary', small: true, disabled: hubSearching || !String(hubQuery || '').trim(), onClick: () => searchHub(hubQuery, curHubFilter) })),
+                h('div', { className: 'hc-chip-row', role: 'group', 'aria-label': '模型类型筛选' },
+                  hubTypeFilters.map((tf) => {
+                    const active = curHubFilter === tf.id
+                    return h('button', {
+                      key: tf.id,
+                      type: 'button',
+                      'data-testid': 'dnp-hub-filter-' + tf.id,
+                      className: 'hc-quick-chip' + (active ? ' is-active' : ''),
+                      'aria-pressed': active,
+                      onClick: () => {
+                        setHubFilter(tf.id)
+                        if (String(hubQuery || '').trim()) searchHub(hubQuery, tf.id)
+                      },
+                    }, tf.label)
+                  })),
+                !(hubResults && hubResults.length) && !String(hubQuery || '').trim()
+                  ? h('div', { className: 'hc-chip-row', 'data-testid': 'dnp-hub-quick-searches', style: { marginTop: 6, alignItems: 'center' } },
+                    h('span', { className: 'hc-form-hint', style: { margin: 0 } }, '热门：'),
+                    ['Qwen4', 'Qwen3', 'DeepSeek', 'Gemma', 'IndexTTS', 'Flux'].map((kw) =>
+                      h('button', {
+                        key: kw, type: 'button', className: 'hc-quick-chip',
+                        onClick: () => { setHubQuery(kw); searchHub(kw, curHubFilter) },
+                      }, kw)))
+                  : null,
+                (hubResults || []).length
+                  ? h('div', { className: 'hc-list-grid' },
+                    hubResults.map((r) => h('div', { key: r.id, className: 'hc-item-card' },
+                      h('div', { className: 'hc-item-title' }, r.id),
+                      h('div', { className: 'hc-item-sub' }, (r.downloads != null ? ('下载 ' + r.downloads) : '') + (r.likes != null ? (' · 点赞 ' + r.likes) : '')),
+                      h('div', { className: 'hc-item-foot' },
+                        h(Btn, { label: '选择文件下载', kind: 'primary', small: true, icon: 'download', onClick: () => openHubRepo(r.id) })))))
+                  : null))
+            })(),
+            // 本地已下载模型网格
+            h('section', { 'aria-label': '本地模型库' },
+              h('div', { className: 'hc-sect-head', style: { marginBottom: 12 } },
+                h('div', { className: 'hc-sect-title-row' },
+                  h('h3', { className: 'hc-sect-title' }, '本地模型库'),
+                  h(Pill, { tone: 'neutral' }, allModels.length + ' 个模型'),
+                  h(Pill, { tone: 'info' }, '① 下载 → ② 添加设关键值 → ③ 自动装框启动'))),
+              (ctx.s && ctx.s.autopilot && ctx.s.autopilot.running)
+                ? h('div', { className: 'hc-card', style: { marginBottom: 12 }, 'data-testid': 'dnp-autopilot-progress' },
+                  h('div', { className: 'hc-card-body' },
+                    h('div', { style: { display: 'flex', justifyContent: 'space-between', marginBottom: 6, fontSize: 12.5 } },
+                      h('strong', null, ctx.s.autopilot.phaseLabel || '正在后台准备模型…'),
+                      h('span', { className: 'hc-mono' }, (ctx.s.autopilot.percent != null ? ctx.s.autopilot.percent + '%' : '进行中'))),
+                    h('div', { className: 'hc-progress' },
+                      h('i', { style: { width: (Number(ctx.s.autopilot.percent) || 15) + '%' } }))))
+                : null,
+              allModels.length
+                ? (() => {
+                  const cfgObj = (ctx.s && ctx.s.config) || {}
+                  const normMount = (v) => String(v || '').trim().replace(/\\/g, '/').replace(/\/+$/, '').toLowerCase()
+                  const mountedSet = new Set()
+                  const addMounted = (v) => {
+                    const n = normMount(v)
+                    if (!n) return
+                    mountedSet.add(n)
+                    const lf = n.split('/').pop()
+                    if (lf) mountedSet.add(lf)
+                    const st = modelLeaf(n).toLowerCase()
+                    if (st) mountedSet.add(st)
+                  }
+                  ;(Array.isArray(cfgObj.slots) ? cfgObj.slots : []).forEach((sl) => {
+                    if (sl && sl.enabled !== false && sl.model) addMounted(sl.model)
+                  })
+                  if (cfgObj.tts && cfgObj.tts.enabled !== false && cfgObj.tts.model) {
+                    addMounted(cfgObj.tts.model)
+                  }
+                  if (cfgObj.media && cfgObj.media.image && cfgObj.media.image.model) {
+                    addMounted(cfgObj.media.image.model)
+                  }
+                  if (cfgObj.media && cfgObj.media.video && cfgObj.media.video.model) {
+                    addMounted(cfgObj.media.video.model)
+                  }
+                  const lmQ = String(ctx.localModelQuery || '').trim().toLowerCase()
+                  const lmF = ctx.localModelFilter || 'all'
+                  const filteredModels = allModels.filter((m) => {
+                    const bk = String(m.backend || '')
+                    if (lmF === 'gguf' && !(bk.startsWith('llamacpp') || bk === 'gguf')) return false
+                    if (lmF === 'strata' && !(isStrataFramework(bk) || bk === 'strata')) return false
+                    if (lmF === 'npu' && !(bk === 'flm' || bk === 'amd-hybrid')) return false
+                    if (lmF === 'media' && !(bk === 'onnx-tts' || bk === 'sd-image' || bk === 'sd-video')) return false
+                    if (!lmQ) return true
+                    const hay = [m.name, modelKey(m), m.id, m.file, bk].filter(Boolean).join(' ').toLowerCase()
+                    return hay.includes(lmQ)
+                  })
+                  const localCats = [
+                    { id: 'all', label: '全部' },
+                    { id: 'gguf', label: 'GGUF' },
+                    { id: 'strata', label: 'Strata' },
+                    { id: 'npu', label: 'FLM/OGA' },
+                    { id: 'media', label: '语音/媒体' },
+                  ]
+                  return h(React.Fragment, null,
+                    h('div', { 'data-testid': 'dnp-local-models-filter', style: { display: 'flex', flexWrap: 'wrap', gap: 8, alignItems: 'center', marginBottom: 12 } },
+                      h('input', {
+                        type: 'text', className: 'hc-input', style: { maxWidth: 260 },
+                        value: ctx.localModelQuery || '',
+                        placeholder: '筛选本地模型名或路径…',
+                        onChange: (e) => ctx.setLocalModelQuery(e.target.value),
+                      }),
+                      h('div', { className: 'hc-chip-row', role: 'group', 'aria-label': '本地模型分类筛选' },
+                        localCats.map((cat) => h('button', {
+                          key: cat.id, type: 'button',
+                          className: 'hc-quick-chip' + (lmF === cat.id ? ' is-active' : ''),
+                          'aria-pressed': lmF === cat.id,
+                          onClick: () => ctx.setLocalModelFilter(cat.id),
+                        }, cat.label)))),
+                    filteredModels.length
+                      ? h('div', { className: 'hc-list-grid' },
+                        filteredModels.map((m) => {
+                          const key = modelKey(m)
+                          const label = m.name || modelLeaf(m.file || m.id || key)
+                          const isMounted = [key, m.path, m.file, m.id].some((cand) => {
+                            const n = normMount(cand)
+                            if (!n) return false
+                            const lf = n.split('/').pop()
+                            const st = modelLeaf(n).toLowerCase()
+                            return mountedSet.has(n) || (lf && mountedSet.has(lf)) || (st && mountedSet.has(st))
+                          })
+                          const noDelete = m.backend === 'sd-image' || m.backend === 'sd-video' || m.backend === 'amd-hybrid'
+                          return h('div', { key: key + ':' + m.backend, className: 'hc-item-card' },
+                            h('div', { style: { display: 'flex', alignItems: 'flex-start', justifyContent: 'space-between', gap: 8 } },
+                              h('span', { className: 'hc-item-title' }, label),
+                              h('span', { style: { display: 'inline-flex', flexDirection: 'column', gap: 4, alignItems: 'flex-end', flexShrink: 0 } },
+                                h(Tag, { tone: 'neutral' }, backendTitle(m.backend)),
+                                isMounted ? h(Pill, { tone: 'ok', 'data-testid': 'dnp-model-mounted' }, '已挂载') : null)),
+                            h('div', { className: 'hc-item-sub' }, sizeText(m.size) || (Number(m.sizeMB) > 0 ? hubSizeText(Number(m.sizeMB) * 1048576) : '') || m.file || m.id || ''),
+                            h('div', { className: 'hc-item-foot' },
+                              h(Btn, {
+                                label: '加入工作台', kind: 'secondary', small: true, icon: 'plus',
+                                disabled: busy || conflict,
+                                onClick: () => {
+                                  const isTtsModel = m.backend === 'onnx-tts'
+                                  const isImgModel = m.backend === 'sd-image'
+                                  const isVidModel = m.backend === 'sd-video'
+                                  const vm = Array.isArray(ctx.visibleModes) ? ctx.visibleModes : []
+                                  const firstStrata = vm.find((fm) => isStrataFramework(fm.id))
+                                  const firstLlama = vm.find((fm) => String(fm.id || '').startsWith('llamacpp'))
+                                  const initBackend = isTtsModel
+                                    ? 'onnx-tts'
+                                    : (isImgModel || isVidModel)
+                                      ? 'sd-cpp'
+                                      : (isStrataFramework(m.backend)
+                                        ? (isStrataFramework(currentBackend) ? currentBackend : ((firstStrata && firstStrata.id) || 'strata-cuda'))
+                                        : (m.backend === 'flm' || m.backend === 'amd-hybrid') ? m.backend
+                                          : (String(currentBackend || '').startsWith('llamacpp') ? currentBackend : ((firstLlama && firstLlama.id) || 'llamacpp-vulkan')))
+                                  setModals((md) => ({
+                                    ...md,
+                                    addSlot: {
+                                      role: isTtsModel ? 'tts' : (isImgModel ? 'image' : (isVidModel ? 'video' : 'chat')),
+                                      backend: initBackend,
+                                      model: key, modelLabel: label, modelBackend: m.backend,
+                                      lockedModel: true, device: '',
+                                      contextWindow: '', steps: '', size: '1024x1024', speed: '1',
+                                    },
+                                  }))
+                                },
+                              }),
+                              noDelete
+                                ? null
+                                : (confirming === 'del:' + key
+                                  ? h(React.Fragment, null,
+                                    h(Btn, { label: '确认删除', kind: 'danger', small: true, disabled: busy, onClick: () => { setConfirming(''); post('model/delete', { model: key, backend: m.backend }, '删除模型', () => { refresh(true); ctx.refreshMultiSlots() }) } }),
+                                    h(Btn, { label: '取消', kind: 'ghost', small: true, onClick: () => setConfirming('') }))
+                                  : h(Btn, { icon: 'trash', iconOnly: true, kind: 'ghost', small: true, title: '移至回收站', disabled: busy || conflict, onClick: () => setConfirming('del:' + key) }))))
+                        }))
+                      : h('div', { className: 'hc-empty' },
+                        h('div', null, '没有匹配的本地模型。'),
+                        h(Btn, { label: '清空筛选', kind: 'ghost', small: true, onClick: () => { ctx.setLocalModelQuery(''); ctx.setLocalModelFilter('all') } })))
+                })()
+                : h('div', { className: 'hc-empty' }, '本地 Mods 目录还没有发现模型，可以在上方搜索下载。'))))
+    }
+
+    function renderSettingsView(ctx) {
+      const {
+        settingsPane, setSettingsPane, settings, editSetting, settingsDirty,
+        saveSettings, resetSettings, busy, conflict, c, backends, bootStatus, setBootDlg, health, post,
+      } = ctx
+
+      const panes = [
+        { id: 'connect', label: '服务与网络', icon: 'network' },
+        { id: 'devices', label: '显卡与设备', icon: 'cpu' },
+        { id: 'performance', label: '显存与调度', icon: 'sliders' },
+        { id: 'media', label: '媒体与语音', icon: 'wand' },
+        { id: 'download', label: '下载与镜像', icon: 'download' },
+        { id: 'runtime', label: '路径与环境', icon: 'folder' },
+      ]
+
+      const sectionHead = (title, desc) => h('div', { style: { paddingTop: 6, paddingBottom: 2, borderBottom: '1px solid var(--hc-line, rgba(128,128,128,.16))' } },
+        h('div', { style: { fontSize: 13, fontWeight: 700, color: 'var(--hc-ink)' } }, title),
+        desc ? h('div', { className: 'hc-form-hint', style: { marginTop: 2 } }, desc) : null)
+
+      const physGpusAll = extractPhysGpus(health, backends)
+      const isBackendInstalledAll = (bk) => {
+        if (bk === 'strata') {
+          if (backends && backends.strata && backends.strata.available === false) return false
+          if (backends && backends.strata && backends.strata.available) return true
+          return ((backends && backends.list) || []).some((b) => b && (b.id === 'strata' || /^strata-/.test(String(b.id || ''))) && b.installed) || physGpusAll.length > 0
+        }
+        return ((backends && backends.list) || []).some((b) => b && b.id === bk && b.installed)
+      }
+      const advHwOn = settings.advancedHardwareMode === true
+
+      return h('div', { className: 'hc-view', 'data-screen': 'settings' },
+        h('div', { className: 'hc-settings-layout' },
+          h('nav', { className: 'hc-settings-nav', role: 'group', 'aria-label': '设置分组' },
+            panes.map((p) => h('button', {
+              key: p.id, type: 'button', className: 'hc-snav-btn',
+              'aria-pressed': settingsPane === p.id,
+              'data-testid': 'dnp-settings-pane-' + p.id,
+              onClick: () => setSettingsPane(p.id),
+            }, h(Icon, { name: p.icon, size: 15 }), p.label))),
+
+          h('section', { className: 'hc-card' },
+            h('div', { className: 'hc-card-head' },
+              h('div', { className: 'hc-card-title' }, (panes.find((p) => p.id === settingsPane) || panes[0]).label),
+              h('div', { className: 'hc-card-side' }, '保存后立即生效')),
+            h('div', { className: 'hc-card-body' },
+              settingsPane === 'connect' ? h('div', { className: 'hc-form-rows' },
+                h('div', { className: 'hc-form-row' },
+                  h('div', null, h('div', { className: 'hc-form-label' }, '显示名称'), h('div', { className: 'hc-form-hint' }, '显示在面板左上角和侧边栏')),
+                  h('input', { id: 'dnp-display-name', className: 'hc-input', value: settings.displayName || '', disabled: busy, onChange: (e) => editSetting('displayName', e.target.value) })),
+                h('div', { className: 'hc-form-row' },
+                  h('div', null, h('div', { className: 'hc-form-label' }, '服务端口'), h('div', { className: 'hc-form-hint' }, '0 表示自动分配；固定端口范围 1–65535')),
+                  h('input', { id: 'dnp-port', className: 'hc-input is-mono', value: settings.frontPort, disabled: busy, onChange: (e) => editSetting('frontPort', e.target.value) })),
+                h('div', { className: 'hc-form-row' },
+                  h('div', null, h('div', { className: 'hc-form-label' }, '允许局域网访问'), h('div', { className: 'hc-form-hint' }, '开启后同网段设备可访问推理端口')),
+                  h(Switch, { id: 'dnp-lan', checked: !!settings.lanAccess, disabled: busy, onChange: (v) => editSetting('lanAccess', v) })),
+                h('div', { className: 'hc-form-row' },
+                  h('div', null, h('div', { className: 'hc-form-label' }, '局域网免 Token（仅推理）'), h('div', { className: 'hc-form-hint' }, '仅对 /v1/* 推理请求免 Token，控制面仍受保护')),
+                  h(Switch, { id: 'dnp-lan-noauth', checked: !!settings.lanNoAuth, disabled: busy, onChange: (v) => editSetting('lanNoAuth', v) })),
+                h('div', { className: 'hc-form-row' },
+                  h('div', null, h('div', { className: 'hc-form-label' }, 'API Token'), h('div', { className: 'hc-form-hint' }, settings.clearToken ? '保存后将清除现有 Token' : (c.hasApiToken ? '已设置：留空保留原值' : '留空表示不启用 Token（≥16 字符）'))),
+                  h('div', { style: { display: 'flex', gap: 6, alignItems: 'center', flexWrap: 'wrap' } },
+                    h('input', { id: 'dnp-token', type: 'password', className: 'hc-input is-mono', placeholder: settings.clearToken ? '已标记清除' : (c.hasApiToken ? '••••••••（留空保留）' : '未设置'), value: settings.apiToken || '', disabled: busy || !!settings.clearToken, onChange: (e) => { editSetting('clearToken', false); editSetting('apiToken', e.target.value) } }),
+                    c.hasApiToken ? h(Btn, {
+                      label: settings.clearToken ? '撤销清除' : '清除 Token',
+                      kind: settings.clearToken ? 'ghost' : 'danger',
+                      small: true,
+                      disabled: busy,
+                      'data-testid': 'dnp-token-clear',
+                      onClick: () => {
+                        const next = !settings.clearToken
+                        editSetting('clearToken', next)
+                        if (next) editSetting('apiToken', '')
+                      },
+                    }) : null)),
+                h('div', { className: 'hc-form-row' },
+                  h('div', null, h('div', { className: 'hc-form-label' }, '开机自启动'), h('div', { className: 'hc-form-hint' }, bootStatus && bootStatus.enabled ? '已开启：登录 Windows 后自动拉起' : '关闭：随 DSH 启停')),
+                  h(Btn, {
+                    label: bootStatus && bootStatus.enabled ? '关闭自启动' : '开启自启动',
+                    kind: bootStatus && bootStatus.enabled ? 'danger' : 'secondary', small: true, icon: 'shield',
+                    disabled: busy || conflict,
+                    onClick: () => setBootDlg({ step: bootStatus && bootStatus.enabled ? 'disable' : 'arm' }),
+                  }))) : null,
+
+              settingsPane === 'devices' ? (() => {
+                const physGpus = physGpusAll
+                const npus = (backends && backends.hardware && Array.isArray(backends.hardware.npus))
+                  ? backends.hardware.npus.filter((n) => n && n.name)
+                  : []
+                const cpuInfo = (backends && backends.hardware && backends.hardware.cpu) || null
+                const totalRamGB = (ctx.s && ctx.s.scheduler && ctx.s.scheduler.budgets && Number(ctx.s.scheduler.budgets.totalRamMB) > 0)
+                  ? Math.round(Number(ctx.s.scheduler.budgets.totalRamMB) / 1024)
+                  : 0
+                const flmInstalled = isBackendInstalledAll('flm')
+                const ogaInf = (ctx.s && ctx.s.inference) || {}
+                const ogaOpt = Array.isArray(ogaInf.options) ? ogaInf.options.find((o) => o && o.id === 'amd-hybrid') : null
+                const ogaMeta = ogaInf.oga || null
+                const ogaReady = !!(
+                  (ogaOpt && (ogaOpt.installed || ogaOpt.available || ogaOpt.ready))
+                  || (ogaMeta && (ogaMeta.installed || ogaMeta.available || ogaMeta.ready))
+                  || (ctx.s && ctx.s.hybrid && ctx.s.hybrid.available)
+                  || !!(backends && backends.list && backends.list.some((b) => b && b.id === 'amd-hybrid' && b.installed))
+                )
+                const visibleBindingBackends = DEVICE_BINDING_BACKENDS.filter((bk) => isBackendInstalledAll(bk))
+                const bindTitles = {
+                  'llamacpp-vulkan': 'GPU · Vulkan',
+                  'llamacpp-rocm': 'GPU · ROCm',
+                  'llamacpp-cuda': 'GPU · CUDA',
+                  strata: 'GPU · Strata',
+                }
+                const curBase = String(settings.computeBase || '').trim().toLowerCase()
+                const baseChoices = availableComputeBases(physGpus)
+                const gpuCompats = physGpus.map((g) => evaluateGpuCompatibility(g, curBase, backends, physGpus))
+                const allCompatible = !curBase || gpuCompats.every((x) => x.compatible)
+                return h('div', { style: { display: 'flex', flexDirection: 'column', gap: 16 } },
+                  h('div', { className: 'hc-form-rows', 'data-testid': 'dnp-compute-base-card' },
+                    h('div', { style: { display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: 8 } },
+                      h('div', { style: { fontSize: 13, fontWeight: 700, color: 'var(--hc-ink)' } }, '计算基底与主显卡（强锁定）'),
+                      h('div', { style: { display: 'flex', alignItems: 'center', gap: 8 } },
+                        curBase
+                          ? h(Pill, { tone: allCompatible ? 'ok' : 'warn', dot: true }, allCompatible
+                            ? (physGpus.length >= 2 ? '多卡同基底就绪' : '基底已锁定：' + curBase.toUpperCase())
+                            : '存在不兼容显卡')
+                          : h(Pill, { tone: 'neutral' }, '未锁定'),
+                        h(Btn, {
+                          label: '打开向导', kind: 'ghost', small: true, icon: 'wand',
+                          disabled: busy,
+                          onClick: () => ctx.setModals && ctx.setModals((m) => ({ ...m, baseWizard: true })),
+                        }))),
+                    h('div', { className: 'hc-form-row' },
+                      h('div', null,
+                        h('div', { className: 'hc-form-label' }, '图形 / 计算 API 基底'),
+                        h('div', { className: 'hc-form-hint' }, '锁定后所有自动下载与框架选择严格只用该基底，绝不跨基底误装；换显卡后可在此随时更改。')),
+                      h('select', {
+                        className: 'hc-select', 'data-testid': 'dnp-compute-base-select',
+                        value: curBase,
+                        disabled: busy,
+                        onChange: (e) => editSetting('computeBase', e.target.value),
+                      },
+                      h('option', { value: '' }, '未锁定（自动）'),
+                      baseChoices.map((b) => h('option', { key: b, value: b }, computeBaseLabel(b))),
+                      curBase && !baseChoices.includes(curBase)
+                        ? h('option', { value: curBase }, computeBaseLabel(curBase) + '（当前保存值）')
+                        : null)),
+                    h('div', { className: 'hc-form-row' },
+                      h('div', null,
+                        h('div', { className: 'hc-form-label' }, '首选主显卡'),
+                        h('div', { className: 'hc-form-hint' }, '默认运行主模型的显卡；不兼容当前基底的显卡会自动标出警告。')),
+                      h('select', {
+                        className: 'hc-select', 'data-testid': 'dnp-preferred-gpu-select',
+                        value: settings.preferredGpu != null ? String(settings.preferredGpu) : '',
+                        disabled: busy,
+                        onChange: (e) => editSetting('preferredGpu', e.target.value),
+                      },
+                      (() => {
+                        const compatGpus = physGpus.filter((g, i) => !curBase || !gpuCompats[i] || gpuCompats[i].compatible)
+                        const dualVal = compatGpus.length >= 2 ? compatGpus.map((g, i) => String(g.index ?? i)).join(',') : ''
+                        const curPref = settings.preferredGpu != null ? String(settings.preferredGpu).trim().toLowerCase() : ''
+                        const inOptions = !curPref
+                          || curPref === 'cpu'
+                          || (dualVal && curPref === dualVal)
+                          || compatGpus.some((g, i) => String(g.index ?? i) === curPref)
+                        return h(React.Fragment, null,
+                          h('option', { value: '' }, '自动'),
+                          compatGpus.map((g, i) => h('option', { key: String(g.index ?? i), value: String(g.index ?? i) }, formatGpuOption(g, i))),
+                          dualVal
+                            ? h('option', { value: dualVal }, '双卡（' + compatGpus.map((g, i) => 'GPU' + String(g.index ?? i)).join(' + ') + '）')
+                            : null,
+                          h('option', { value: 'cpu' }, 'CPU（纯 CPU · 零显存占用）'),
+                          !inOptions
+                            ? h('option', { value: curPref }, (/^\d+(?:,\d+)+$/.test(curPref) ? ('双卡 ' + curPref) : ('GPU' + curPref)) + '（当前保存值）')
+                            : null)
+                      })()))),
+                  (physGpus.length || npus.length || cpuInfo)
+                    ? h('div', { className: 'hc-list-grid', 'data-testid': 'dnp-gpu-cards' },
+                      physGpus.map((g, i) => {
+                        const ecc = gpuEccTag(g)
+                        const vram = g.vramGB ? (g.vramGB + ' GB') : (g.vramMB ? vramText(g.vramMB) : '')
+                        const cm = gpuCompats[i] || { compatible: true, tone: 'ok', badge: '', reason: '' }
+                        return h('div', {
+                          key: String(g.index ?? i) + ':' + (g.name || ''),
+                          className: 'hc-item-card',
+                          'data-testid': 'dnp-gpu-card-' + (g.index ?? i),
+                        },
+                          h('div', { style: { display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: 8 } },
+                            h('span', { className: 'hc-item-title' }, gpuDisplayLabel(g)),
+                            h('div', { style: { display: 'flex', alignItems: 'center', gap: 6 } },
+                              cm.badge ? h(Pill, { tone: cm.tone, title: cm.reason || undefined }, cm.badge) : null,
+                              h(Pill, { tone: cm.compatible ? 'ok' : 'warn' }, 'GPU' + (g.index ?? i)))),
+                          h('div', { className: 'hc-item-sub' }, [g.vendor ? String(g.vendor).toUpperCase() : '', vram ? ('显存 ' + vram) : '', ecc || ''].filter(Boolean).join(' · ')),
+                          !cm.compatible && cm.reason
+                            ? h('div', { className: 'hc-form-hint', style: { color: 'var(--hc-warn, #d97706)', marginTop: 4 } }, cm.reason)
+                            : null)
+                      }),
+                      npus.map((n, i) => h('div', { key: 'npu-' + i + ':' + (n.name || ''), className: 'hc-item-card', 'data-testid': 'dnp-npu-card-' + i },
+                        h('div', { style: { display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: 8 } },
+                          h('span', { className: 'hc-item-title' }, n.name),
+                          h(Pill, { tone: 'ok' }, 'NPU')),
+                        h('div', { className: 'hc-item-sub' }, [n.vendor ? String(n.vendor).toUpperCase() : 'NPU', n.status || '就绪'].filter(Boolean).join(' · ')))),
+                      cpuInfo
+                        ? h('div', { key: 'cpu-card', className: 'hc-item-card', 'data-testid': 'dnp-cpu-card' },
+                          h('div', { style: { display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: 8 } },
+                            h('span', { className: 'hc-item-title' }, cpuInfo.model || 'CPU'),
+                            h(Pill, { tone: 'neutral' }, 'CPU')),
+                          h('div', { className: 'hc-item-sub' }, [
+                            (Number(cpuInfo.physicalCores || cpuInfo.physical) > 0) ? ((cpuInfo.physicalCores || cpuInfo.physical) + ' 核') : '',
+                            (Number(cpuInfo.logicalCores || cpuInfo.logical) > 0) ? ((cpuInfo.logicalCores || cpuInfo.logical) + ' 线程') : '',
+                            totalRamGB ? ('内存 ' + totalRamGB + ' GB') : '',
+                          ].filter(Boolean).join(' · ')))
+                        : null)
+                    : h('div', { className: 'hc-empty' }, '尚未探测到可用计算设备'),
+                  h('div', { className: 'hc-form-rows', 'data-testid': 'dnp-advanced-hw-card' },
+                    h('div', { className: 'hc-form-row' },
+                      h('div', null,
+                        h('div', { className: 'hc-form-label' }, '高级功能（分框架绑卡 / 全量参数）'),
+                        h('div', { className: 'hc-form-hint' }, '关闭时统一遵循上方全局「计算基底与首选主显卡」；开启后可按框架单独指定设备，并在添加模型时展开完整框架参数。')),
+                      h(Switch, {
+                        id: 'dnp-advanced-hw-toggle',
+                        checked: advHwOn,
+                        disabled: busy,
+                        onChange: (v) => editSetting('advancedHardwareMode', v),
+                      }))),
+                  advHwOn ? h('div', { className: 'hc-form-rows', 'data-testid': 'dnp-per-backend-devices' },
+                    sectionHead('按框架单独指定设备', '覆盖全局首选主显卡；生图、生视频、TTS 的设备选择已统一收口至「媒体与语音」。'),
+                    visibleBindingBackends.map((bk) => {
+                      const isStrataBind = bk === 'strata'
+                      const inv = inventoryForBackend(backends, bk)
+                      let candidates = []
+                      if (isStrataBind) {
+                        candidates = physGpus.map((g, idx) => ({
+                          value: String(g.index ?? idx),
+                          label: formatGpuOption(g, idx),
+                        }))
+                      } else {
+                        const devs = inv && Array.isArray(inv.devices) ? inv.devices : []
+                        candidates = devs.map((raw) => {
+                          const parsed = parseDeviceId(raw)
+                          const hit = findPhysGpuForDevice(bk, raw, physGpus)
+                          return {
+                            value: parsed.id,
+                            label: hit
+                              ? formatGpuOption(hit.gpu, hit.index)
+                              : (deviceShortName(raw) + '（' + parsed.id + '）'),
+                          }
+                        })
+                        if (candidates.length >= 2) {
+                          const allVal = candidates.map((x) => x.value).join(',')
+                          candidates.push({ value: allVal, label: '双卡均衡（' + candidates.map((x) => x.label).join(' + ') + '）' })
+                        }
+                      }
+                      const curVal = String((settings.deviceBinding && settings.deviceBinding[bk]) || '')
+                      const hasCur = !curVal || candidates.some((x) => x.value === curVal)
+                      const disabled = busy || !candidates.length
+                      const hint = candidates.length
+                        ? '选择该后端使用的显卡；「自动」交给驱动决定。'
+                        : ((inv && inv.error) || '该后端未枚举到可用 GPU 设备')
+                      return h('div', { key: bk, className: 'hc-form-row' },
+                        h('div', null,
+                          h('div', { className: 'hc-form-label' }, bindTitles[bk] || bk),
+                          h('div', { className: 'hc-form-hint' }, hint)),
+                        h('select', {
+                          className: 'hc-select',
+                          'data-testid': 'dnp-device-bind-' + bk,
+                          value: curVal,
+                          disabled,
+                          onChange: (e) => editSetting('deviceBinding', { ...(settings.deviceBinding || {}), [bk]: e.target.value }),
+                        },
+                        h('option', { value: '' }, '自动'),
+                        candidates.map((cand) => h('option', { key: cand.value, value: cand.value }, cand.label)),
+                        !hasCur ? h('option', { value: curVal }, curVal + '（当前保存值）') : null))
+                    }),
+                    (npus.length || flmInstalled)
+                      ? h('div', { key: 'npu-flm', className: 'hc-form-row', 'data-testid': 'dnp-device-bind-flm' },
+                        h('div', null,
+                          h('div', { className: 'hc-form-label' }, 'NPU · FastFlowLM'),
+                          h('div', { className: 'hc-form-hint' }, npus.length ? ('运行于 ' + npus[0].name + '（专属 NPU，无需手动绑卡）。') : '已安装 FLM，等待探测到 AMD NPU。')),
+                        h(Pill, { tone: flmInstalled && npus.length ? 'ok' : 'neutral' }, flmInstalled ? (npus.length ? 'NPU 就绪' : '已安装') : '未安装'))
+                      : null,
+                    (npus.length || ogaReady)
+                      ? h('div', { key: 'npu-oga', className: 'hc-form-row', 'data-testid': 'dnp-device-bind-oga' },
+                        h('div', null,
+                          h('div', { className: 'hc-form-label' }, 'NPU + iGPU · AMD OGA 混合'),
+                          h('div', { className: 'hc-form-hint' }, 'NPU 负责预填充 + iGPU 负责解码（AI MAX 混合推理）。')),
+                        h(Pill, { tone: ogaReady ? 'ok' : 'neutral' }, ogaReady ? '环境就绪' : '未配置'))
+                      : null) : null)
+              })() : null,
+
+              settingsPane === 'performance' ? (() => {
+                const ll = settings.lazyLoad || {}
+                const setLl = (k, v) => editSetting('lazyLoad', { ...ll, [k]: v })
+                const sched = settings.scheduler || { targetGpu: '', vramBudgetMB: '0', ramBudgetMB: '0', preemptPolicy: 'yield', evictSettleMs: '400', keepCpuServices: true }
+                const setSched = (k, v) => editSetting('scheduler', { ...sched, [k]: v })
+                const physGpusSched = physGpusAll.length
+                  ? physGpusAll
+                  : (((ctx.s && ctx.s.scheduler && Array.isArray(ctx.s.scheduler.gpus)) ? ctx.s.scheduler.gpus : []).map((g, i) => ({
+                    index: g.index != null ? Number(g.index) : i,
+                    name: String(g.name || ('GPU ' + i)),
+                    vramMB: Number(g.vramTotalMB) || 0,
+                  })))
+                const chosenGpuObj = sched.targetGpu !== ''
+                  ? physGpusSched.find((g, i) => String(g.index ?? i) === String(sched.targetGpu))
+                  : null
+                const maxDetectedVram = chosenGpuObj && chosenGpuObj.vramMB > 0
+                  ? chosenGpuObj.vramMB
+                  : Math.max(0, ...physGpusSched.map((g) => g.vramMB || 0))
+                const vramMaxMB = maxDetectedVram > 0 ? Math.max(4096, Math.ceil(maxDetectedVram / 1024) * 1024) : 16384
+                const curVramMB = Math.min(vramMaxMB, Math.max(0, Number(sched.vramBudgetMB) || 0))
+                const totalRamMB = (ctx.s && ctx.s.scheduler && ctx.s.scheduler.budgets && Number(ctx.s.scheduler.budgets.totalRamMB) > 0)
+                  ? Number(ctx.s.scheduler.budgets.totalRamMB)
+                  : ((backends && backends.hardware && backends.hardware.ram && Number(backends.hardware.ram.totalMB) > 0)
+                    ? Number(backends.hardware.ram.totalMB)
+                    : 32768)
+                const ramMaxMB = Math.max(8192, Math.ceil(totalRamMB / 1024) * 1024)
+                const curRamMB = Math.min(ramMaxMB, Math.max(0, Number(sched.ramBudgetMB) || 0))
+                return h('div', { style: { display: 'flex', flexDirection: 'column', gap: 16 } },
+                  h('div', { className: 'hc-form-rows' },
+                    sectionHead('统一资源池预算', '定义热层 GPU 显存与温层 RAM 内存池上限及抢占策略。'),
+                    h('div', { className: 'hc-form-row' },
+                      h('div', null,
+                        h('div', { className: 'hc-form-label' }, '调度基准显卡'),
+                        h('div', { className: 'hc-form-hint' }, '选择后自动按该显卡物理显存校准下方显存预算滑轨上限。')),
+                      h('select', {
+                        className: 'hc-select', value: sched.targetGpu || '', disabled: busy,
+                        'data-testid': 'dnp-sched-target-gpu',
+                        onChange: (e) => {
+                          const nextGpu = e.target.value
+                          const hit = nextGpu !== '' ? physGpusSched.find((g, i) => String(g.index ?? i) === String(nextGpu)) : null
+                          const rawMax = hit && hit.vramMB > 0 ? hit.vramMB : Math.max(0, ...physGpusSched.map((g) => g.vramMB || 0))
+                          const nextMax = rawMax > 0 ? Math.max(4096, Math.ceil(rawMax / 1024) * 1024) : 16384
+                          const clamped = Number(sched.vramBudgetMB) > nextMax ? String(nextMax) : sched.vramBudgetMB
+                          editSetting('scheduler', { ...sched, targetGpu: nextGpu, vramBudgetMB: clamped })
+                        },
+                      },
+                      (() => {
+                        const prefVal = String(settings.preferredGpu || '').trim().toLowerCase()
+                        const isDual = /^\d+(?:,\d+)+$/.test(prefVal)
+                        const isCpu = prefVal === 'cpu'
+                        const singleGpu = !isDual && !isCpu
+                          ? (prefVal !== '' ? physGpusSched.find((g, i) => String(g.index ?? i) === prefVal) : physGpusSched[0])
+                          : null
+                        const list = isDual ? physGpusSched : (singleGpu ? [singleGpu] : [])
+                        const curVal = sched.targetGpu || ''
+                        return h(React.Fragment, null,
+                          h('option', { value: '' }, isDual ? '自动（按最大显存卡校准）' : '自动（跟随主卡）'),
+                          list.map((g, idx) => {
+                            const gi = g.index ?? idx
+                            return h('option', { key: 'sg-' + gi, value: String(gi) }, formatGpuOption(g, idx))
+                          }),
+                          !isDual && curVal && !list.some((g, i) => String(g.index ?? i) === curVal)
+                            ? h('option', { value: curVal }, 'GPU' + curVal + '（当前保存值）')
+                            : null)
+                      })())),
+                    h('div', { className: 'hc-form-row' },
+                      h('div', { style: { flex: 1, minWidth: 0 } },
+                        h('div', { className: 'hc-slider-head' },
+                          h('span', { className: 'hc-form-label' }, '热层 · GPU 显存预算'),
+                          h('span', { className: 'hc-slider-val' }, curVramMB === 0 ? '自动' : ((curVramMB / 1024).toFixed(1) + ' GB · ' + curVramMB + ' / ' + vramMaxMB + ' MB')),
+                          curVramMB > 0 ? h('button', { type: 'button', className: 'hc-param-clear', onClick: () => setSched('vramBudgetMB', '0') }, '× 自动') : null),
+                        h('input', {
+                          type: 'range', className: 'hc-range', min: 0, max: vramMaxMB, step: 256,
+                          value: curVramMB, disabled: busy,
+                          'data-testid': 'dnp-sched-vram-slider',
+                          onChange: (e) => setSched('vramBudgetMB', String(e.target.value)),
+                        }),
+                        h('div', { className: 'hc-form-hint' }, '已按 ' + (chosenGpuObj ? formatGpuOption(chosenGpuObj, chosenGpuObj.index) : '最大物理显卡') + ' 校准为完整容量 ' + (vramMaxMB / 1024).toFixed(0) + ' GB。建议预留 10%–15% 余量以防 OOM（0 = 自动）。'))),
+                    h('div', { className: 'hc-form-row' },
+                      h('div', { style: { flex: 1, minWidth: 0 } },
+                        h('div', { className: 'hc-slider-head' },
+                          h('span', { className: 'hc-form-label' }, '温层 · 内存池预算（RAM 溢出/降级）'),
+                          h('span', { className: 'hc-slider-val' }, curRamMB === 0 ? '自动' : ((curRamMB / 1024).toFixed(1) + ' GB / ' + (ramMaxMB / 1024).toFixed(0) + ' GB')),
+                          [0, 16384, 32768, 49152].filter((v) => v === 0 || v <= ramMaxMB).map((v) =>
+                            h('button', {
+                              key: 'ram-preset-' + v,
+                              type: 'button',
+                              className: 'hc-param-clear' + (curRamMB === v ? ' is-active' : ''),
+                              disabled: busy,
+                              onClick: () => setSched('ramBudgetMB', String(v)),
+                            }, v === 0 ? '自动' : ((v / 1024) + 'G')))),
+                        h('input', {
+                          type: 'range', className: 'hc-range', min: 0, max: ramMaxMB, step: 512,
+                          value: curRamMB, disabled: busy,
+                          'data-testid': 'dnp-sched-ram-slider',
+                          onChange: (e) => setSched('ramBudgetMB', String(e.target.value)),
+                        }),
+                        (() => {
+                          const hotEst = curVramMB > 0 ? curVramMB : Math.max(2048, vramMaxMB - Math.max(1536, Math.round(vramMaxMB * 0.15)))
+                          const warmEst = curRamMB > 0 ? curRamMB : Math.max(4096, totalRamMB - 8192)
+                          return h('div', { className: 'hc-form-hint' },
+                            '当前统一运行池 ≈ 热层 ' + (hotEst / 1024).toFixed(1) + ' GB + 温层 ' + (warmEst / 1024).toFixed(1) + ' GB = ' + ((hotEst + warmEst) / 1024).toFixed(1) + ' GB（本机总内存 ' + (ramMaxMB / 1024).toFixed(0) + ' GB，建议为系统保留 6–8 GB）。')
+                        })())),
+                    h('div', { className: 'hc-form-row' },
+                      h('div', null,
+                        h('div', { className: 'hc-form-label' }, '外部插队策略'),
+                        h('div', { className: 'hc-form-hint' }, '工作流批处理期间遇到外部独立调用时的让出方式。')),
+                      h('select', { className: 'hc-select', value: sched.preemptPolicy || 'yield', disabled: busy, onChange: (e) => setSched('preemptPolicy', e.target.value) },
+                        h('option', { value: 'yield' }, '安全点插队（推荐）'),
+                        h('option', { value: 'queue' }, '严格排队'),
+                        h('option', { value: 'preempt' }, '立即抢占')))),
+
+                  h('div', { className: 'hc-form-rows' },
+                    sectionHead('按需加载与回收', '显存紧张时按 LRU 自动卸载空闲模型，并在模型加载前自动规划分层。'),
+                    h('div', { className: 'hc-form-row' },
+                      h('div', null, h('div', { className: 'hc-form-label' }, '按需加载与显存压力回收'), h('div', { className: 'hc-form-hint' }, '显存不足时按 LRU 自动卸载最久未用模型')),
+                      h(Switch, { id: 'dnp-ll-enabled', checked: ll.enabled !== false, disabled: busy, onChange: (v) => setLl('enabled', v) })),
+                    h('div', { className: 'hc-form-row' },
+                      h('div', null, h('div', { className: 'hc-form-label' }, '显存余量阈值（MB）'), h('div', { className: 'hc-form-hint' }, 'GPU 剩余显存低于该值时回收空闲槽位；0 = 关闭')),
+                      h('input', { type: 'number', min: 0, max: 32768, step: 256, className: 'hc-input is-mono', style: { maxWidth: 140 }, value: ll.minFreeVramMB ?? '1024', disabled: busy, onChange: (e) => setLl('minFreeVramMB', e.target.value) })),
+                    h('div', { className: 'hc-form-row' },
+                      h('div', null, h('div', { className: 'hc-form-label' }, '按加载耗时自适应空闲时长'), h('div', { className: 'hc-form-hint' }, '加载越慢的模型保留越久（上限 900 秒）')),
+                      h(Switch, { id: 'dnp-ll-adaptive', checked: ll.adaptiveIdle !== false, disabled: busy, onChange: (v) => setLl('adaptiveIdle', v) })),
+                    h('div', { className: 'hc-form-row' },
+                      h('div', null, h('div', { className: 'hc-form-label' }, 'MoE 专家自动分层'), h('div', { className: 'hc-form-hint' }, 'llama.cpp 显存不足时自动把部分专家放 CPU')),
+                      h(Switch, { id: 'dnp-ll-moe', checked: ll.moeAuto !== false, disabled: busy, onChange: (v) => setLl('moeAuto', v) })),
+                    h('div', { className: 'hc-form-row' },
+                      h('div', null, h('div', { className: 'hc-form-label' }, '显存告急允许回收常驻模型'), h('div', { className: 'hc-form-hint' }, '低于阈值一半时连常驻槽位也参与 LRU 回收')),
+                      h(Switch, { id: 'dnp-ll-preempt', checked: !!ll.preemptKeepLoaded, disabled: busy, onChange: (v) => setLl('preemptKeepLoaded', v) }))),
+
+                  h('div', { className: 'hc-form-rows' },
+                    sectionHead('Strata 显存控制', '仅对 Strata 后端生效的空闲卸载与加载门槛。'),
+                    h('div', { className: 'hc-form-row' },
+                      h('div', null, h('div', { className: 'hc-form-label' }, 'Strata 空闲卸载（秒）'), h('div', { className: 'hc-form-hint' }, '闲置后只卸权重、服务保活；0 = 关闭')),
+                      h('input', { type: 'number', min: 0, max: 86400, step: 30, className: 'hc-input is-mono', style: { maxWidth: 140 }, value: ll.strataIdleUnloadSec ?? '300', disabled: busy, onChange: (e) => setLl('strataIdleUnloadSec', e.target.value) })),
+                    h('div', { className: 'hc-form-row' },
+                      h('div', null, h('div', { className: 'hc-form-label' }, 'Strata 加载显存门槛（MB）'), h('div', { className: 'hc-form-hint' }, '剩余显存不足时拒绝加载以免挤爆其它模型；0 = 不检查')),
+                      h('input', { type: 'number', min: 0, max: 32768, step: 256, className: 'hc-input is-mono', style: { maxWidth: 140 }, value: ll.strataMinFreeVramMB ?? '1024', disabled: busy, onChange: (e) => setLl('strataMinFreeVramMB', e.target.value) }))))
+              })() : null,
+
+              settingsPane === 'media' ? (() => {
+                const med = settings.media || { ffmpegExe: '', projectsDir: '', image: { backend: 'auto', deviceId: '', exePath: '', model: '', endpoint: '' }, video: { backend: 'auto', deviceId: '', endpoint: '', model: '' } }
+                const wfCfg = settings.workflow || { scriptSlot: '', qaSlot: '', burnSubtitles: false, bgmPath: '' }
+                const setImg = (k, v) => editSetting('media', { ...med, image: { ...(med.image || {}), [k]: v } })
+                const setVid = (k, v) => editSetting('media', { ...med, video: { ...(med.video || {}), [k]: v } })
+                const setWf = (k, v) => editSetting('workflow', { ...wfCfg, [k]: v })
+                const physGpusMedia = physGpusAll
+                const imgBackend = (med.image && med.image.backend) || 'auto'
+                const vidBackend = (med.video && med.video.backend) || 'auto'
+                const mergedSlots = mergeSlots(ctx.slots, ctx.c && ctx.c.slots)
+                const llmSlots = mergedSlots.filter((x) => x && x.embed !== true && x.enabled !== false)
+                const visionSlots = llmSlots.filter((x) => x.role === 'vision' || !!x.mmproj)
+                const scannedImgModels = (ctx.s && ctx.s.media && ctx.s.media.image && Array.isArray(ctx.s.media.image.models))
+                  ? ctx.s.media.image.models
+                  : []
+                const scannedVidModels = (ctx.s && ctx.s.media && ctx.s.media.video && Array.isArray(ctx.s.media.video.models))
+                  ? ctx.s.media.video.models
+                  : []
+                const sdRt = (ctx.s && ctx.s.sd) || { available: false }
+                const ttsDraft = settings.tts || {}
+                const ttsInfo = ctx.tts || {}
+                const setTts = (k, v) => editSetting('tts', { ...ttsDraft, [k]: v })
+
+                return h('div', { style: { display: 'flex', flexDirection: 'column', gap: 16 } },
+                  h('div', { className: 'hc-form-rows', 'data-testid': 'dnp-tts-settings' },
+                    sectionHead('语音合成与原声克隆（ONNX TTS · /v1/audio/speech）', '紧凑 ONNX/DirectML 运行时，零 Python 依赖；支持单/双卡分流。'),
+                    h('div', { className: 'hc-form-row' },
+                      h('div', null,
+                        h('div', { className: 'hc-form-label' }, '启用内置语音克隆引擎'),
+                        h('div', { className: 'hc-form-hint' }, '供 Edge 扩展或 DSH 调用跨语种原声中配。')),
+                      h(Switch, {
+                        id: 'dnp-tts-enabled',
+                        checked: !!ttsDraft.enabled,
+                        disabled: busy,
+                        onChange: (v) => setTts('enabled', v),
+                      })),
+                    h('div', { className: 'hc-form-row' },
+                      h('div', null,
+                        h('div', { className: 'hc-form-label' }, '执行后端'),
+                        h('div', { className: 'hc-form-hint' }, 'DirectML 原生通吃 AMD 与 NVIDIA；纯 CPU 零显存占用。')),
+                      h('select', {
+                        className: 'hc-select', 'data-testid': 'dnp-tts-provider',
+                        value: ttsDraft.provider || 'auto', disabled: busy,
+                        onChange: (e) => setTts('provider', e.target.value),
+                      },
+                      h('option', { value: 'auto' }, '自动（推荐 DirectML）'),
+                      h('option', { value: 'dml' }, 'DirectML（通用 GPU）'),
+                      h('option', { value: 'cuda' }, 'CUDA（仅 NVIDIA）'),
+                      h('option', { value: 'cpu' }, '纯 CPU'))),
+                    (() => {
+                      const prefVal = String(settings.preferredGpu || '').trim().toLowerCase()
+                      const isDual = /^\d+(?:,\d+)+$/.test(prefVal)
+                      const isCpu = prefVal === 'cpu'
+                      const singleGpu = !isDual && !isCpu
+                        ? (prefVal !== '' ? physGpusMedia.find((g, i) => String(g.index ?? i) === prefVal) : physGpusMedia[0])
+                        : null
+                      const list = isDual ? physGpusMedia : (singleGpu ? [singleGpu] : [])
+                      const curVal = ttsDraft.deviceId || ''
+                      return h('div', { className: 'hc-form-row' },
+                        h('div', null,
+                          h('div', { className: 'hc-form-label' }, isDual ? '运行设备（双卡分流）' : '运行设备'),
+                          h('div', { className: 'hc-form-hint' },
+                            ttsInfo.resolvedDevice
+                              ? ('当前生效：' + ttsInfo.resolvedDevice.label + '（' + ttsInfo.resolvedDevice.reason + '）')
+                              : (isDual ? '双卡自动优先副卡，单卡遵循省显存策略自动避让。' : (isCpu ? '当前为纯 CPU 模式，零显存占用。' : '当前为单卡模式，仅列出首选主显卡与 CPU。')))),
+                        h('select', {
+                          className: 'hc-select', 'data-testid': 'dnp-tts-device',
+                          value: curVal, disabled: busy,
+                          onChange: (e) => setTts('deviceId', e.target.value),
+                        },
+                        h('option', { value: '' }, isDual ? '自动（双卡优先副卡，单卡避让主模型）' : '自动'),
+                        h('option', { value: 'cpu' }, 'CPU（零显存占用）'),
+                        list.map((g, idx) => {
+                          const gi = g.index ?? idx
+                          return h('option', { key: 'tts-gpu-' + gi, value: String(gi) }, formatGpuOption(g, idx))
+                        }),
+                        !isDual && curVal && curVal !== 'cpu' && !list.some((g, i) => String(g.index ?? i) === curVal)
+                          ? h('option', { value: curVal }, 'GPU' + curVal + '（当前保存值）')
+                          : null))
+                    })(),
+                    h('div', { className: 'hc-form-row' },
+                      h('div', null,
+                        h('div', { className: 'hc-form-label' }, '空闲自动卸载（秒）'),
+                        h('div', { className: 'hc-form-hint' }, '无合成请求后自动退出释放显存；0 = 常驻。')),
+                      h('input', {
+                        type: 'number', min: 0, max: 86400, step: 30,
+                        className: 'hc-input is-mono', style: { maxWidth: 140 },
+                        value: ttsDraft.idleSec ?? '300', disabled: busy,
+                        onChange: (e) => setTts('idleSec', e.target.value),
+                      }))),
+
+                  h('div', { className: 'hc-form-rows' },
+                    sectionHead('生图引擎', '本地后端扫描 Mods 目录；仅选择外部端点时展开 API 配置。'),
+                    h('div', { className: 'hc-form-row' },
+                      h('div', null,
+                        h('div', { className: 'hc-form-label' }, '生图后端'),
+                        h('div', { className: 'hc-form-hint' }, '选择生图使用的引擎来源。')),
+                      h('select', { className: 'hc-select', value: imgBackend, disabled: busy, onChange: (e) => setImg('backend', e.target.value) },
+                        h('option', { value: 'auto' }, '自动选择'),
+                        h('option', { value: 'sd-cpp' }, '本地 stable-diffusion.cpp'),
+                        h('option', { value: 'openai-compat' }, '外部 OpenAI 兼容端点'),
+                        h('option', { value: 'svg-card' }, '内置图文卡片'))),
+                    (imgBackend === 'sd-cpp' || imgBackend === 'auto')
+                      ? h(React.Fragment, null,
+                        h('div', { className: 'hc-form-row' },
+                          h('div', null,
+                            h('div', { className: 'hc-form-label' }, '生图运行设备'),
+                            h('div', { className: 'hc-form-hint' }, '选择实际运行物理卡，可与主模型 / TTS 分卡并行。')),
+                          h('select', { className: 'hc-select', value: (med.image && med.image.deviceId) || '', disabled: busy, onChange: (e) => setImg('deviceId', e.target.value) },
+                            (() => {
+                              const prefVal = String(settings.preferredGpu || '').trim().toLowerCase()
+                              const isDual = /^\d+(?:,\d+)+$/.test(prefVal)
+                              const isCpu = prefVal === 'cpu'
+                              const singleGpu = !isDual && !isCpu
+                                ? (prefVal !== '' ? physGpusMedia.find((g, i) => String(g.index ?? i) === prefVal) : physGpusMedia[0])
+                                : null
+                              const list = isDual ? physGpusMedia : (singleGpu ? [singleGpu] : [])
+                              const curVal = (med.image && med.image.deviceId) || ''
+                              return h(React.Fragment, null,
+                                h('option', { value: '' }, '自动'),
+                                list.map((g, idx) => {
+                                  const gi = g.index ?? idx
+                                  return h('option', { key: 'ig-' + gi, value: String(gi) }, formatGpuOption(g, idx))
+                                }),
+                                h('option', { value: 'cpu' }, 'CPU（零显存占用）'),
+                                !isDual && curVal && curVal !== 'cpu' && !list.some((g, i) => String(g.index ?? i) === curVal)
+                                  ? h('option', { value: curVal }, 'GPU' + curVal + '（当前保存值）')
+                                  : null)
+                            })())),
+                        h('div', { className: 'hc-form-row' },
+                          h('div', null,
+                            h('div', { className: 'hc-form-label' }, '本地生图模型（扫描 Mods）'),
+                            h('div', { className: 'hc-form-hint' }, scannedImgModels.length ? ('已在 Mods 目录发现 ' + scannedImgModels.length + ' 个生图模型。') : '未在 Mods 目录发现 .safetensors / .ckpt / 扩散 GGUF 模型。')),
+                          h('div', { style: { display: 'flex', gap: 6, alignItems: 'center' } },
+                            h('select', { className: 'hc-select', value: (med.image && med.image.model) || '', disabled: busy || !scannedImgModels.length, onChange: (e) => setImg('model', e.target.value) },
+                              h('option', { value: '' }, scannedImgModels.length ? '自动（第一个模型）' : 'Mods 中暂无生图模型'),
+                              scannedImgModels.map((m) => h('option', { key: m.path, value: m.path }, m.relPath || m.name || m.id))),
+                            h(Btn, { label: '目录', kind: 'ghost', small: true, icon: 'folder', disabled: busy, onClick: () => post('mods/open', {}, '打开 Mods 目录') }))))
+                      : null,
+                    imgBackend === 'sd-cpp'
+                      ? h(React.Fragment, null,
+                        h('div', { className: 'hc-form-row' },
+                          h('div', null,
+                            h('div', { className: 'hc-form-label' }, '托管运行时状态'),
+                            h('div', { className: 'hc-form-hint' },
+                              sdRt.available
+                                ? ('已就绪：' + (sdRt.variant || 'manual') + (sdRt.version ? (' · ' + sdRt.version) : '') + '（可留空下方路径直接自动使用）')
+                                : '尚未安装 stable-diffusion.cpp，可前往「模型 → 推理引擎与更新」一键安装。')),
+                          h(Btn, {
+                            label: sdRt.available ? '管理引擎' : '前往安装',
+                            kind: sdRt.available ? 'secondary' : 'primary', small: true, icon: 'cpu',
+                            onClick: () => { ctx.goto('models'); if (ctx.setModelPane) ctx.setModelPane('runtimes') },
+                          })),
+                        h('div', { className: 'hc-form-row' },
+                          h('div', null,
+                            h('div', { className: 'hc-form-label' }, '覆盖 sd-cli.exe 路径（可选）'),
+                            h('div', { className: 'hc-form-hint' }, '留空自动使用托管安装的 stable-diffusion.cpp。')),
+                          h('input', { type: 'text', className: 'hc-input is-mono', value: (med.image && med.image.exePath) || '', placeholder: '留空自动探测托管引擎', disabled: busy, onChange: (e) => setImg('exePath', e.target.value) })))
+                      : null,
+                    imgBackend === 'openai-compat'
+                      ? h(React.Fragment, null,
+                        h('div', { className: 'hc-form-row' },
+                          h('div', null,
+                            h('div', { className: 'hc-form-label' }, '外部生图端点'),
+                            h('div', { className: 'hc-form-hint' }, '例如 http://127.0.0.1:7860 或云端 OpenAI 兼容 API。')),
+                          h('input', { type: 'text', className: 'hc-input is-mono', value: (med.image && med.image.endpoint) || '', placeholder: 'http://...', disabled: busy, onChange: (e) => setImg('endpoint', e.target.value) })),
+                        h('div', { className: 'hc-form-row' },
+                          h('div', null,
+                            h('div', { className: 'hc-form-label' }, '外部生图模型名'),
+                            h('div', { className: 'hc-form-hint' }, '远程服务要求的 model 字段。')),
+                          h('input', { type: 'text', className: 'hc-input is-mono', value: (med.image && med.image.model) || '', placeholder: '例如 flux-schnell / gpt-image-1', disabled: busy, onChange: (e) => setImg('model', e.target.value) })),
+                        h('div', { className: 'hc-form-row' },
+                          h('div', null,
+                            h('div', { className: 'hc-form-label' }, '外部生图 API Key'),
+                            h('div', { className: 'hc-form-hint' }, (med.image && med.image.hasApiKey) ? '已保存（留空保留原值）。' : '可选，远程服务需要鉴权时填写。')),
+                          h('input', { type: 'password', className: 'hc-input is-mono', value: (med.image && med.image.apiKey) || '', placeholder: (med.image && med.image.hasApiKey) ? '•••• 已保存' : '可留空', disabled: busy, onChange: (e) => setImg('apiKey', e.target.value) })))
+                      : null),
+
+                  h('div', { className: 'hc-form-rows' },
+                    sectionHead('生视频引擎', '支持本地 stable-diffusion.cpp（Wan/LTX）、内置 ffmpeg Ken Burns（纯 CPU 0 显存）或外部端点。'),
+                    h('div', { className: 'hc-form-row' },
+                      h('div', null,
+                        h('div', { className: 'hc-form-label' }, '生视频后端'),
+                        h('div', { className: 'hc-form-hint' }, '选择生视频使用的引擎来源。')),
+                      h('select', { className: 'hc-select', value: vidBackend, disabled: busy, onChange: (e) => setVid('backend', e.target.value) },
+                        h('option', { value: 'auto' }, '自动选择'),
+                        h('option', { value: 'sd-cpp' }, '本地 stable-diffusion.cpp'),
+                        h('option', { value: 'ffmpeg-kenburns' }, '内置 ffmpeg Ken Burns'),
+                        h('option', { value: 'openai-compat' }, '外部生视频端点'))),
+                    (vidBackend === 'sd-cpp' || vidBackend === 'auto')
+                      ? h(React.Fragment, null,
+                        h('div', { className: 'hc-form-row' },
+                          h('div', null,
+                            h('div', { className: 'hc-form-label' }, '生视频运行设备'),
+                            h('div', { className: 'hc-form-hint' }, '选择实际运行物理卡，可与主模型 / TTS 分卡调度。')),
+                          h('select', { className: 'hc-select', value: (med.video && med.video.deviceId) || '', disabled: busy, onChange: (e) => setVid('deviceId', e.target.value) },
+                            (() => {
+                              const prefVal = String(settings.preferredGpu || '').trim().toLowerCase()
+                              const isDual = /^\d+(?:,\d+)+$/.test(prefVal)
+                              const isCpu = prefVal === 'cpu'
+                              const singleGpu = !isDual && !isCpu
+                                ? (prefVal !== '' ? physGpusMedia.find((g, i) => String(g.index ?? i) === prefVal) : physGpusMedia[0])
+                                : null
+                              const list = isDual ? physGpusMedia : (singleGpu ? [singleGpu] : [])
+                              const curVal = (med.video && med.video.deviceId) || ''
+                              return h(React.Fragment, null,
+                                h('option', { value: '' }, '自动'),
+                                list.map((g, idx) => {
+                                  const gi = g.index ?? idx
+                                  return h('option', { key: 'vg-' + gi, value: String(gi) }, formatGpuOption(g, idx))
+                                }),
+                                h('option', { value: 'cpu' }, 'CPU（零显存占用）'),
+                                !isDual && curVal && curVal !== 'cpu' && !list.some((g, i) => String(g.index ?? i) === curVal)
+                                  ? h('option', { value: curVal }, 'GPU' + curVal + '（当前保存值）')
+                                  : null)
+                            })())),
+                        h('div', { className: 'hc-form-row' },
+                          h('div', null,
+                            h('div', { className: 'hc-form-label' }, '本地生视频模型（扫描 Mods）'),
+                            h('div', { className: 'hc-form-hint' }, scannedVidModels.length ? ('已在 Mods 目录发现 ' + scannedVidModels.length + ' 个生视频模型。') : '未在 Mods/Video 或 Mods 目录发现 Wan/LTX 等视频扩散模型。')),
+                          h('div', { style: { display: 'flex', gap: 6, alignItems: 'center' } },
+                            h('select', { className: 'hc-select', value: (med.video && med.video.model) || '', disabled: busy || !scannedVidModels.length, onChange: (e) => setVid('model', e.target.value) },
+                              h('option', { value: '' }, scannedVidModels.length ? '自动（第一个视频模型）' : 'Mods 中暂无生视频模型'),
+                              scannedVidModels.map((m) => h('option', { key: m.path, value: m.path }, m.relPath || m.name || m.id))),
+                            h(Btn, { label: '目录', kind: 'ghost', small: true, icon: 'folder', disabled: busy, onClick: () => post('mods/open', {}, '打开 Mods 目录') }))))
+                      : null,
+                    vidBackend === 'sd-cpp'
+                      ? h('div', { className: 'hc-form-row' },
+                        h('div', null,
+                          h('div', { className: 'hc-form-label' }, '托管运行时状态'),
+                          h('div', { className: 'hc-form-hint' },
+                            sdRt.available
+                              ? ('已就绪：' + (sdRt.variant || 'manual') + (sdRt.version ? (' · ' + sdRt.version) : '') + '（自动复用同一 stable-diffusion.cpp 引擎）')
+                              : '尚未安装 stable-diffusion.cpp，可前往「模型 → 推理引擎与更新」一键安装。')),
+                        h(Btn, {
+                          label: sdRt.available ? '管理引擎' : '前往安装',
+                          kind: sdRt.available ? 'secondary' : 'primary', small: true, icon: 'cpu',
+                          onClick: () => { ctx.goto('models'); if (ctx.setModelPane) ctx.setModelPane('runtimes') },
+                        }))
+                      : null,
+                    vidBackend === 'openai-compat'
+                      ? h(React.Fragment, null,
+                        h('div', { className: 'hc-form-row' },
+                          h('div', null,
+                            h('div', { className: 'hc-form-label' }, '外部生视频端点'),
+                            h('div', { className: 'hc-form-hint' }, '例如局域网另一台机器或云端视频服务。')),
+                          h('input', { type: 'text', className: 'hc-input is-mono', value: (med.video && med.video.endpoint) || '', placeholder: 'http://...', disabled: busy, onChange: (e) => setVid('endpoint', e.target.value) })),
+                        h('div', { className: 'hc-form-row' },
+                          h('div', null,
+                            h('div', { className: 'hc-form-label' }, '外部生视频模型名'),
+                            h('div', { className: 'hc-form-hint' }, '外部生视频端点使用的模型名。')),
+                          h('input', { type: 'text', className: 'hc-input is-mono', value: (med.video && med.video.model) || '', placeholder: '例如 wan2.1 / ltx-video', disabled: busy, onChange: (e) => setVid('model', e.target.value) })),
+                        h('div', { className: 'hc-form-row' },
+                          h('div', null,
+                            h('div', { className: 'hc-form-label' }, '外部生视频 API Key'),
+                            h('div', { className: 'hc-form-hint' }, (med.video && med.video.hasApiKey) ? '已保存（留空保留原值）。' : '可选，远程服务需要鉴权时填写。')),
+                          h('input', { type: 'password', className: 'hc-input is-mono', value: (med.video && med.video.apiKey) || '', placeholder: (med.video && med.video.hasApiKey) ? '•••• 已保存' : '可留空', disabled: busy, onChange: (e) => setVid('apiKey', e.target.value) })))
+                      : null),
+
+                  h('div', { className: 'hc-form-rows' },
+                    sectionHead('视频工作流默认项', '自动脚本撰写、视觉质检、字幕烧录与背景音乐默认值。'),
+                    h('div', { className: 'hc-form-row' },
+                      h('div', null,
+                        h('div', { className: 'hc-form-label' }, '默认文稿模型'),
+                        h('div', { className: 'hc-form-hint' }, '支持跨框架调用（如主 chat 用 Strata、辅助用 CUDA）。')),
+                      h('select', { className: 'hc-select', value: wfCfg.scriptSlot || '', disabled: busy, onChange: (e) => setWf('scriptSlot', e.target.value) },
+                        h('option', { value: '' }, '自动（主 chat）'),
+                        llmSlots.map((sl) => h('option', { key: 'wf-s-' + sl.id, value: sl.id }, (sl.alias || sl.role || sl.id) + ' · ' + (sl.backend || ''))))),
+                    h('div', { className: 'hc-form-row' },
+                      h('div', null,
+                        h('div', { className: 'hc-form-label' }, '默认视觉质检模型'),
+                        h('div', { className: 'hc-form-hint' }, '开启 VLM 质检时调用此槽位审查出图质量。')),
+                      h('select', { className: 'hc-select', value: wfCfg.qaSlot || '', disabled: busy, onChange: (e) => setWf('qaSlot', e.target.value) },
+                        h('option', { value: '' }, visionSlots.length ? '自动（首个视觉模型）' : '无可用视觉模型'),
+                        visionSlots.map((sl) => h('option', { key: 'wf-q-' + sl.id, value: sl.id }, (sl.alias || sl.role || sl.id) + ' · ' + (sl.backend || ''))))),
+                    h('div', { className: 'hc-form-row' },
+                      h('div', null,
+                        h('div', { className: 'hc-form-label' }, '默认硬烧字幕'),
+                        h('div', { className: 'hc-form-hint' }, '将字幕直接烧录进 MP4 画面；关闭则封为软字幕轨。')),
+                      h(Switch, { checked: !!wfCfg.burnSubtitles, disabled: busy, onChange: (v) => setWf('burnSubtitles', !!v), label: '默认硬烧字幕' })),
+                    h('div', { className: 'hc-form-row' },
+                      h('div', null,
+                        h('div', { className: 'hc-form-label' }, '默认背景音乐（BGM）路径'),
+                        h('div', { className: 'hc-form-hint' }, '本机音频文件绝对路径（如 mp3/wav），合成时自动循环混音。')),
+                      h('input', { type: 'text', className: 'hc-input is-mono', value: wfCfg.bgmPath || '', placeholder: '留空不添加 BGM', disabled: busy, onChange: (e) => setWf('bgmPath', e.target.value) }))))
+              })() : null,
+
+              settingsPane === 'download' ? (() => {
+                const dl = settings.download || {}
+                const setDl = (k, v) => editSetting('download', { ...dl, [k]: v })
+                const speedPresets = [
+                  { label: '不限速', val: '0' },
+                  { label: '2 MB/s', val: '2' },
+                  { label: '5 MB/s', val: '5' },
+                  { label: '10 MB/s', val: '10' },
+                  { label: '20 MB/s', val: '20' },
+                  { label: '50 MB/s', val: '50' },
+                ]
+                const curSpeedStr = String(dl.maxSpeedMBps == null ? '0' : dl.maxSpeedMBps)
+                return h('div', { className: 'hc-form-rows' },
+                  h('div', { className: 'hc-form-row' },
+                    h('div', null,
+                      h('div', { className: 'hc-form-label' }, '下载限速（MB/s）'),
+                      h('div', { className: 'hc-form-hint' }, '0 表示不限速；多线程下载共享此总带宽上限，避免占满局域网带宽')),
+                    h('div', { style: { display: 'flex', flexDirection: 'column', gap: 6, alignItems: 'flex-end' } },
+                      h('input', {
+                        id: 'dnp-dl-speed', 'data-testid': 'dnp-dl-speed',
+                        type: 'number', min: 0, max: 10000, step: 0.5,
+                        className: 'hc-input is-mono',
+                        value: curSpeedStr, disabled: busy,
+                        onChange: (e) => setDl('maxSpeedMBps', e.target.value),
+                      }),
+                      h('div', { style: { display: 'flex', flexWrap: 'wrap', gap: 4, justifyContent: 'flex-end' } },
+                        speedPresets.map((p) => h('button', {
+                          key: p.val, type: 'button',
+                          className: 'hc-seg-btn' + (curSpeedStr === p.val ? ' is-active' : ''),
+                          disabled: busy,
+                          onClick: () => setDl('maxSpeedMBps', p.val),
+                        }, p.label))))),
+                  h('div', { className: 'hc-form-row' },
+                    h('div', null,
+                      h('div', { className: 'hc-form-label' }, '并发下载线程数'),
+                      h('div', { className: 'hc-form-hint' }, '0 = 自动（CPU 核心数 50%，上限 6）；网络不稳定或容易被限流时建议调低至 1–4')),
+                    h('select', {
+                      id: 'dnp-dl-threads', 'data-testid': 'dnp-dl-threads',
+                      className: 'hc-select',
+                      value: String(dl.threads == null ? '0' : dl.threads), disabled: busy,
+                      onChange: (e) => setDl('threads', e.target.value),
+                    },
+                    h('option', { value: '0' }, '自动（推荐，上限 6 线程）'),
+                    h('option', { value: '1' }, '1 线程（单连接，最稳）'),
+                    h('option', { value: '2' }, '2 线程'),
+                    h('option', { value: '4' }, '4 线程'),
+                    h('option', { value: '6' }, '6 线程'),
+                    h('option', { value: '8' }, '8 线程'),
+                    h('option', { value: '12' }, '12 线程'),
+                    h('option', { value: '16' }, '16 线程'))),
+                  h('div', { className: 'hc-form-row' },
+                    h('div', null,
+                      h('div', { className: 'hc-form-label' }, '模型下载镜像源'),
+                      h('div', { className: 'hc-form-hint' }, '国内默认使用 hf-mirror；遇到单源限速或抽风时可切换魔搭 ModelScope')),
+                    h('select', {
+                      id: 'dnp-dl-mirror', 'data-testid': 'dnp-dl-mirror',
+                      className: 'hc-select',
+                      value: dl.mirror || 'hf-mirror', disabled: busy,
+                      onChange: (e) => setDl('mirror', e.target.value),
+                    },
+                    h('option', { value: 'hf-mirror' }, 'hf-mirror（HuggingFace 镜像）'),
+                    h('option', { value: 'modelscope' }, 'ModelScope（阿里魔搭）'))),
+                  h('div', { className: 'hc-form-row' },
+                    h('div', null,
+                      h('div', { className: 'hc-form-label' }, '失败自动重试次数'),
+                      h('div', { className: 'hc-form-hint' }, '分片断流或仓库清单遇到 5xx/超时时的自动退避重试次数（0–10）')),
+                    h('input', {
+                      id: 'dnp-dl-retries', 'data-testid': 'dnp-dl-retries',
+                      type: 'number', min: 0, max: 10, step: 1,
+                      className: 'hc-input is-mono',
+                      value: String(dl.retries == null ? '3' : dl.retries), disabled: busy,
+                      onChange: (e) => setDl('retries', e.target.value),
+                    })),
+                  h('div', { className: 'hc-form-row' },
+                    h('div', null,
+                      h('div', { className: 'hc-form-label' }, '意外中断保留断点进度'),
+                      h('div', { className: 'hc-form-hint' }, '开启后，断网或镜像 5xx 会保留 .part 临时文件供一键续传；校验失败仍会自动清理')),
+                    h(Switch, {
+                      id: 'dnp-dl-keep-partial',
+                      checked: dl.keepPartialOnError !== false,
+                      disabled: busy,
+                      onChange: (v) => setDl('keepPartialOnError', v),
+                    })),
+                  h('div', { className: 'hc-form-row' },
+                    h('div', null,
+                      h('div', { className: 'hc-form-label' }, '框架更新镜像前缀（可留空）'),
+                      h('div', { className: 'hc-form-hint' }, '用于 llama.cpp / FLM / Strata / Hub 运行时更新：留空走默认国内镜像，填 off 直连 GitHub')),
+                    h('input', {
+                      id: 'dnp-dl-update-mirror', className: 'hc-input is-mono',
+                      placeholder: '默认国内镜像',
+                      value: settings.updateMirror || '', disabled: busy,
+                      onChange: (e) => editSetting('updateMirror', e.target.value),
+                    })))
+              })() : null,
+
+              settingsPane === 'runtime' ? (() => {
+                const med = settings.media || {}
+                return h('div', { className: 'hc-form-rows' },
+                  h('div', { className: 'hc-form-row' },
+                    h('div', null, h('div', { className: 'hc-form-label' }, '数据目录'), h('div', { className: 'hc-form-hint' }, '模型库与运行时根目录')),
+                    h('input', { className: 'hc-input is-mono', value: settings.dataRoot || '', disabled: busy, onChange: (e) => editSetting('dataRoot', e.target.value) })),
+                  h('div', { className: 'hc-form-row' },
+                    h('div', null, h('div', { className: 'hc-form-label' }, 'Strata 可执行文件'), h('div', { className: 'hc-form-hint' }, '留空自动探测')),
+                    h('input', { className: 'hc-input is-mono', value: settings.strataExe || '', disabled: busy, onChange: (e) => editSetting('strataExe', e.target.value) })),
+                  h('div', { className: 'hc-form-row' },
+                    h('div', null, h('div', { className: 'hc-form-label' }, 'ffmpeg 路径'), h('div', { className: 'hc-form-hint' }, '留空自动探测系统 PATH 或 WinGet 安装位置')),
+                    h('input', { type: 'text', className: 'hc-input is-mono', value: med.ffmpegExe || '', placeholder: '自动探测', disabled: busy, onChange: (e) => editSetting('media', { ...med, ffmpegExe: e.target.value }) })))
+              })() : null))),
+
+        // 悬浮未保存更改 Dock
+        settingsDirty
+          ? h('div', { className: 'hc-save-dock', role: 'status' },
+            h('span', { className: 'hc-save-dock-label' }, h(StatusDot, { tone: 'warn', live: true }), '有未保存的修改'),
+            h(Btn, { label: '还原', kind: 'ghost', small: true, disabled: busy, onClick: resetSettings }),
+            h(Btn, { label: '保存并生效', kind: 'primary', small: true, icon: 'check', disabled: busy || conflict, onClick: saveSettings }))
+          : null)
+    }
+
+    function renderDiagView(ctx) {
+      const { health, busy, conflict, post, absorb, loadDetails, diagnostics, logs, confirming, setConfirming, refresh, refreshMultiSlots, goto } = ctx
+      return h('div', { className: 'hc-view', 'data-screen': 'diag' },
+        h('div', { className: 'hc-diag-stats' },
+          h('div', { className: 'hc-stat-box' },
+            h('span', { className: 'hc-stat-val', style: { color: 'var(--hc-ok)' } }, String(health.ok || 0)),
+            h('span', { className: 'hc-stat-label' }, '正常项')),
+          h('div', { className: 'hc-stat-box' },
+            h('span', { className: 'hc-stat-val', style: { color: health.bad.length ? 'var(--hc-warn)' : 'var(--hc-ink-3)' } }, String(health.bad.length)),
+            h('span', { className: 'hc-stat-label' }, '需注意项')),
+          h('div', { className: 'hc-stat-box' },
+            h('span', { className: 'hc-stat-val' }, String(health.total || 0)),
+            h('span', { className: 'hc-stat-label' }, '总检查项'))),
+
+        h('section', { className: 'hc-card', 'data-testid': 'dnp-health-card' },
+          h('div', { className: 'hc-card-head' },
+            h('div', { className: 'hc-card-title' }, h(Icon, { name: 'shield', size: 15 }), '健康自检'),
+            h('div', { className: 'hc-card-side' },
+              h(Btn, {
+                label: '重新探测', kind: 'secondary', small: true, icon: 'refresh',
+                'data-testid': 'dnp-health-refresh', disabled: busy || conflict,
+                onClick: () => post('health/refresh', {}, '重新探测', (data) => {
+                  if (data && Array.isArray(data.items)) absorb({ health: { items: data.items, generatedAt: data.generatedAt, ok: data.ok } }, true)
+                }),
+              }))),
+          h('div', { className: 'hc-card-body' },
+            health.bad.length
+              ? h('div', { style: { display: 'flex', flexDirection: 'column', gap: 8 } },
+                health.bad.map((it) => h(Banner, {
+                  key: it.id, tone: healthTone(it.state), title: it.label || it.id,
+                  actions: h(Btn, { label: '查看', kind: 'ghost', small: true, onClick: () => goto(it.go || 'settings') }),
+                }, it.detail || '')))
+              : h(Banner, { tone: 'ok', title: '全部自检通过' }, '所有环境检查项当前均处于正常状态。'),
+            h('details', { className: 'hc-fold' },
+              h('summary', null, '展开全部 ' + health.total + ' 项检查明细', h(Icon, { name: 'chevronDown', size: 14 })),
+              h('div', { className: 'hc-fold-body' },
+                health.items.map((it) => h('div', { key: it.id, className: 'dnp-modal-line' },
+                  h('span', { style: { display: 'inline-flex', alignItems: 'center', gap: 8 } }, h(StatusDot, { tone: healthTone(it.state) }), it.label || it.id),
+                  h(Pill, { tone: healthTone(it.state) }, it.state || 'ok'))))))),
+
+        h('section', { className: 'hc-card' },
+          h('div', { className: 'hc-card-head' },
+            h('div', { className: 'hc-card-title' }, h(Icon, { name: 'terminal', size: 15 }), '诊断信息与运行日志'),
+            h('div', { className: 'hc-card-side' },
+              h(Btn, { label: '读取诊断与日志', kind: 'secondary', small: true, 'data-testid': 'dnp-diag-btn', disabled: busy, onClick: loadDetails }),
+              (diagnostics || logs)
+                ? h(Btn, { label: '复制报告', kind: 'ghost', small: true, icon: 'copy', 'data-testid': 'dnp-diag-copy', disabled: busy, onClick: ctx.copyDiagReport })
+                : null,
+              h(Btn, { label: '打开日志目录', kind: 'ghost', small: true, icon: 'folder', disabled: busy, onClick: () => post('logs/open', {}, '打开日志') }),
+              confirming === 'evict'
+                ? h(React.Fragment, null,
+                  h(Btn, { label: '确认回收全部', kind: 'danger', small: true, 'data-testid': 'dnp-evict-confirm', disabled: busy, onClick: () => { setConfirming(''); post('slot/evict', {}, '强制回收槽位', () => { refresh(); refreshMultiSlots() }) } }),
+                  h(Btn, { label: '取消', kind: 'ghost', small: true, onClick: () => setConfirming('') }))
+                : h(Btn, { label: '强制回收', kind: 'danger', small: true, 'data-testid': 'dnp-evict-btn', disabled: busy || conflict, onClick: () => setConfirming('evict') }))),
+          h('div', { className: 'hc-card-body' },
+            diagnostics ? h('pre', { className: 'hc-pre', 'data-testid': 'dnp-diag-pre' }, JSON.stringify(diagnostics, null, 2)) : null,
+            diagnostics && diagnostics.bootLog && Array.isArray(diagnostics.bootLog.lines) && diagnostics.bootLog.lines.length
+              ? h('details', { className: 'hc-fold', 'data-testid': 'dnp-diag-boot-log', style: { marginTop: 10 } },
+                h('summary', null, '开机自启后台日志摘要（最后 ' + diagnostics.bootLog.lines.length + ' 行）', h(Icon, { name: 'chevronDown', size: 14 })),
+                h('div', { className: 'hc-fold-body' },
+                  h('pre', { className: 'hc-pre' }, diagnostics.bootLog.lines.join('\n'))))
+              : null,
+            logs
+              ? (() => {
+                const rawLines = Array.isArray(logs.lines)
+                  ? logs.lines.map((l) => typeof l === 'string' ? l : JSON.stringify(l))
+                  : null
+                if (!rawLines) return h('pre', { className: 'hc-pre', 'data-testid': 'dnp-logs-pre' }, JSON.stringify(logs, null, 2))
+                const lq = String(ctx.logQuery || '').trim().toLowerCase()
+                const onlyWE = !!ctx.logOnlyWarnErr
+                const weRe = /\[(?:error|warn)\]|error|fail|exception|timeout|500|503|507/i
+                const filtered = rawLines.filter((line) => {
+                  if (onlyWE && !weRe.test(line)) return false
+                  if (lq && !line.toLowerCase().includes(lq)) return false
+                  return true
+                })
+                return h(React.Fragment, null,
+                  h('div', { 'data-testid': 'dnp-logs-filter', style: { display: 'flex', flexWrap: 'wrap', gap: 8, alignItems: 'center', margin: '10px 0 8px' } },
+                    h('input', {
+                      type: 'text', className: 'hc-input', style: { maxWidth: 280 },
+                      value: ctx.logQuery || '',
+                      placeholder: '按关键字过滤日志（如 error、strata、cuda）…',
+                      onChange: (e) => ctx.setLogQuery(e.target.value),
+                    }),
+                    h('button', {
+                      type: 'button',
+                      className: 'hc-quick-chip' + (onlyWE ? ' is-active' : ''),
+                      'aria-pressed': onlyWE,
+                      onClick: () => ctx.setLogOnlyWarnErr((v) => !v),
+                    }, '仅错误/警告'),
+                    h('span', { className: 'hc-form-hint', style: { margin: 0 } }, filtered.length + ' / ' + rawLines.length + ' 行')),
+                  h('pre', { className: 'hc-pre', 'data-testid': 'dnp-logs-pre' }, filtered.join('\n') || '（无匹配日志行）'))
+              })()
+              : (!diagnostics ? h('div', { className: 'hc-empty' }, '点击右上「读取诊断与日志」查看运行快照与最近日志。') : null))))
+    }
+
+    /* -------------------------------------------------- Studio & Scheduler --- */
+    function fmtMb(mb) {
+      const n = Number(mb) || 0
+      if (n <= 0) return '0 MB'
+      return n >= 1024 ? (n / 1024).toFixed(1) + ' GB' : Math.round(n) + ' MB'
+    }
+
+    function stageTone(st) {
+      if (st === 'done') return 'ok'
+      if (st === 'running') return 'info'
+      if (st === 'failed') return 'err'
+      return 'idle'
+    }
+
+    function stageLabelText(st) {
+      if (st === 'done') return '已完成'
+      if (st === 'running') return '执行中'
+      if (st === 'failed') return '失败'
+      if (st === 'cancelled') return '已取消'
+      if (st === 'skipped') return '已跳过'
+      return '待执行'
+    }
+
+    function wfStatusTone(st) {
+      if (st === 'done') return 'ok'
+      if (st === 'running') return 'info'
+      if (st === 'awaiting-review') return 'warn'
+      if (st === 'failed') return 'err'
+      if (st === 'cancelled' || st === 'paused') return 'warn'
+      return 'idle'
+    }
+
+    function wfStatusText(st) {
+      if (st === 'done') return '已完成'
+      if (st === 'running') return '生成中'
+      if (st === 'awaiting-review') return '待审分镜'
+      if (st === 'failed') return '失败'
+      if (st === 'cancelled') return '已取消'
+      if (st === 'paused') return '已暂停'
+      return st || '待命'
+    }
+
+    function assetUrlOf(wf, absPath) {
+      if (!wf || !wf.id || !wf.dir || !absPath) return ''
+      const base = String(wf.dir).replace(/\\/g, '/').replace(/\/+$/, '')
+      const full = String(absPath).replace(/\\/g, '/')
+      if (!full.toLowerCase().startsWith(base.toLowerCase() + '/')) return ''
+      const rel = full.slice(base.length + 1)
+      const ver = wf.updatedAt ? ('&v=' + encodeURIComponent(String(wf.updatedAt))) : ''
+      return ROUTE + '/workflow/asset?id=' + encodeURIComponent(wf.id) + '&file=' + encodeURIComponent(rel) + ver
+    }
+
+    function renderSchedulerStrip(ctx) {
+      const sched = (ctx.s && ctx.s.scheduler) || null
+      const budgets = (sched && sched.budgets) || { vramBudgetMB: 0, ramBudgetMB: 0, totalRamMB: 0, freeRamMB: 0 }
+      const rawGpus = (sched && Array.isArray(sched.gpus) && sched.gpus.length) ? sched.gpus : []
+      const rawComputeBase = String((ctx.c && ctx.c.computeBase) || '').trim().toLowerCase()
+      const curBe = String(ctx.currentBackend || (ctx.c && ctx.c.backendPref) || '').trim().toLowerCase()
+      const inferredBase = curBe.endsWith('-cuda') ? 'cuda'
+        : ((curBe.endsWith('-rocm') || curBe.endsWith('-hip')) ? 'rocm'
+          : (curBe.endsWith('-vulkan') ? 'vulkan'
+            : (curBe.endsWith('-sycl') ? 'sycl'
+              : (curBe === 'flm' ? 'npu' : ''))))
+      const effectiveBase = /^(vulkan|cuda|rocm)$/.test(rawComputeBase) ? rawComputeBase : inferredBase
+      const prefGpuRaw = String((ctx.c && ctx.c.preferredGpu) || '').trim().toLowerCase()
+      const physGpus = extractPhysGpus(ctx.health, ctx.backends)
+      const q = (sched && Array.isArray(sched.queue)) ? sched.queue : []
+      const engines = (sched && Array.isArray(sched.engines)) ? sched.engines : []
+      const pool = (sched && sched.pool) || null
+      const caps = (sched && sched.capabilities) || null
+      const drivers = (sched && Array.isArray(sched.drivers)) ? sched.drivers : []
+      const stats = (sched && sched.stats) || {}
+      const hasGpuLoaded = engines.some((e) => e && e.loaded && e.device === 'gpu')
+
+      let gpus = rawGpus
+      if (/^(vulkan|cuda|rocm)$/.test(effectiveBase)) {
+        gpus = gpus.filter((g) => {
+          if (!g) return false
+          const matched = physGpus.find((p) => (p.index != null && g.index != null && Number(p.index) === Number(g.index))
+            || (p.name && g.name && String(p.name).toLowerCase() === String(g.name).toLowerCase()))
+          return evaluateGpuCompatibility(matched || g, effectiveBase, ctx.backends, physGpus).compatible === true
+        })
+      } else if (effectiveBase === 'sycl') {
+        gpus = gpus.filter((g) => {
+          if (!g) return false
+          const matched = physGpus.find((p) => (p.index != null && g.index != null && Number(p.index) === Number(g.index))
+            || (p.name && g.name && String(p.name).toLowerCase() === String(g.name).toLowerCase()))
+          return String((matched || g).vendor || '').toLowerCase() === 'intel'
+        })
+      } else if (effectiveBase === 'npu' && !hasGpuLoaded) {
+        gpus = []
+      }
+      if (prefGpuRaw === 'cpu') {
+        gpus = []
+      } else if (/^\d+(?:,\d+)*$/.test(prefGpuRaw)) {
+        const allowIdx = new Set(prefGpuRaw.split(',').map((x) => x.trim()).filter(Boolean))
+        gpus = gpus.filter((g) => g && (g.index == null || allowIdx.has(String(g.index))))
+      }
+
+      const ramUsed = Math.max(0, (Number(budgets.totalRamMB) || 0) - (Number(budgets.freeRamMB) || 0))
+      const warmUsed = pool ? (Number(pool.warmUsedMB) || 0) : ramUsed
+      const warmBudget = pool ? (Number(pool.warmBudgetMB) || Number(budgets.ramBudgetMB) || 0) : (Number(budgets.totalRamMB) || 0)
+      const warmPct = warmBudget > 0 ? Math.min(100, Math.round((warmUsed / warmBudget) * 100)) : 0
+      const baseFiltered = /^(vulkan|cuda|rocm|sycl|npu)$/.test(effectiveBase) || !!prefGpuRaw
+      const displayTotalPoolMB = baseFiltered
+        ? (gpus.reduce((sum, g) => sum + (Number(g.vramBudgetMB) || Number(g.vramTotalMB) || 0), 0) + warmBudget)
+        : (pool ? Number(pool.totalPoolMB) || 0 : 0)
+      const displayUsedPoolMB = baseFiltered
+        ? (gpus.reduce((sum, g) => sum + (g.realVramUsedMB != null ? Number(g.realVramUsedMB) : (Number(g.usedVramMB) || 0)), 0) + warmUsed)
+        : (pool ? Number(pool.usedPoolMB) || 0 : 0)
+      const loadedAny = engines.some((e) => e.loaded && e.device === 'gpu')
+      const openBreakers = drivers.filter((d) => d && d.breaker && d.breaker.state === 'open')
+      const modLabels = { chat: '对话', vision: '视觉', translate: '翻译', embed: '向量', tts: '语音合成', asr: '语音识别', image: '生图', video: '视频' }
+      const modKeys = caps ? Object.keys(modLabels).filter((k) => caps[k]) : []
+      const showNpuPill = hasNpu(ctx.s) && !!(pool && pool.npuActive)
+      const envBadgeText = /^(vulkan|cuda|rocm|sycl)$/.test(effectiveBase)
+        ? (effectiveBase.toUpperCase() + ' 基底')
+        : (effectiveBase === 'npu' ? 'NPU 环境' : (prefGpuRaw === 'cpu' ? 'CPU 温层' : ''))
+
+      return h('section', { className: 'hc-card hc-sched-card', 'data-testid': 'dnp-scheduler-strip' },
+        h('div', { className: 'hc-card-head' },
+          h('div', { className: 'hc-card-title' },
+            h(Icon, { name: 'cpu', size: 15 }),
+            '统一分层运行池',
+            envBadgeText ? h(Pill, { tone: 'neutral' }, envBadgeText) : null),
+          h('div', { className: 'hc-card-side' },
+            displayTotalPoolMB > 0
+              ? h(Pill, { tone: 'info' }, '总池 ' + fmtMb(displayTotalPoolMB) + '（已用 ' + fmtMb(displayUsedPoolMB) + '）')
+              : null,
+            showNpuPill ? h(Pill, { tone: 'ok', dot: true }, 'NPU 通道活跃') : null,
+            openBreakers.length > 0
+              ? h(React.Fragment, null,
+                h(Pill, { tone: 'warn', dot: true }, openBreakers.length + ' 项驱动熔断'),
+                h(Btn, {
+                  label: '重置熔断', kind: 'secondary', small: true, icon: 'refresh',
+                  disabled: ctx.busy,
+                  onClick: () => ctx.post('scheduler/breaker/reset', {}, '重置驱动熔断器', () => ctx.refresh(true)),
+                }))
+              : h(Pill, { tone: loadedAny ? 'info' : 'ok', dot: true }, loadedAny ? '热层运行中' : '热层待命'),
+            h(Btn, {
+              label: '释放显存', kind: 'ghost', small: true, icon: 'zap',
+              disabled: ctx.busy,
+              onClick: () => ctx.post('scheduler/evict', {}, '释放空闲 GPU 资源', () => ctx.refresh(true)),
+            }))),
+        h('div', { className: 'hc-card-body' },
+          h('div', { className: 'hc-gpu-grid' },
+            gpus.map((g) => {
+              const effBudget = Number(g.effectiveBudgetMB) > 0 ? Number(g.effectiveBudgetMB) : (Number(g.vramBudgetMB) || 0)
+              const dispUsed = g.realVramUsedMB != null ? Number(g.realVramUsedMB) : (Number(g.usedVramMB) || 0)
+              const dispDenom = g.realVramUsedMB != null && Number(g.vramTotalMB) > 0 ? Number(g.vramTotalMB) : effBudget
+              const pct = dispDenom > 0 ? Math.min(100, Math.round((dispUsed / dispDenom) * 100)) : 0
+              const activeL = g.activeLeases && g.activeLeases[0]
+              const loadedNames = (g.loadedEngines || []).map((e) => e.label)
+              const extNote = Number(g.externalVramMB) > 0 ? (' · 外部 ' + fmtMb(g.externalVramMB)) : ''
+              const wmNote = g.watermark === 'critical' ? ' · 高水位' : (g.watermark === 'tight' ? ' · 偏紧' : '')
+              const tierTag = activeL && activeL.placement && activeL.placement.tier === 'hybrid' ? '（混合溢出）' : ''
+              return h('div', { key: g.id, className: 'hc-meter' },
+                h('div', { className: 'hc-meter-top' },
+                  h('span', { className: 'hc-meter-label' }, '热层 GPU' + g.index + ' · ' + (g.name || '显卡')),
+                  h('span', { className: 'hc-meter-val' }, fmtMb(dispUsed) + ' / ' + fmtMb(dispDenom))),
+                h('div', { className: 'hc-progress' },
+                  h('span', { className: 'hc-progress-fill', style: { width: pct + '%' } })),
+                h('div', { className: 'hc-meter-sub' },
+                  (activeL ? ('占用：' + activeL.label + tierTag) : (loadedNames.length ? ('驻留：' + loadedNames.join(' · ')) : '空闲')) + extNote + wmNote))
+            }),
+            h('div', { className: 'hc-meter' },
+              h('div', { className: 'hc-meter-top' },
+                h('span', { className: 'hc-meter-label' }, '温层 · 内存池 RAM'),
+                h('span', { className: 'hc-meter-val' }, fmtMb(warmUsed) + ' / ' + fmtMb(warmBudget))),
+              h('div', { className: 'hc-progress' },
+                h('span', { className: 'hc-progress-fill is-ram', style: { width: warmPct + '%' } })),
+              h('div', { className: 'hc-meter-sub' },
+                '系统剩余 ' + fmtMb(budgets.freeRamMB) +
+                ' · ' + (sched && sched.preemptPolicy === 'queue' ? '严格排队' : sched && sched.preemptPolicy === 'preempt' ? '立即抢占' : '安全点插队') +
+                ' · 排队 ' + q.length +
+                ((Number(stats.spills) || Number(stats.demotions)) ? (' · 溢出 ' + (stats.spills || 0) + ' / 降级 ' + (stats.demotions || 0)) : '')))),
+          modKeys.length > 0
+            ? h('div', { style: { display: 'flex', flexWrap: 'wrap', gap: 6, marginTop: 10, paddingTop: 8, borderTop: '1px solid var(--hc-line, rgba(255,255,255,.08))' } },
+              modKeys.map((k) => {
+                const c = caps[k]
+                const tone = !c.healthy ? 'warn' : (c.busy ? 'info' : (c.loaded ? 'ok' : 'idle'))
+                const suffix = !c.healthy ? ' · 熔断' : (c.busy ? ' · 忙' : (c.loaded ? ' · 驻留' : ''))
+                const modDrivers = drivers.filter((d) => d && Array.isArray(d.modalities) && d.modalities.includes(k))
+                const titleMsg = modDrivers.map((d) => {
+                  const lf = d.breaker && d.breaker.lastFailure
+                  return d.label + (d.breaker && d.breaker.state === 'open' ? ('（熔断' + (lf && lf.message ? '：' + lf.message : '') + '）') : (c.busy ? '（运行中）' : (c.loaded ? '（已驻留）' : '（待命）')))
+                }).join('；')
+                return h(Pill, { key: 'mod-' + k, tone, dot: c.loaded || !c.healthy, title: titleMsg || undefined }, modLabels[k] + suffix)
+              }))
+            : null))
+    }
+
+    function StudioShotCard(props) {
+      const { sh, activeWf, ctx } = props
+      const [editing, setEditing] = useState(false)
+      const [form, setForm] = useState({
+        title: sh.title || '',
+        narration: sh.narration || '',
+        visualPrompt: sh.visualPrompt || '',
+        durationSec: String(sh.durationSec || 4),
+        motion: sh.motion || 'zoom-in',
+      })
+      const thumbUrl = assetUrlOf(activeWf, sh.framePath)
+      const audioUrl = assetUrlOf(activeWf, sh.audioPath)
+
+      const startEdit = () => {
+        setForm({
+          title: sh.title || '',
+          narration: sh.narration || '',
+          visualPrompt: sh.visualPrompt || '',
+          durationSec: String(sh.durationSec || 4),
+          motion: sh.motion || 'zoom-in',
+        })
+        setEditing(true)
+      }
+      const saveEdit = () => {
+        ctx.post('workflow/update-shot', {
+          id: activeWf.id,
+          shotIndex: sh.index,
+          patch: {
+            title: form.title,
+            narration: form.narration,
+            visualPrompt: form.visualPrompt,
+            durationSec: Number(form.durationSec) || 4,
+            motion: form.motion || 'zoom-in',
+          },
+        }, '保存分镜 ' + sh.index, () => {
+          setEditing(false)
+          ctx.refresh(true)
+        })
+      }
+
+      return h('div', { className: 'hc-shot-card' },
+        thumbUrl
+          ? h('div', { className: 'hc-shot-thumb-wrap' },
+            h('img', { className: 'hc-shot-thumb', src: thumbUrl, alt: sh.title || ('镜头 ' + sh.index), loading: 'lazy' }))
+          : null,
+        h('div', { className: 'hc-shot-top' },
+          h('span', { className: 'hc-alias-chip' }, '镜头 ' + String(sh.index).padStart(2, '0')),
+          h(Pill, { tone: sh.clipPath || sh.framePath ? 'ok' : 'idle' }, sh.clipPath ? '视频已出' : sh.framePath ? '画面已出' : '待生成')),
+        editing
+          ? h('div', { className: 'hc-shot-editor' },
+            h('input', { className: 'hc-input', value: form.title, placeholder: '镜头标题', onChange: (e) => setForm((f) => ({ ...f, title: e.target.value })) }),
+            h('textarea', { className: 'hc-textarea', rows: 2, value: form.narration, placeholder: '旁白 / 正文', onChange: (e) => setForm((f) => ({ ...f, narration: e.target.value })) }),
+            h('textarea', { className: 'hc-textarea', rows: 2, value: form.visualPrompt, placeholder: '画面描述 Prompt', onChange: (e) => setForm((f) => ({ ...f, visualPrompt: e.target.value })) }),
+            h('div', { style: { display: 'flex', gap: 6, alignItems: 'center', flexWrap: 'wrap' } },
+              h('input', { type: 'number', min: 1, max: 30, step: 0.5, className: 'hc-input is-mono', style: { maxWidth: 80 }, value: form.durationSec, onChange: (e) => setForm((f) => ({ ...f, durationSec: e.target.value })) }),
+              h('span', { className: 'hc-shot-dur' }, '秒'),
+              h('select', { className: 'hc-select hc-select-sm', value: form.motion || 'zoom-in', onChange: (e) => setForm((f) => ({ ...f, motion: e.target.value })) },
+                h('option', { value: 'zoom-in' }, '推进'),
+                h('option', { value: 'zoom-out' }, '拉远'),
+                h('option', { value: 'pan-left' }, '左移'),
+                h('option', { value: 'pan-right' }, '右移')),
+              h('span', { style: { flex: 1 } }),
+              h(Btn, { label: '取消', kind: 'ghost', small: true, onClick: () => setEditing(false) }),
+              h(Btn, { label: '保存', kind: 'primary', small: true, disabled: ctx.busy, onClick: saveEdit })))
+          : h(React.Fragment, null,
+            h('div', { className: 'hc-shot-title' }, sh.title),
+            h('div', { className: 'hc-shot-body' }, sh.narration || sh.caption || ''),
+            sh.qaNote ? h('div', { className: 'hc-shot-qa' }, 'QA：' + sh.qaNote) : null,
+            audioUrl ? h('audio', { className: 'hc-shot-audio', controls: true, preload: 'none', src: audioUrl }) : null,
+            h('div', { className: 'hc-shot-foot' },
+              h('span', { className: 'hc-shot-dur' }, (sh.durationSec || 3.5) + 's · ' + (sh.motion || 'zoom-in')),
+              h('div', { style: { display: 'flex', gap: 4 } },
+                h(Btn, { label: '编辑', kind: 'ghost', small: true, icon: 'edit', disabled: activeWf.status === 'running' || ctx.busy, onClick: startEdit }),
+                h(Btn, { label: '重做', kind: 'ghost', small: true, icon: 'refresh', disabled: activeWf.status === 'running' || ctx.busy, onClick: () => ctx.post('workflow/retry-shot', { id: activeWf.id, shotIndex: sh.index }, '重做镜头 ' + sh.index, () => ctx.refresh(true)) })))))
+    }
+
+    function renderStudioView(ctx) {
+      const media = (ctx.s && ctx.s.media) || {}
+      const ff = media.ffmpeg || { available: false }
+      const imgSt = media.image || { resolvedBackend: 'svg-card' }
+      const vidSt = media.video || { resolvedBackend: 'ffmpeg-kenburns' }
+      const ttsSt = (ctx.s && ctx.s.tts) || {}
+      const mergedSlots = mergeSlots(ctx.slots, ctx.c && ctx.c.slots)
+      const llmSlots = mergedSlots.filter((x) => x && x.embed !== true && x.enabled !== false)
+      const visionSlots = llmSlots.filter((x) => x.role === 'vision' || !!x.mmproj)
+      const visionSlot = visionSlots[0] || null
+      const workflows = (ctx.s && Array.isArray(ctx.s.workflows)) ? ctx.s.workflows : []
+      const activeWf = workflows.find((w) => w.id === ctx.selectedWfId) || workflows[0] || null
+      const draft = ctx.wfDraft || { prompt: '', kind: 'video', aspect: '16:9', shotCount: 4, scriptSlot: '', speed: '1', enableQa: false, burnSubtitles: false, scriptOnly: false }
+      const setDraft = ctx.setWfDraft
+      const outVideoUrl = activeWf && /\.mp4$/i.test(String(activeWf.outputPath || '')) ? assetUrlOf(activeWf, activeWf.outputPath) : ''
+      const outGalleryUrl = activeWf && /\.html$/i.test(String(activeWf.outputPath || '')) ? assetUrlOf(activeWf, activeWf.outputPath) : ''
+
+      const presets = [
+        { label: '科普短视频', kind: 'video', aspect: '16:9', prompt: '用 4 个镜头通俗解释：为什么双 16G 显卡 + 32G 内存可以同时跑 Strata 大模型与本地 AI 视频工作流。' },
+        { label: '产品图文卡片', kind: 'graphic', aspect: '3:4', prompt: '生成一套「燧心 Hearthcore 开放本地 AI 工坊」产品亮点介绍图文卡片，突出开放接口与分卡调度。' },
+        { label: '竖屏口播', kind: 'video', aspect: '9:16', prompt: '做一个面向开发者的竖屏短视频：如何同时保持外部 OpenAI 兼容接口随时可用与后台长任务自动出片。' },
+      ]
+
+      const imgProg = imgSt && imgSt.progress && imgSt.progress.state === 'running' ? imgSt.progress : null
+      const vidProg = vidSt && vidSt.progress && vidSt.progress.state === 'running' ? vidSt.progress : null
+      const sdProg = vidProg || imgProg
+
+      return h('div', { className: 'hc-studio' },
+        renderSchedulerStrip(ctx),
+        sdProg ? h('section', { className: 'hc-card', 'data-testid': 'dnp-sd-progress' },
+          h('div', { className: 'hc-card-head' },
+            h('div', { className: 'hc-card-title' }, h(Icon, { name: 'spark', size: 15 }), sdProg.label || (vidProg ? '正在生成视频…' : '正在生成图片…'))),
+          h('div', { className: 'hc-card-body' },
+            h('div', { className: 'hc-progress' + (sdProg.percent == null ? ' is-indet' : '') },
+              h('i', { style: sdProg.percent != null ? { width: sdProg.percent + '%' } : undefined })),
+            h('div', { className: 'hc-form-hint' },
+              (sdProg.totalSteps > 0 ? (`第 ${sdProg.step || 0}/${sdProg.totalSteps} 步`) : '扩散推理中…')
+              + (sdProg.percent != null ? (`（${sdProg.percent}%）`) : '')))) : null,
+
+        // 一句话创作台 + 管线模型路由栏
+        h('section', { className: 'hc-card hc-composer-card', 'data-testid': 'dnp-studio-composer' },
+          h('div', { className: 'hc-card-head' },
+            h('div', { className: 'hc-card-title' }, h(Icon, { name: 'wand', size: 15 }), '一句话视频 / 图文创作台'),
+            h('div', { className: 'hc-card-side' },
+              h(Pill, { tone: ff.available ? 'ok' : 'warn' }, ff.available ? 'ffmpeg 就绪' : '缺 ffmpeg'),
+              h(Pill, { tone: 'info' }, '生图：' + imgSt.resolvedBackend),
+              h(Pill, { tone: 'info' }, '视频：' + vidSt.resolvedBackend))),
+          h('div', { className: 'hc-card-body' },
+            h('textarea', {
+              className: 'hc-textarea hc-composer-box',
+              rows: 3,
+              placeholder: '输入一句话指令，例如：用 4 个镜头介绍本地 AI 推理调度器的工作原理，输出 16:9 动态视频…',
+              value: draft.prompt,
+              onChange: (e) => setDraft((d) => ({ ...d, prompt: e.target.value })),
+            }),
+            h('div', { className: 'hc-preset-chips' },
+              presets.map((p) => h('button', {
+                key: p.label,
+                type: 'button',
+                className: 'hc-chip-btn',
+                onClick: () => setDraft((d) => ({ ...d, prompt: p.prompt, kind: p.kind, aspect: p.aspect })),
+              }, p.label))),
+            // 管线模型路由栏（全部 4 类模型 + 设备一键直达）
+            h('div', { className: 'hc-routing-bar' },
+              h('label', { className: 'hc-route-item' },
+                h('span', null, '文稿模型'),
+                h('select', { className: 'hc-select hc-select-sm', value: draft.scriptSlot || '', onChange: (e) => setDraft((d) => ({ ...d, scriptSlot: e.target.value })) },
+                  h('option', { value: '' }, '自动（主 chat）'),
+                  llmSlots.map((sl) => h('option', { key: sl.id, value: sl.id }, (sl.alias || sl.role || sl.id) + ' (' + (sl.backend || '') + ')')))),
+              h('label', { className: 'hc-route-item' },
+                h('span', null, '配音语速'),
+                h('select', { className: 'hc-select hc-select-sm', value: String(draft.speed || '1'), disabled: !(ttsSt.enabled && ttsSt.activeModel), onChange: (e) => setDraft((d) => ({ ...d, speed: e.target.value })) },
+                  h('option', { value: '0.85' }, '0.85x'),
+                  h('option', { value: '1' }, '1.0x'),
+                  h('option', { value: '1.15' }, '1.15x'),
+                  h('option', { value: '1.3' }, '1.3x'))),
+              h('label', { className: 'hc-route-item' },
+                h('span', null, '质检模型'),
+                h('select', { className: 'hc-select hc-select-sm', value: draft.qaSlot || '', disabled: !visionSlot, onChange: (e) => setDraft((d) => ({ ...d, qaSlot: e.target.value })) },
+                  h('option', { value: '' }, visionSlot ? ('自动（' + (visionSlot.alias || visionSlot.id) + '）') : '无视觉模型'),
+                  visionSlots.map((sl) => h('option', { key: sl.id, value: sl.id }, (sl.alias || sl.role || sl.id) + ' (' + (sl.backend || '') + ')')))),
+              h('label', { className: 'hc-route-check' },
+                h('input', { type: 'checkbox', checked: !!draft.enableQa, disabled: !visionSlot, onChange: (e) => setDraft((d) => ({ ...d, enableQa: e.target.checked })) }),
+                h('span', null, '启用 VLM 质检')),
+              h('label', { className: 'hc-route-check' },
+                h('input', {
+                  type: 'checkbox',
+                  checked: draft.burnSubtitles !== undefined ? !!draft.burnSubtitles : !!(ctx.c && ctx.c.workflow && ctx.c.workflow.burnSubtitles),
+                  onChange: (e) => setDraft((d) => ({ ...d, burnSubtitles: e.target.checked })),
+                }),
+                h('span', null, '硬烧字幕')),
+              h('label', { className: 'hc-route-check' },
+                h('input', { type: 'checkbox', checked: !!draft.scriptOnly, onChange: (e) => setDraft((d) => ({ ...d, scriptOnly: e.target.checked })) }),
+                h('span', null, '先审分镜')),
+              h(Btn, {
+                label: '模型/显卡设置', kind: 'ghost', small: true, icon: 'sliders',
+                onClick: () => { if (ctx.goto) ctx.goto('settings'); if (ctx.setSettingsPane) ctx.setSettingsPane('media') },
+              })),
+            h('div', { className: 'hc-routing-bar', style: { marginTop: 6 } },
+              h('label', { className: 'hc-route-item', style: { flex: '1 1 200px' } },
+                h('span', null, 'BGM 音频'),
+                h('input', {
+                  className: 'hc-input is-mono',
+                  style: { minWidth: 140 },
+                  placeholder: '可选：本机 bgm.mp3/wav 路径',
+                  value: draft.bgmPath || '',
+                  onChange: (e) => setDraft((d) => ({ ...d, bgmPath: e.target.value })),
+                })),
+              h('label', { className: 'hc-route-item' },
+                h('span', null, '音量'),
+                h('input', {
+                  type: 'number', min: 0.02, max: 1, step: 0.02,
+                  className: 'hc-input is-mono',
+                  style: { maxWidth: 72 },
+                  value: draft.bgmVolume != null ? draft.bgmVolume : '0.18',
+                  onChange: (e) => setDraft((d) => ({ ...d, bgmVolume: e.target.value })),
+                })),
+              h('label', { className: 'hc-route-item', style: { flex: '1 1 200px' } },
+                h('span', null, '参考音色'),
+                h('input', {
+                  className: 'hc-input is-mono',
+                  style: { minWidth: 140 },
+                  disabled: !(ttsSt.enabled && ttsSt.activeModel),
+                  placeholder: '可选：语音克隆参考 WAV 路径',
+                  value: draft.refAudio || '',
+                  onChange: (e) => setDraft((d) => ({ ...d, refAudio: e.target.value })),
+                }))),
+            h('div', { className: 'hc-composer-bar' },
+              h('div', { className: 'hc-composer-opts' },
+                h('div', { className: 'hc-seg' },
+                  h('button', { type: 'button', className: 'hc-seg-btn' + (draft.kind === 'video' ? ' is-active' : ''), onClick: () => setDraft((d) => ({ ...d, kind: 'video' })) }, h(Icon, { name: 'film', size: 13 }), '视频成片'),
+                  h('button', { type: 'button', className: 'hc-seg-btn' + (draft.kind === 'graphic' ? ' is-active' : ''), onClick: () => setDraft((d) => ({ ...d, kind: 'graphic' })) }, h(Icon, { name: 'image', size: 13 }), '图文卡片')),
+                h('select', { className: 'hc-select hc-select-sm', value: draft.aspect, onChange: (e) => setDraft((d) => ({ ...d, aspect: e.target.value })) },
+                  h('option', { value: '16:9' }, '16:9 横屏'),
+                  h('option', { value: '9:16' }, '9:16 竖屏'),
+                  h('option', { value: '3:4' }, '3:4 图文'),
+                  h('option', { value: '1:1' }, '1:1 方形')),
+                h('select', { className: 'hc-select hc-select-sm', value: String(draft.shotCount), onChange: (e) => setDraft((d) => ({ ...d, shotCount: Number(e.target.value) || 4 })) },
+                  h('option', { value: '3' }, '3 镜'),
+                  h('option', { value: '4' }, '4 镜'),
+                  h('option', { value: '6' }, '6 镜'),
+                  h('option', { value: '8' }, '8 镜'))),
+              h(Btn, {
+                label: draft.scriptOnly ? '先生成分镜' : '开始创作', kind: 'primary', icon: 'play',
+                disabled: ctx.busy || !String(draft.prompt || '').trim(),
+                onClick: () => ctx.post('workflow/start', {
+                  prompt: draft.prompt.trim(),
+                  kind: draft.kind,
+                  aspect: draft.aspect,
+                  shotCount: draft.shotCount,
+                  scriptSlot: draft.scriptSlot || '',
+                  qaSlot: draft.qaSlot || '',
+                  speed: Number(draft.speed) || 1,
+                  refAudio: String(draft.refAudio || '').trim(),
+                  bgmPath: String(draft.bgmPath || '').trim(),
+                  ...(draft.bgmVolume !== '' && draft.bgmVolume != null && Number.isFinite(Number(draft.bgmVolume))
+                    ? { bgmVolume: Number(draft.bgmVolume) }
+                    : {}),
+                  enableQa: !!draft.enableQa,
+                  burnSubtitles: draft.burnSubtitles !== undefined ? !!draft.burnSubtitles : !!(ctx.c && ctx.c.workflow && ctx.c.workflow.burnSubtitles),
+                  scriptOnly: !!draft.scriptOnly,
+                }, '启动创作工作流', (data) => {
+                  if (data && data.project && data.project.id) ctx.setSelectedWfId(data.project.id)
+                  ctx.refresh(true)
+                }),
+              })))),
+
+        // 当前项目阶段批处理流水线 + 内嵌成片预览 + 可编辑分镜画板
+        activeWf
+          ? h('section', { className: 'hc-card', 'data-testid': 'dnp-studio-active' },
+            h('div', { className: 'hc-card-head' },
+              h('div', { className: 'hc-card-title' },
+                h(Icon, { name: activeWf.kind === 'graphic' ? 'image' : 'film', size: 15 }),
+                activeWf.title || activeWf.prompt,
+                h(Pill, { tone: wfStatusTone(activeWf.status), dot: true }, wfStatusText(activeWf.status))),
+              h('div', { className: 'hc-card-side' },
+                activeWf.status === 'awaiting-review'
+                  ? h(Btn, { label: '确认分镜并继续出片', kind: 'primary', small: true, icon: 'play', disabled: ctx.busy, onClick: () => ctx.post('workflow/resume', { id: activeWf.id }, '继续生成音画', () => ctx.refresh(true)) })
+                  : activeWf.status === 'running'
+                    ? h(Btn, { label: '取消', kind: 'danger', small: true, icon: 'stop', disabled: ctx.busy, onClick: () => ctx.post('workflow/cancel', { id: activeWf.id }, '取消工作流', () => ctx.refresh(true)) })
+                    : h(Btn, { label: '断点续跑', kind: 'secondary', small: true, icon: 'refresh', disabled: ctx.busy, onClick: () => ctx.post('workflow/resume', { id: activeWf.id }, '续跑工作流', () => ctx.refresh(true)) }),
+                h(Btn, { label: '打开目录', kind: 'ghost', small: true, icon: 'folder', disabled: ctx.busy, onClick: () => ctx.post('workflow/open-dir', { id: activeWf.id }, '打开项目目录') }))),
+            h('div', { className: 'hc-card-body' },
+              h('div', { className: 'hc-stage-pipeline' },
+                (activeWf.stages || []).map((st, idx) => h('div', { key: st.id, className: 'hc-pipe-step is-' + (st.status || 'pending') },
+                  h('div', { className: 'hc-pipe-num' }, String(idx + 1)),
+                  h('div', { className: 'hc-pipe-info' },
+                    h('div', { className: 'hc-pipe-name' }, st.label),
+                    h('div', { className: 'hc-pipe-note' }, st.note || stageLabelText(st.status)))))),
+              outVideoUrl
+                ? h('div', { className: 'hc-video-preview-wrap' },
+                  h('video', { className: 'hc-video-preview', controls: true, playsInline: true, preload: 'metadata', src: outVideoUrl }))
+                : null,
+              activeWf.outputPath
+                ? h('div', { className: 'hc-output-bar' },
+                  h(Icon, { name: 'check', size: 14 }),
+                  h('span', null, '产物：'),
+                  h('code', { style: { flex: 1, minWidth: 0 } }, activeWf.outputPath),
+                  outGalleryUrl ? h('a', { className: 'hc-btn is-ghost is-sm', href: outGalleryUrl, target: '_blank', rel: 'noreferrer' }, '预览画廊') : null,
+                  h(Btn, { label: '定位文件', kind: 'ghost', small: true, icon: 'folder', disabled: ctx.busy, onClick: () => ctx.post('workflow/open-dir', { id: activeWf.id, selectOutput: true }, '定位成片文件') }))
+                : null,
+              activeWf.shots && activeWf.shots.length
+                ? h('div', { className: 'hc-shot-grid' },
+                  activeWf.shots.map((sh) => h(StudioShotCard, { key: activeWf.id + ':' + sh.index + ':' + (sh.framePath || '') + ':' + (sh.audioPath || ''), sh, activeWf, ctx })))
+                : null))
+          : null,
+
+        // 项目资产库
+        workflows.length
+          ? (() => {
+            const totalProjectBytes = workflows.reduce((acc, w) => acc + (Number(w.diskBytes) || 0), 0)
+            const prunableCount = workflows.filter((w) => ['done', 'failed', 'cancelled'].includes(w.status)).length
+            return h('section', { className: 'hc-card', 'data-testid': 'dnp-studio-projects' },
+              h('div', { className: 'hc-card-head' },
+                h('div', { className: 'hc-card-title' },
+                  h(Icon, { name: 'layers', size: 15 }),
+                  '项目资产库（' + workflows.length + '）'
+                  + (totalProjectBytes > 0 ? (' · 共 ' + hubSizeText(totalProjectBytes)) : '')),
+                prunableCount > 0
+                  ? h('div', { className: 'hc-card-side' },
+                    ctx.confirming === 'wf-prune'
+                      ? h(React.Fragment, null,
+                        h(Btn, { label: '确认清理', kind: 'danger', small: true, 'data-testid': 'dnp-studio-prune-confirm', disabled: ctx.busy, onClick: () => { ctx.setConfirming(''); ctx.post('workflow/prune', {}, '清理已结束项目', () => ctx.refresh(true)) } }),
+                        h(Btn, { label: '取消', kind: 'ghost', small: true, disabled: ctx.busy, onClick: () => ctx.setConfirming('') }))
+                      : h(Btn, { label: '清理已结束（' + prunableCount + '）', kind: 'ghost', small: true, icon: 'trash', 'data-testid': 'dnp-studio-prune', disabled: ctx.busy, onClick: () => ctx.setConfirming('wf-prune') }))
+                  : null),
+              h('div', { className: 'hc-card-body hc-project-list' },
+                workflows.map((w) => h('div', {
+                  key: w.id,
+                  className: 'hc-project-row' + (activeWf && activeWf.id === w.id ? ' is-selected' : ''),
+                  onClick: () => ctx.setSelectedWfId(w.id),
+                },
+                  h('div', { className: 'hc-project-main' },
+                    h('div', { className: 'hc-project-title' },
+                      h(Pill, { tone: w.kind === 'graphic' ? 'info' : 'ok' }, w.kind === 'graphic' ? '图文' : '视频'),
+                      h('span', null, w.title || w.prompt)),
+                    h('div', { className: 'hc-project-sub' },
+                      w.aspect
+                      + ' · ' + ((w.shots && w.shots.length) || w.shotCount) + ' 镜'
+                      + ' · ' + wfStatusText(w.status)
+                      + (Number(w.diskBytes) > 0 ? (' · ' + hubSizeText(w.diskBytes)) : ''))),
+                  h('div', { className: 'hc-project-acts', onClick: (e) => e.stopPropagation() },
+                    h(Btn, { label: '目录', kind: 'ghost', small: true, icon: 'folder', disabled: ctx.busy, onClick: () => ctx.post('workflow/open-dir', { id: w.id }, '打开项目目录') }),
+                    ctx.confirming === 'wf-del:' + w.id
+                      ? h(React.Fragment, null,
+                        h(Btn, { label: '确认删除', kind: 'danger', small: true, disabled: ctx.busy, onClick: () => { ctx.setConfirming(''); ctx.post('workflow/delete', { id: w.id }, '删除项目', () => ctx.refresh(true)) } }),
+                        h(Btn, { label: '取消', kind: 'ghost', small: true, disabled: ctx.busy, onClick: () => ctx.setConfirming('') }))
+                      : h(Btn, { label: '删除', kind: 'ghost', small: true, icon: 'trash', disabled: ctx.busy, onClick: () => ctx.setConfirming('wf-del:' + w.id) }))))))
+          })()
+          : null,
+
+        // 开放原子 API 卡片
+        h('section', { className: 'hc-card', 'data-testid': 'dnp-studio-apis' },
+          h('div', { className: 'hc-card-head' },
+            h('div', { className: 'hc-card-title' }, h(Icon, { name: 'network', size: 15 }), '开放原子接口（外部随时直调，分卡自动礼让）'),
+            h('div', { className: 'hc-card-side' },
+              h(Btn, { label: '测试生图', kind: 'secondary', small: true, icon: 'spark', disabled: ctx.busy, onClick: () => ctx.post('media/image/test', { prompt: '燧心 Hearthcore 开放原子生图测试卡片' }, '测试生图接口') }))),
+          h('div', { className: 'hc-card-body hc-api-grid' },
+            [
+              { method: 'POST', path: '/v1/audio/speech', desc: '语音合成 / 语音克隆（ONNX TTS）' },
+              { method: 'POST', path: '/v1/audio/transcriptions', desc: '本地语音识别（SenseVoice ASR）' },
+              { method: 'POST', path: '/v1/images/generations', desc: '独立生图（sd-cpp / 远程 / 卡片）' },
+              { method: 'POST', path: '/v1/videos/generations', desc: '独立生视频 / 异步任务' },
+              { method: 'GET', path: '/v1/scheduler/status', desc: '分卡显存/内存租约与队列' },
+              { method: 'POST', path: '/v1/workflows/run', desc: '外部一键触发完整工作流' },
+            ].map((ep) => h('div', { key: ep.path, className: 'hc-api-item' },
+              h('span', { className: 'hc-api-method' }, ep.method),
+              h('code', null, ep.path),
+              h('span', { className: 'hc-api-desc' }, ep.desc))))))
+    }
+
+    /* -------------------------------------------------- V4 PanelBody & Boot --- */
     function PanelBody() {
       const [state, setState] = useState(null)
       const [tab, setTab] = useState('start')
-      const [modelPane, setModelPane] = useState('configured')
+      const [modelPane, setModelPane] = useState('library')
+      const [runtimeCategory, setRuntimeCategory] = useState('all')
       const [settingsPane, setSettingsPane] = useState('connect')
-      /** 1.9.115：底部命令栏输入（只本地状态，不落盘） */
-      const [cmdInput, setCmdInput] = useState('')
-      /** 2.0：诊断页先看问题与自检；运行详情（原始 JSON/日志）按需展开，展开时才读取。 */
-      const [diagOpen, setDiagOpen] = useState(false)
-      const [draft, setDraft] = useState({ selected: '', picks: {} })
-      const [settings, setSettings] = useState(null)
-      const [pending, setPending] = useState('')
-      const [slow, setSlow] = useState(false)
+      const [settings, setSettings] = useState(() => settingsFrom({}))
+      const [settingsDirty, setSettingsDirty] = useState(false)
+      const [multiSlots, setMultiSlots] = useState([])
+      const [taskCatalog, setTaskCatalog] = useState([])
+      const [readError, setReadError] = useState('')
+      const [reconnecting, setReconnecting] = useState(false)
       const [error, setError] = useState('')
       const [notice, setNotice] = useState('')
-      const [readError, setReadError] = useState('')
+      const [pending, setPending] = useState('')
+      const [slow, setSlow] = useState(false)
       const [conflict, setConflict] = useState(false)
-      const [selectionDirty, setSelectionDirty] = useState(false)
-      const [settingsDirty, setSettingsDirty] = useState(false)
-      /**
-       * 1.9.84：模型搜索/下载（搜索 → 选量化 → 下载 → 刷新 → 启动）
-       * 1.9.121：搜索结果与量化/文件选择放进弹窗（open=true），不再撑高原卡片；
-       * 状态仍留在这里，避免弹窗关闭后丢失正在下载相关的数据。
-       */
-      const [hub, setHub] = useState({ q: '', open: false, items: [], repo: '', files: [], loading: '', error: '' })
       const [confirming, setConfirming] = useState('')
-      /**
-       * 1.9.120：推理运行时安装版本弹窗。
-       *   { family: 'llamacpp' | 'strata', selected: variantId } | null
-       */
+      const [pendingSwitch, setPendingSwitch] = useState('')
       const [installPicker, setInstallPicker] = useState(null)
-      /**
-       * 1.9.45：待确认的框架切换 `{ id, from, load }`，非空时弹模态确认框。
-       *
-       * 用户要求（原话）：「点击框架立刻弹窗确认是否切换，确认就切，取消就不切。
-       * 而不是给一个选择表单保存切换按钮还非常不显眼。」
-       *
-       * 所以这里的语义是：点单选 **不再只是改草稿**，而是立刻发起一次切换意图，
-       * 由弹窗做最终裁决。取消 → 草稿回滚到 `from`（原选中项），配置一个字不动。
-       *
-       * `from` 必须记下来：用户可能是从「模型调用表」里点「用于启动」进来的，
-       * 那时草稿已经先被 `editSelection` 改过；取消时要退回**真正**的旧值，
-       * 不能只把 selected 置空。
-       */
-      const [pendingSwitch, setPendingSwitch] = useState(null)
-      /**
-       * 1.9.49：模型级启动参数编辑弹窗（用户要求）。
-       *
-       * 用户原话：「这个按钮没用了，改成修改模型启动参数吧，现在正好没地方自定义模型的启动参数」。
-       *
-       * 结构：`{ id, name, value }` —— id 是槽位 id，name 用于标题显示，
-       * value 是输入框草稿（只在弹窗内改，点「保存」才落盘）。
-       * 为 null 表示弹窗关闭。
-       */
-      const [argsEdit, setArgsEdit] = useState(null)
-      /**
-       * 1.9.127：空闲 CD（分钟）设置弹窗。
-       * `{ id, callAs, minutes }`；null = 关闭。保存走 POST slot/idle。
-       */
-      const [idleEdit, setIdleEdit] = useState(null)
-      /**
-       * 1.9.58：是否展开「其他框架的槽位」。
-       *
-       * 换框架现在会把整套槽位迁移过去（1.9.58），于是调用表里会同时出现
-       * 当前框架的 4 行 + 原框架的 4 行。原框架那几行是**有意保留**的
-       * （切回去还在），但全铺在表里就是 8 行、含义还不直观，
-       * 用户上一次正是被这种重复行误导，删掉了唯一可用的槽位。
-       *
-       * 所以默认折叠：主表只显示**当前框架**的槽位，
-       * 其他框架的收在表下面一行折叠条里。
-       */
-      const [showOffBackend, setShowOffBackend] = useState(false)
-      const [download, setDownload] = useState({ url: '', file: '', sha256: '' })
       const [diagnostics, setDiagnostics] = useState(null)
       const [logs, setLogs] = useState(null)
-      const [copiedAt, setCopiedAt] = useState(0)
-      // 1.9.0：无 NPU 时默认藏掉 flm / amd-hybrid。「仍然显示 NPU 框架」只是个内存态开关，
-      // 不写后端配置 —— 用户只是"想看看"，不该因此在他的配置里留下痕迹。
-      // 1.9.15：这个开关现在同时管「没 N 卡的 CUDA」「没 A 卡的 ROCm」，文案改成「仍然显示这些框架」。
-      const [npuRevealed, setNpuRevealed] = useState(false)
-      /**
-       * 1.9.15：多卡提示的"已读"状态。
-       * 用户明确说「一直显示在这还是很扎眼的」——这是**提示**不是错误，允许收起。
-       *
-       * 注意：用**内存态**，不做任何持久化。面板有主题纪律约束
-       * （client-contract 测试禁止源码里出现浏览器本地存储相关标识，
-       * 防止面板偷偷持久化主题状态）；刷新后提示重新出现是可接受的，
-       * 反正它只在多厂商显卡机器上出现，不是天天打扰。
-       */
-      const [multiVendorDismissed, setMultiVendorDismissed] = useState(false)
-      /**
-       * 1.9.17：多模型槽位状态。
-       * 单独拉一次 GET /slots，不塞进 3 秒轮询的 state 里——槽位清单变化很少，
-       * 每次轮询都传一遍是浪费；添加/移除后主动刷新即可。
-       */
-      const [multiSlots, setMultiSlots] = useState([])
-      /**
-       * 1.9.23：改名草稿。{ id, value } 非空时在对应行下方展开一个输入框。
-       * 起因：历史主槽位没有 alias，调用名只能显示模型文件名（用户反馈
-       * 「对话明明是 chat 为什么变成了模型名」）。给个改名入口让它变成用途名。
-       */
-      const [renameDraft, setRenameDraft] = useState(null)
-      /**
-       * 1.9.22：/slots 除 slots 之外的元信息（框架能力边界）。
-       * 单独存一份，避免把 capabilities 混进槽位数组让 map 变得难读。
-       */
-      const [slotsMeta, setSlotsMeta] = useState({
-        currentBackend: '', currentMultiModel: true, currentMaxSlots: null,
-        currentSlotsUsed: 0, currentFullReason: '', capabilities: [],
-        /** 1.9.76：任务目录（后端 model-tasks.mjs 渲染出来的一手数据） */
-        taskCatalog: [], taskCatalogLoaded: false,
-      })
-      /**
-       * 1.9.76：正在编辑「可做的事」的槽位 id（非空时在调用表下方展开勾选面板）。
-       * 勾选结果写回后端的槽位配置（slot/tasks），不改 role / 不改调用名。
-       */
-      const [taskDraft, setTaskDraft] = useState(null)
-      /**
-       * 1.9.24：mmDraft.backend 置空 = 「跟随启动设置」。
-       *
-       * 原来写死 'llamacpp-vulkan'，于是顶部切到 CUDA/ROCm 后，这里仍默认
-       * 往 Vulkan 加模型——用户看到的和实际发生的不一致。置空后由
-       * `draftBackend = mmDraft.backend || curBackend` 决定。
-       */
-      const [mmDraft, setMmDraft] = useState({ endpoint: 'chat', role: 'chat', backend: '', model: '', alias: '' })
+      const [hubQuery, setHubQuery] = useState('')
+      const [hubFilter, setHubFilter] = useState('all')
+      const [hubMirror, setHubMirror] = useState('')
+      const [hubResults, setHubResults] = useState([])
+      const [hubSearching, setHubSearching] = useState(false)
+      const [localModelQuery, setLocalModelQuery] = useState('')
+      const [localModelFilter, setLocalModelFilter] = useState('all')
+      const [logQuery, setLogQuery] = useState('')
+      const [logOnlyWarnErr, setLogOnlyWarnErr] = useState(false)
+      const [hub, setHub] = useState({ open: false, repo: '', loading: false, files: [], pleChoice: 'auto', includeMtp: true, mtpPath: '', includeVision: false, visionPath: '' })
+      const [bootDlg, setBootDlg] = useState(null)
+      const [bootStatus, setBootStatus] = useState(null)
+      const [modals, setModals] = useState({ addSlot: null, args: null, tasks: null, idle: null, rename: null, slotBackend: null, baseWizard: false })
+      const [baseWizardDismissed, setBaseWizardDismissed] = useState(false)
+      const [copied, setCopied] = useState(false)
+
       const gate = useRef({
-        alive: false, seq: 0, gen: 0, read: null, operation: null, pending: false,
-        conflict: false, selectionDirty: false, settingsDirty: false, state: null, security: {},
-        // 1.9.45：`npuRevealed` 的 ref 镜像。轮询回调持有旧闭包，读 state 会拿到
-        // 首帧的 false，导致「仍然显示」之后选择被反复冲掉（见 convergeSelection）。
-        revealed: false,
-        overlay: { ids: [], until: 0 }, events: [], lastRead: 0, slowTimer: null,
-        // 第三轮：异步只读请求的序号保护（旧响应不得覆盖新状态 / 新弹窗）
-        slotsSeq: 0, hubSearchSeq: 0, hubFilesSeq: 0,
+        gen: 0, pending: false, disposed: false, rev: '', csrf: '',
+        readCtl: null, writeCtl: null, hubDlCtl: null, hubDlBusy: false,
+        copyTimer: null, diagSeq: 0, slotsSeq: 0, pollFailCount: 0, hasState: false,
+        overlay: null, slowTimer: null,
+        dirtySettings: false, dirtyKeys: new Set(),
       })
 
+      const s = state || {}
+      const c = s.config || {}
+      const rt = runtimeOf(s)
+      const backends = backendsOf(s)
+      const health = healthOf(s)
+      const updates = updatesOf(s)
+      const inference = s.inference || {}
+      const allModels = modelsOf(s)
+      const npuPresent = hasNpu(s)
+      const busy = !!pending
+      const slots = Array.isArray(rt.slots) ? rt.slots : []
+      const slotReadyCount = slots.filter((x) => x && x.ready === true).length
+      const currentBackend = c.backendPref || inference.selected || (backends.chosen && backends.chosen.id) || ''
+      const isModeInstalled = (m) => {
+        if (!npuPresent && NPU_FRAMEWORKS.indexOf(m.id) >= 0) return false
+        if (m.id === currentBackend) return true
+        if (!state) return true
+        if (String(m.id).startsWith('strata-')) {
+          if (!(backends && backends.strata && backends.strata.available)) return false
+          const instStrata = Array.isArray(c.strataInstalledBackends) ? c.strataInstalledBackends : []
+          if (instStrata.length > 0) return instStrata.indexOf(m.id) >= 0
+          return Array.isArray(backends.strata.variants) && backends.strata.variants.some((v) => v && v.id === m.id && v.installed)
+        }
+        if (m.id === 'amd-hybrid') {
+          const ogaOpt = Array.isArray(inference.options) ? inference.options.find((o) => o && o.id === 'amd-hybrid') : null
+          const ogaInfo = (inference && inference.oga) || null
+          return !!(
+            (ogaOpt && (ogaOpt.installed || ogaOpt.available || ogaOpt.ready))
+            || (ogaInfo && (ogaInfo.installed || ogaInfo.available || ogaInfo.ready))
+            || (s.hybrid && s.hybrid.available)
+            || ((backends && backends.list) || []).some((b) => b && b.id === 'amd-hybrid' && b.installed)
+          )
+        }
+        return ((backends && backends.list) || []).some((b) => b && b.id === m.id && b.installed)
+      }
+      const visibleModes = MODES.filter(isModeInstalled)
+      const view = runtimeView(s, gate.current.overlay)
+      const apiBase = apiBaseOf(s)
+
       function absorb(data, partial) {
-        const g = gate.current
-        if (!g.alive || !data) return
-        const prevState = g.state || {}
-        const mergePart = (key) => (data[key] && typeof data[key] === 'object' && !Array.isArray(data[key]))
-          ? { [key]: { ...((prevState[key] && typeof prevState[key] === 'object' && !Array.isArray(prevState[key])) ? prevState[key] : {}), ...data[key] } }
-          : {}
-        // 第七轮 R7-UI-04：局部 POST 响应中的 inference/runtime/backends/health 只带部分字段，
-        // 浅合并会把 inference.options/oga 等整块冲掉，导致停止/启动后误报运行时未安装。
-        const next = partial
-          ? { ...prevState, ...data, ...mergePart('inference'), ...mergePart('runtime'), ...mergePart('backends'), ...mergePart('health') }
-          : data
-        /**
-         * 1.9.79：**框架更新装完后立刻刷新一次面板**（用户要求「下载安装完成后刷新一次面板」）。
-         *
-         * 后端装完会回写配置（llamaExe / backendPref）并 killAll，但前端只能等下一次 3 秒轮询
-         * 才会看到新 exe；而 `/slots` 是另一条独立请求，更晚才会更新。用户刚看到「已完成」，
-         * 面板上的引擎版本/槽位状态还是旧的，会以为没装好。
-         *
-         * 这里检测 `updates.progress` 的 running → done 迁移，主动拉一次 state 与 /slots。
-         * `updateSettled` 防重：done 状态会保留 10 分钟，不能每轮都刷。
-         */
-        const upStateOf = (v) => String((((v || {}).updates || {}).progress || {}).state || '')
-        const prevUp = upStateOf(g.state)
-        const nextUp = upStateOf(next)
-        if (nextUp === 'done' && prevUp === 'running' && !g.updateSettled) {
-          g.updateSettled = true
-          setTimeout(() => {
-            if (!g.alive) return
-            try { refresh() } catch { /* ignore */ }
-            try { refreshMultiSlots() } catch { /* ignore */ }
-          }, 0)
+        if (!data || typeof data !== 'object' || gate.current.disposed) return
+        if (data.csrfToken) gate.current.csrf = String(data.csrfToken)
+        if (data.rev != null && data.rev !== '') gate.current.rev = String(data.rev)
+        setState((prev) => partial ? { ...(prev || {}), ...data } : data)
+        if (!partial && data.config) {
+          const fresh = settingsFrom(data.config)
+          if (!gate.current.dirtySettings || !gate.current.dirtyKeys || gate.current.dirtyKeys.size === 0) {
+            setSettings(fresh)
+          } else {
+            setSettings((prev) => {
+              const next = { ...fresh }
+              gate.current.dirtyKeys.forEach((k) => { next[k] = prev[k] })
+              return next
+            })
+          }
         }
-        if (nextUp !== 'done') g.updateSettled = false
-        g.state = next
-        if (data.csrfToken) g.security.csrf = data.csrfToken
-        const rev = data.rev || (data.config && data.config.rev)
-        if (rev != null && rev !== '') g.security.rev = rev
-        setState(next)
-        if (!g.selectionDirty) setDraft((d) => convergeSelection(selectionFrom(next), next, d))
-        if (!g.settingsDirty && next.config) setSettings(settingsFrom(next.config))
       }
-      /**
-       * 1.9.0：无 NPU 时把草稿的选中态收敛到唯一的 GPU 模式（优先 Vulkan）。
-       *
-       * 为什么只动草稿、不动配置：
-       *   已保存的 backendPref 可能是 flm/amd-hybrid（换过机器、或 NPU 这次没探到）。
-       *   如果直接把它写回后端，用户会看到"我的配置被面板悄悄改了"——他明明没点保存。
-       *   所以这里只改内存里的 draft，配一个「原选择被隐藏」的提示，等他自己点保存/启动才落盘。
-       *
-       * 只收敛"保存值"：如果 draft 里已经是用户手动选过的状态，不再覆盖（否则用户
-       * 点了「仍然显示」后选回 flm，下一次轮询就会把他的选择冲掉）。
-       */
-      function convergeSelection(sel, snapshot, current) {
-        if (!sel || !sel.selected) return sel
-        if (NPU_FRAMEWORKS.indexOf(sel.selected) < 0) return sel
-        /**
-         * 1.9.45 修：这里原来直接读闭包里的 `npuRevealed`，而 `absorb()` 是**渲染时**
-         * 捕获的箭头函数；轮询的 `refresh()` 回调持有的是旧闭包，读到的永远是
-         * 首次渲染时的 `false`。后果：用户点了「仍然显示这些框架」并选回 flm，
-         * 下一次轮询又把草稿收敛到 vulkan —— 选择在两次轮询之间反复横跳。
-         *
-         * 改用 `gate.current.revealed`（ref，跨渲染恒为最新值）。state 仍保留给
-         * 渲染用（`npuHidden` / `frameVisible` 要读它触发重渲染），两者在
-         * 「仍然显示」的点击处理里同步写入。
-         */
-        const revealed = gate.current.revealed === true
-        if (hasNpu(snapshot) || revealed) return sel
-        const cur = String((current || {}).selected || '')
-        // 草稿已经是用户动过的（≠ 已保存值）就不要覆盖它
-        if (cur && cur !== String((((snapshot || {}).config) || {}).backendPref || '') && cur !== String(((snapshot || {}).inference || {}).selected || '')) {
-          return sel
-        }
-        return { ...sel, selected: NPU_FALLBACK_MODE }
+
+      async function requestJson(suffix, options = {}) {
+        const res = await fetch(ROUTE + '/' + suffix, options)
+        let data = null
+        try { data = await res.json() } catch { data = null }
+        return { res, data }
       }
-      function logEvent(text) {
-        const g = gate.current
-        g.events = [{ at: Date.now(), text }, ...(g.events || [])].slice(0, 8)
-      }
-      async function refresh(manual) {
-        const g = gate.current
-        /**
-         * 1.9.73 修 P1-7：**长任务期间允许只读轮询**。
-         *
-         * 事故现场：点「安装运行时」后，POST runtime/download 要下载几百 MB，
-         * `perform()` 全程 pending，而这一行 `if (g.pending) return`
-         * 把 3 秒轮询整条挡死 → 进度条（数据源 `state.backends.download`）
-         * **永远拿不到数据** → 用户看到界面卡住，只能退出面板重进（重进时才拉一次）。
-         * 这和 1.9.71 修「框架更新」时承认的是同一个坑，但只修了更新那一块。
-         *
-         * 修法：`g.pending` 的保护目的是「别让旧快照覆盖操作中的状态」，
-         * 而 `absorb(data, true)`（merge 模式）本来就只做增量合并、不覆盖草稿。
-         * 所以长任务期间放行轮询是安全的——只是**不让它覆盖用户正在编辑的
-         * 设置草稿**（absorb 第二参 true 已经保证）。真实写操作仍然禁用按钮。
-         *
-         * 只对「已知的长任务」放行，其余保持原样，避免把旧快照问题引回来。
-         */
-        if (!g.alive) return
-        if (g.pending && !g.pollDuringPending) return
-        const seq = ++g.seq
-        const gen = g.gen
-        if (g.read) g.read.abort()
-        const controller = new AbortController()
-        g.read = controller
+
+      async function postQuiet(suffix, payload = {}) {
         try {
-          const data = await request('state', { signal: controller.signal })
-          // 启动/停止确认（gen 变化）之后，任何"启动前发出"的旧响应一律丢弃
-          /**
-           * 1.9.79 修：这里原来只看 `g.pending` —— 与上面 3371 行的放行条件自相矛盾。
-           * 长任务（runtime/download 等）期间 3371 放行了轮询，请求也真的发出去了，
-           * 但响应回来后被这一行按 pending 丢掉：进度条（数据源 state.backends.download）
-           * **永远拿不到数据**。1.9.73 声称修好的「安装中能看到百分比」其实没生效。
-           *
-           * 判据必须与 3371 一致：pending 且**不是**长任务时才丢。
-           * merge 模式（第二参 true）只做增量合并、不覆盖草稿，正是 pending 期间要的语义。
-           */
-          if (!g.alive || seq !== g.seq || (g.pending && !g.pollDuringPending) || gen !== g.gen) return
-          absorb(data, !!(g.pending && g.pollDuringPending))
-          g.lastRead = Date.now()
+          const headers = { 'content-type': 'application/json' }
+          if (gate.current.csrf) headers['x-dsh-npu-csrf'] = gate.current.csrf
+          const { res, data } = await requestJson(suffix, { method: 'POST', headers, body: JSON.stringify(payload || {}) })
+          return { ok: !!(res && res.ok), data }
+        } catch {
+          return { ok: false, data: null }
+        }
+      }
+
+      async function refresh(manual) {
+        if (gate.current.disposed || (gate.current.pending && !manual)) return
+        if (gate.current.readCtl) { try { gate.current.readCtl.abort() } catch {} }
+        const ctl = new AbortController()
+        gate.current.readCtl = ctl
+        const genAtStart = gate.current.gen
+        try {
+          const { res, data } = await requestJson('state', { signal: ctl.signal })
+          if (gate.current.disposed || genAtStart !== gate.current.gen) return
+          if (!res.ok || !data) {
+            gate.current.pollFailCount = (gate.current.pollFailCount || 0) + 1
+            if (!manual && gate.current.hasState && gate.current.pollFailCount < 2) {
+              setReconnecting(true)
+            } else {
+              setReconnecting(false)
+              setReadError('状态读取失败（HTTP ' + res.status + '）')
+            }
+            return
+          }
+          gate.current.pollFailCount = 0
+          gate.current.hasState = true
+          setReconnecting(false)
           setReadError('')
-          // 1.9.17：手动刷新时一并更新多模型槽位（避免又开一个轮询）
-          if (manual) refreshMultiSlots()
+          absorb(data, false)
           if (manual) {
-            g.conflict = false
             setConflict(false)
-            setError('')
-            // 第七轮 R7-UI-01：手动刷新明确以服务器快照为准，清掉脏标记并重载草稿；
-            // 旧实现保留过期草稿 + 最新 baseRev，下一次保存覆盖其他窗口已保存的字段。
-            g.settingsDirty = false
-            setSettingsDirty(false)
-            g.selectionDirty = false
-            setSelectionDirty(false)
-            if (data && data.config) setSettings(settingsFrom(data.config))
-            setDraft((d) => convergeSelection(selectionFrom(data), data, d))
-            setNotice('已刷新状态；未保存的草稿已重置为服务器最新值。')
+            refreshMultiSlots()
+            refreshBootStatus()
           }
         } catch (e) {
-          if (g.alive && seq === g.seq && e.name !== 'AbortError') setReadError('无法获取最新状态：' + errText(e))
+          if (e && e.name === 'AbortError') return
+          if (!gate.current.disposed) {
+            gate.current.pollFailCount = (gate.current.pollFailCount || 0) + 1
+            if (!manual && gate.current.hasState && gate.current.pollFailCount < 2) {
+              setReconnecting(true)
+            } else {
+              setReconnecting(false)
+              setReadError(errText(e))
+            }
+          }
         } finally {
-          if (g.read === controller) g.read = null
+          if (gate.current.readCtl === ctl) gate.current.readCtl = null
         }
       }
+
+      async function refreshMultiSlots() {
+        if (gate.current.disposed) return
+        const seq = (gate.current.slotsSeq || 0) + 1
+        gate.current.slotsSeq = seq
+        try {
+          const { res, data } = await requestJson('slots')
+          if (res.ok && data && !gate.current.disposed && gate.current.slotsSeq === seq) {
+            if (Array.isArray(data.slots)) setMultiSlots(data.slots)
+            if (Array.isArray(data.taskCatalog)) setTaskCatalog(data.taskCatalog)
+          }
+        } catch {}
+      }
+
+      async function refreshBootStatus() {
+        if (gate.current.disposed) return
+        try {
+          const { res, data } = await requestJson('boot/status')
+          if (res.ok && data && !gate.current.disposed) setBootStatus(data)
+        } catch {}
+      }
+
+      async function post(suffix, body, label, onSuccess) {
+        if (gate.current.disposed || gate.current.pending) return
+        const payload = CONFIRM_ROUTES.indexOf(suffix) >= 0 ? { ...(body || {}), confirm: true } : { ...(body || {}) }
+        gate.current.pending = true
+        gate.current.gen += 1
+        setPending(label || suffix)
+        setError('')
+        setSlow(false)
+        if (gate.current.readCtl) { try { gate.current.readCtl.abort() } catch {} }
+        if (gate.current.slowTimer) clearTimeout(gate.current.slowTimer)
+        gate.current.slowTimer = setTimeout(() => { if (!gate.current.disposed && gate.current.pending) setSlow(true) }, SLOW_LOAD_MS)
+        const ctl = new AbortController()
+        gate.current.writeCtl = ctl
+        let autoPollTimer = null
+        if (suffix === 'omni/prepare-and-start') {
+          autoPollTimer = setInterval(() => {
+            if (gate.current.disposed) return
+            requestJson('omni/prepare-status').then(({ res: pr, data: pd }) => {
+              if (!gate.current.disposed && pr.ok && pd && pd.autopilot) {
+                setState((prev) => (prev ? { ...prev, autopilot: pd.autopilot } : prev))
+              }
+            }).catch(() => {})
+          }, 1200)
+        }
+        try {
+          const headers = { 'content-type': 'application/json' }
+          if (gate.current.csrf) headers['x-dsh-npu-csrf'] = gate.current.csrf
+          if (gate.current.rev) headers['x-dsh-npu-base-rev'] = gate.current.rev
+          const { res, data } = await requestJson(suffix, { method: 'POST', headers, body: JSON.stringify(payload), signal: ctl.signal })
+          if (gate.current.disposed) return
+          if (res.status === 409) {
+            const msg = errText((data && data.error) || data)
+            if (/revision|rev|冲突|其他窗口/i.test(msg)) {
+              setConflict(true)
+              setError('配置已在其他窗口修改：请先点击「刷新」同步后再试。')
+            } else {
+              setError(msg)
+            }
+            return
+          }
+          if (!res.ok || (data && data.ok === false)) {
+            setError(errText((data && data.error) || data || ('HTTP ' + res.status)))
+            return
+          }
+          if (data && typeof data === 'object') {
+            if (data.csrfToken) gate.current.csrf = String(data.csrfToken)
+            if (data.rev != null && data.rev !== '') gate.current.rev = String(data.rev)
+            if (data.runtime) {
+              gate.current.gen += 1
+              setState((prev) => ({ ...(prev || {}), runtime: data.runtime, config: data.config || (prev && prev.config) }))
+            }
+          }
+          setNotice((label || '操作') + (data && data.started ? '已开始后台执行，请查看下方进度' : '已完成'))
+          gate.current.pending = false
+          if (typeof onSuccess === 'function') onSuccess(data)
+        } catch (e) {
+          if (e && e.name === 'AbortError') return
+          if (!gate.current.disposed) setError(errText(e))
+        } finally {
+          if (autoPollTimer) { clearInterval(autoPollTimer); autoPollTimer = null }
+          if (gate.current.writeCtl === ctl) {
+            gate.current.pending = false
+            gate.current.writeCtl = null
+            if (gate.current.slowTimer) { clearTimeout(gate.current.slowTimer); gate.current.slowTimer = null }
+            if (!gate.current.disposed) { setPending(''); setSlow(false) }
+          }
+        }
+      }
+
       useEffect(() => {
-        const g = gate.current
-        g.alive = true
+        gate.current.disposed = false
         refresh()
-        // 1.9.17：首次挂载拉一次多模型槽位（之后只在手动刷新/增删后更新，不参与 3 秒轮询）
         refreshMultiSlots()
-        const poll = () => { if (!document.hidden && !g.read) refresh() }
-        const timer = setInterval(poll, 3000)
-        document.addEventListener('visibilitychange', poll)
+        refreshBootStatus()
+        const timer = setInterval(() => {
+          if (!document.hidden && !gate.current.pending) refresh()
+        }, 3000)
+        const onVis = () => { if (!document.hidden && !gate.current.pending) refresh() }
+        document.addEventListener('visibilitychange', onVis)
         return () => {
-          g.alive = false
-          ++g.seq
+          gate.current.disposed = true
           clearInterval(timer)
-          if (g.slowTimer) clearTimeout(g.slowTimer)
-          document.removeEventListener('visibilitychange', poll)
-          if (g.read) g.read.abort()
-          if (g.operation) g.operation.abort()
+          if (gate.current.slowTimer) clearTimeout(gate.current.slowTimer)
+          if (gate.current.copyTimer) { clearTimeout(gate.current.copyTimer); gate.current.copyTimer = null }
+          if (gate.current.readCtl) { try { gate.current.readCtl.abort() } catch {} }
+          if (gate.current.writeCtl) { try { gate.current.writeCtl.abort() } catch {} }
+          if (gate.current.hubDlCtl) { try { gate.current.hubDlCtl.abort() } catch {} }
+          document.removeEventListener('visibilitychange', onVis)
         }
       }, [])
 
-      /**
-       * 1.9.10：操作结果（如「完成 · 已停止推理」）改成**悬浮提示并自动消失**。
-       *
-       * 用户反馈：这类「完成 xxx」原先是页面顶部的一个内联 Note 块，占着一整行、
-       * 不会自己消失，得刷新或做下一个操作才会被顶掉——位置突兀且要手动清理。
-       *
-       * 现在渲染成右下角悬浮 toast：4.2 秒后自动关闭，也支持手动点 × 关掉。
-       * 只对 notice（操作成功回执）生效；error / conflict / readError 这类**必须留住**
-       * 让用户看清楚的问题仍然内联显示，不自动消失（自动消失会让人错过真实故障）。
-       */
-      useEffect(() => {
-        if (!notice) return undefined
-        const timer = setTimeout(() => { if (gate.current.alive) setNotice('') }, 4200)
-        return () => clearTimeout(timer)
-      }, [notice])
-      /** 审计 R2-17：复制成功的「已复制」提示 2.5 秒后自动清除，别一直挂着。 */
-      useEffect(() => {
-        if (!copiedAt) return undefined
-        const timer = setTimeout(() => { if (gate.current.alive) setCopiedAt(0) }, 2500)
-        return () => clearTimeout(timer)
-      }, [copiedAt])
-
-      /**
-       * 1.9.57：操作失败时把错误条**滚进视野**。
-       *
-       * 真实故障：用户点「Vulkan → CUDA」切换，服务端回了 400
-       * 「请先选择该框架的模型」，前端按设计回滚了草稿 —— 于是单选又落回 Vulkan。
-       * 用户看到的是「确认了但没切过去」，完全不知道有报错。
-       *
-       * 原因不是没提示，而是提示的位置：错误条渲染在页签下方（页面顶部），
-       * 而用户正看着「推理模式」卡片（偏下方）。滚一下都算不上「没提示」，
-       * 但确实等于没看见。
-       *
-       * 所以错误出现时把它滚到视口中间。三处防抖：
-       *   ① 只在 error 从空变非空时触发（不打断用户阅读已有错误）；
-       *   ② `scrollIntoView` 不存在时静默跳过（测试环境的假 document 没有它）；
-       *   ③ 行为用 smooth 但包 try/catch —— 某些环境不支持 options 对象。
-       */
-      useEffect(() => {
-        if (!error) return
-        try {
-          const el = document.querySelector('[data-testid="dnp-error"]')
-          if (el && typeof el.scrollIntoView === 'function') {
-            el.scrollIntoView({ block: 'center', behavior: 'smooth' })
-          }
-        } catch { /* 滚动失败不影响错误本身 */ }
-      }, [error])
-
-      /* ---- 请求层：CSRF + 乐观并发 revision ---- */
-      async function request(suffix, opts) {
-        const options = opts || {}
-        const headers = { accept: 'application/json' }
-        const init = { credentials: 'same-origin', headers, signal: options.signal }
-        if (options.body !== undefined) {
-          const security = options.security || {}
-          if (!security.csrf || security.rev == null || security.rev === '') throw new Error('安全上下文未就绪，请先刷新状态。')
-          init.method = 'POST'
-          headers['content-type'] = 'application/json'
-          headers['x-dsh-npu-csrf'] = String(security.csrf)
-          headers['x-dsh-npu-base-rev'] = String(security.rev)
-          init.body = JSON.stringify({ ...options.body, baseRev: security.rev })
-        }
-        const response = await fetch(ROUTE + '/' + suffix, init)
-        let data
-        try { data = await response.json() } catch { throw new Error('服务端返回了无效的 JSON（HTTP ' + response.status + '）。') }
-        if (!response.ok || data.ok === false) {
-          /**
-           * 1.9.60 修：**只有「版本冲突」才是真冲突**，不能把任何 409 都当成它。
-           *
-           * 真机故障（用户截图）：服务端因为「当前框架下别名重复」回了 409，
-           * 客户端却显示「配置已在其他位置修改」，并且按冲突处理 **锁死全部写操作**
-           * ——用户明明什么冲突都没有，却只能点刷新。
-           *
-           * 服务端 409 至少有两种完全不同的含义：
-           *   ① 乐观并发失败（rev 过期）→ 必须锁写、必须先刷新，
-           *      因为继续写会用旧快照覆盖别人的修改；
-           *   ② 业务规则拒绝（别名重复、单模型框架已满、槽位不属于当前框架）→
-           *      改一下参数重试就行，**绝不能锁面板**。
-           *
-           * 区分办法：看服务端给的 message。版本冲突的文案是固定的一类
-           * （历史上出现过「配置已被其他窗口修改」「配置已在其他位置修改」两种写法）；
-           * 其余 409 一律按普通错误展示服务端的原话——那句原话本来就是给用户看的，
-           * 比一句与事实不符的「配置冲突」有用得多。
-           *
-           * 拿不到 message 时按版本冲突处理（保守：宁可让用户刷新一次，
-           * 也不能让他在过期快照上继续写）。
-           */
-          const rawErr = data && data.error
-          const serverMsg = typeof rawErr === 'string' ? rawErr : String((rawErr && rawErr.message) || '')
-          const revConflict = response.status === 409
-            && (!serverMsg || /其他窗口|其他位置/.test(serverMsg))
-          const e = new Error(revConflict
-            ? '配置已在其他位置修改。请点击「刷新」获取最新版本，检查草稿后再保存。'
-            : (serverMsg || errText(data.error || data)))
-          e.status = response.status
-          e.payload = data
-          e.revConflict = revConflict
-          throw e
-        }
-        return data
-      }
-      /**
-       * 1.9.17：拉多模型槽位清单（GET /slots）。
-       * 失败不打扰用户——多模型是可选功能，后端老版本没有这个路由时静默降级。
-       */
-      async function refreshMultiSlots() {
-        try {
-          const g = gate.current
-          const seq = ++g.slotsSeq
-          const data = await request('slots')
-          // 第三轮 UI 竞态：手动刷新/写操作后的多次 /slots 并发时只有最新一次响应可落地。
-          if (!g.alive || seq !== g.slotsSeq) return
-          setMultiSlots(Array.isArray(data && data.slots) ? data.slots : [])
-          /**
-           * 1.9.22：框架能力边界也一起存下来。
-           * 后端没给这些字段时（老版本）退回保守默认：按「支持多模型」处理，
-           * 这样老后端至少不会被 UI 误锁成单模型。
-           */
-          setSlotsMeta({
-            currentBackend: String((data && data.currentBackend) || ''),
-            currentMultiModel: !(data && data.currentMultiModel === false),
-            currentMaxSlots: data && data.currentMaxSlots !== undefined ? data.currentMaxSlots : null,
-            currentSlotsUsed: Number((data && data.currentSlotsUsed) || 0),
-            currentFullReason: String((data && data.currentFullReason) || ''),
-            capabilities: Array.isArray(data && data.capabilities) ? data.capabilities : [],
-            taskCatalog: Array.isArray(data && data.taskCatalog) ? data.taskCatalog : [],
-            /** 1.9.76：任务目录是否已到位（空目录 = 老后端，界面要退回不显示能力胶囊） */
-            taskCatalogLoaded: !!(data && Array.isArray(data.taskCatalog) && data.taskCatalog.length),
-          })
-        } catch { /* 老后端没有 /slots：保持上一次的值即可 */ }
-      }
-      /**
-       * @param {object} [opts] 可选：`{ onFail }` —— 写入失败时回调。
-       *   1.9.45 新增。`perform` 自己吞掉异常（它不 reject），所以调用方要回滚
-       *   乐观更新只能靠这个回调，不能靠 `.catch()`（那样永远不触发）。
-       */
-      async function perform(label, work, onSuccess, isWrite, opts) {
-        const g = gate.current
-        const rt = runtimeOf(g.state)
-        if (g.pending) return
-        if (isWrite !== false) {
-          // 审计 R2-15：旧实现静默 return，按钮漏判 conflict/门禁时用户点击没有任何反馈。
-          // 现在给出明确原因；各写按钮同时补 conflict/门禁禁用。
-          const blocked = g.conflict
-            ? '配置已在其他窗口修改：请先点「刷新」，检查草稿后再保存。'
-            : (rt.switching || (g.state && (g.state.inference || {}).switching))
-              ? '正在切换框架，请等它完成后再操作。'
-              : rt.slots.some((s) => s && (s.starting || (Number(s.busy) || 0) > 0))
-                ? '已有槽位正在处理请求，请等当前请求结束或先停止推理。'
-                : !g.state ? '状态尚未读取完成，请稍候再试。' : ''
-          if (blocked) { setError(blocked); return }
-        }
-        g.pending = true
-        /**
-         * 1.9.73 修 P1-7：长任务（下载/安装）自己要能看到进度，所以**放行只读轮询**。
-         * 判断靠调用方显式声明（见 post(..., { pollDuring: true })），
-         * 不猜时长——猜错了会把「旧快照覆盖草稿」的老问题引回来。
-         */
-        g.pollDuringPending = !!(opts && opts.pollDuring === true)
-        ++g.seq
-        if (g.read) { g.read.abort(); g.read = null }
-        const controller = new AbortController()
-        g.operation = controller
-        setPending(label)
-        setSlow(false)
-        setError('')
-        setNotice('')
-        const slowTimer = setTimeout(() => { if (g.alive && g.pending) setSlow(true) }, SLOW_LOAD_MS)
-        g.slowTimer = slowTimer
-        let needsRevSync = false
-        try {
-          const data = await work(controller.signal, { ...g.security })
-          if (!g.alive) return
-          if (onSuccess) onSuccess(data)
-          if (data && (data.config || data.runtime || data.rev || data.inference)) absorb(data, true)
-          // 第三轮 UI-03：写成功但响应没带回新 rev（旧后端 / 只回 {ok,id} 的端点）时，
-          // 先把最新 /state 拉回来更新 baseRev，再解除 pending；否则紧接着的下一次写会拿旧 rev 自造 409。
-          if (isWrite !== false && !(data && (data.rev || (data.config && data.config.rev)))) needsRevSync = true
-          setNotice(noticeOf(label, data))
-        } catch (e) {
-          if (!g.alive || e.name === 'AbortError') return
-          // 1.9.60：只有版本冲突才锁面板；业务型 409（别名重复等）按普通错误处理
-          if (e.status === 409 && e.revConflict) { g.conflict = true; setConflict(true) }
-          const payload = e.payload || {}
-          const detail = payload.rollbackError || (payload.error && payload.error.rollbackError)
-          /**
-           * 1.9.86：**前后端版本错位**的可读提示。
-           *
-           * 真机现场：面板刷新后拿到了新前端（下载走 `files` 分片数组），
-           * 但 DSH 主进程还是旧后端（只认 `file`），于是报「需要 repo + file」。
-           * 用户只会觉得「功能坏了」。这里把它翻译成可执行的一句话。
-           */
-          const rawMsg = errText(e)
-          const stale = /需要 repo \+ file/.test(rawMsg)
-          setError(rawMsg
-            + (stale ? '（面板已更新、服务端仍是旧代码：请完全退出 DSH 再启动，只刷新页面不够）' : '')
-            + (detail ? ' 回滚失败：' + errText(detail) + '。请停止推理并查看诊断。' : ''))
-          logEvent('操作失败 · ' + label + ' · ' + errText(e))
-          // 1.9.45：把失败交给调用方处理（例如回滚乐观更新的草稿）。
-          if (opts && typeof opts.onFail === 'function') {
-            try { opts.onFail(e) } catch { /* 回调自身的异常不能污染错误处理 */ }
-          }
-        } finally {
-          clearTimeout(slowTimer)
-          if (g.slowTimer === slowTimer) g.slowTimer = null
-          if (g.operation === controller) g.operation = null
-          if (needsRevSync && g.alive && !g.conflict) {
-            g.pollDuringPending = true // 允许 refresh() 在 pending 期间落地最新 rev
-            try { await refresh() } catch { /* refresh 自身已显示读错误 */ }
-          }
-          g.pending = false
-          g.pollDuringPending = false
-          if (g.alive) {
-            setPending('')
-            setSlow(false)
-            refresh()
-          }
-        }
-      }
-      function post(suffix, body, label, onSuccess, opts) {
-        const payload = CONFIRM_ROUTES.indexOf(suffix) >= 0
-          ? { ...(body || {}), confirm: true }
-          : (body || {})
-        return perform(label, (signal, security) => request(suffix, { body: payload, signal, security }), onSuccess, undefined, opts)
-      }
-      function editSelection(id, value) {
-        const g = gate.current
-        g.selectionDirty = true
-        setSelectionDirty(true)
-        setDraft((d) => value === undefined ? { ...d, selected: id } : { selected: id, picks: { ...d.picks, [id]: value } })
-      }
-      function editSetting(key, value, section) {
-        const g = gate.current
-        g.settingsDirty = true
+      function editSetting(key, val) {
+        gate.current.dirtySettings = true
+        if (!gate.current.dirtyKeys) gate.current.dirtyKeys = new Set()
+        gate.current.dirtyKeys.add(key)
         setSettingsDirty(true)
-        setSettings((d) => section ? { ...d, [section]: { ...d[section], [key]: value } } : { ...d, [key]: value })
+        setSettings((prev) => ({ ...prev, [key]: val }))
       }
-      /* ---- 启动 / 停止（含防弹回状态机） ---- */
-      /**
-       * 1.9.0：安装运行时的提示文案。
-       *
-       * 后端 POST runtime/download 现在**直接装 GitHub Release 的最新版**，失败才回退。
-       * 三条来源必须在文案里分开说，尤其是 pinned —— 用户点的是「安装最新版」，
-       * 如果实际装的是内置锁定版本却只回一句"安装成功"，那就是骗人。
-       *   latest   → 已安装 <label> <version>（最新版）
-       *   pinned   → 已安装 <label> <version>（内置回退版：<原因>）
-       *   existing → 未能联网更新，继续使用已有 FastFlowLM <version>（仅 flm 可能）
-       */
-      function installNotice(data) {
-        if (!data) return '安装运行时成功。'
-        const id = String(data.id || '')
-        const mode = modeOf(id)
-        const label = (data.latest && data.latest.label) || (mode ? mode.label : (id || '运行时'))
-        const version = String(data.version || '')
-        const verText = version ? ' ' + version : ''
-        const already = data.already === true ? '（本机已是最新，未重复下载）' : ''
-        const why = data.fallbackReason ? String(data.fallbackReason) : ''
-        if (data.source === 'existing') {
-          return '未能联网更新，继续使用已有 FastFlowLM' + verText + (why ? '（' + why + '）' : '')
-        }
-        if (data.source === 'pinned') {
-          return '已安装 ' + label + verText + '（内置回退版' + (why ? '：' + why : '') + '）' + already
-        }
-        return '已安装 ' + label + verText + '（最新版）' + already
-      }
-      function noticeOf(label, data) {
-        if (label === '启动推理' && data && data.runtime) {
-          const readySlots = (data.runtime.slots || []).filter((x) => x && x.ready)
-          const base = apiBaseOf({ config: data.config || (gate.current.state || {}).config })
-          /**
-           * 1.9.104：**引擎起来 ≠ 模型加载了**。
-           *
-           * router 是懒加载的：点「启动推理」只拉起引擎，权重在首次请求时才读。
-           * 2.0：回执只列用途名（最多 3 个）—— 以前把 6 条完整模型路径塞进 toast，
-           * 在窄窗口里会变成一块遮住整屏的文本墙。
-           */
-          const engine = data.runtime.routers && data.runtime.routers.length ? '引擎已启动' : '已启动'
-          const names = [...new Set(readySlots.map((x) => roleLabelOf(x.role) || modelLeaf(x.model) || x.id).filter(Boolean))]
-          const preview = names.slice(0, 3).join('、') + (names.length > 3 ? ' 等' : '')
-          const head = readySlots.length
-            ? engine + '，' + readySlots.length + ' 个模型已就绪' + (preview ? '：' + preview : '')
-            : engine + '；模型会在首次请求时加载（大模型约 30–60 秒）'
-          return head + (base ? ' · 接入地址 ' + base : '')
-        }
-        // 第六轮 R6-UI-03：后端 stop() 只停进程，不改 runtimeEnabled（1.9.37 起按需启动策略保持）
-        if (label === '停止推理') return '已停止推理引擎（「按需启动」策略保持不变）。'
-        /**
-         * 1.9.70：常驻开关的回执。
-         *
-         * label 是 '常驻 <槽位 id>'（与按钮文案同源，见 renderStart 的 pinLabel），
-         * 所以这里只判前缀；否则会落到最后那句通用的「常驻 main成功。」——
-         * 用户看不懂「成功」指什么，也分不清是打开还是关掉。
-         * 以响应体里的 keepLoaded 为准（没有就按 on 参数），别让回执和后端状态打架。
-         */
-        if (label.indexOf('常驻 ') === 0) {
-          const id = label.slice('常驻 '.length)
-          const body = data || {}
-          const on = body.keepLoaded !== undefined ? body.keepLoaded === true : body.on === true
-          return on
-            ? '已设「' + id + '」为常驻，空闲不再回收。'
-            : '已取消「' + id + '」常驻。'
-        }
-        // 1.9.96：下载完成后给明确回执（带落盘路径），并说明清单已刷新
-        if (label === '下载模型') {
-          const f = data && (data.file || (Array.isArray(data.files) && data.files[0] && data.files[0].file))
-          return f
-            ? '下载完成：' + String(f) + '（模型清单已刷新，可在「模型调用表」里启用）'
-            : '下载完成，模型清单已刷新。'
-        }
-        // 安装运行时：把返回体的 version / source / fallbackReason 拼成一句人话
-        if (label === '安装运行时') return installNotice(data)
-        /**
-         * 1.9.71：框架更新现在是**后台任务**，接口只回 {started:true}；
-         * 不能再说「安装框架更新成功。」——那会让用户以为已经装完了。
-         */
-        if (label === '安装运行时更新' && data && data.started) {
-          return '已开始下载并安装，进度会显示在「运行时更新」卡片里，完成后这里也会提示。'
-        }
-        if (label === '更新 Strata' && data) {
-          if (data.alreadyRunning) return 'Strata 更新已经在进行中；阶段与进度显示在「推理运行时」的 Strata 行（刷新/换标签仍保留）。'
-          if (data.started) return 'Strata 更新任务已启动：阶段和百分比会实时显示在「推理运行时」的 Strata 行（它与当前推理框架无关，不会停止正在跑的推理）。'
-          if (data.ok !== false) return data.version ? 'Strata 已更新，当前版本 ' + data.version + '。' : 'Strata 更新完成。'
-        }
-        // 审计 R2-16：后端会如实返回被托管规则过滤的 ignored / 拒绝的 preset 键；
-        // 旧 UI 从不读它们，仍提示「保存启动参数成功」。现在明确告知用户。
-        if (label === '保存启动参数' && data && typeof data === 'object') {
-          const ignored = Array.isArray(data.ignored) ? data.ignored.map((x) => String(x)).filter(Boolean) : []
-          const rejected = Array.isArray(data.presetRejected) ? data.presetRejected.map((x) => String(x)).filter(Boolean) : []
-          const bits = []
-          if (ignored.length) bits.push('已忽略由插件托管的参数：' + ignored.join(' '))
-          if (rejected.length) bits.push('已忽略无效的预设参数：' + rejected.join('、'))
-          if (bits.length) return '启动参数已保存，但' + bits.join('；') + '。'
-          return '启动参数已保存。'
-        }
-        return label + '成功。' + (data && data.restartRequired ? '部分设置需要重启 DSH 后生效。' : '')
-      }
-      /**
-       * 1.9.15：保存/启动成功后，**立刻用响应里的真实配置重建草稿**。
-       *
-       * 修的真实问题（用户截图）：点「保存并切换」成功，模型下拉框却跳回「请选择模型」。
-       *
-       * 原因是旧代码只清了 `selectionDirty` 标志，然后等下一次 `refresh()` 轮询去 `absorb()`
-       * 重建草稿。这中间有两个坑：
-       *   1. 轮询请求可能在置位前就发出去了，回来时 `absorb` 看到 `selectionDirty` 仍为 true → 跳过重建；
-       *   2. 就算重建了，`absorb` 用的是 `selectionFrom(next)`，而 `picks` 只从 `config.pinned`
-       *      和 **running** 槽位取。保存并切换只写配置、不加载模型，槽位没跑起来，
-       *      一旦 `pinned` 在那次快照里还没更新（或顺序不同），`picks` 就是空的 → 下拉框空。
-       *
-       * 现在：直接用保存响应里的 `config` 落草稿，确定性地把用户刚选的模型留在框里。
-       */
-      function syncDraftFromConfig(data) {
-        const cfg = (data && data.config) || (data && data.state && data.state.config) || null
-        if (!cfg) return
-        const id = String(cfg.backendPref || (data && data.inference && data.inference.selected) || '')
-        if (!id) return
-        const pinned = (cfg.pinned && typeof cfg.pinned === 'object') ? cfg.pinned : {}
-        setDraft((d) => {
-          // 优先用后端确认过的 pinned 值；后端没给就保留用户刚选的那个，别清空
-          const next = { ...d.picks }
-          if (pinned[id]) next[id] = pinned[id]
-          return { selected: id, picks: next }
-        })
-      }
-      function markLaunch(kind, data) {
-        const g = gate.current
-        g.gen += 1
-        const rt = (data && data.runtime) || runtimeOf(g.state)
-        const readyIds = (rt.slots || []).filter((s) => s && s.ready === true).map((s) => s.id)
-        if (kind === 'start' && readyIds.length) g.overlay = { ids: readyIds, until: Date.now() + OVERLAY_MS }
-        if (kind === 'stop') g.overlay = { ids: [], until: 0 }
-        logEvent((kind === 'start' ? '启动确认' : '停止确认') + ' · ' + readyIds.join(', ') + (readyIds.length ? ' ready' : ' 无 ready 槽位'))
-      }
-      function startSelected(source) {
-        // 第三轮 UI-05：底部命令栏/任何非按钮入口也必须遵守与启动按钮相同的门禁。
-        if (busy || conflict || startBlockReason) {
-          if (source === 'command') setError('无法启动推理：' + (conflict ? '存在配置冲突，请先刷新再操作' : (startBlockReason || '当前有操作进行中，请稍候再试')))
-          return
-        }
-        if (!draft.selected) return
-        const id = draft.selected
-        const model = draft.picks[id] || ''
-        const body = { id, load: true }
-        if (id !== 'amd-hybrid' && model) body.model = model
-        post('backend', body, '启动推理', (data) => {
-          gate.current.selectionDirty = false
-          setSelectionDirty(false)
-          // 1.9.15：同「保存并切换」——用响应重建草稿，避免模型框跳回占位
-          syncDraftFromConfig(data)
-          markLaunch('start', data)
-          // 1.9.79：启动后槽位状态变了（ready/port/lastError），调用表要立即刷新
-          refreshMultiSlots()
-          /**
-           * 1.9.104：**启动后立刻拉一次 state**。
-           *
-           * 原来只等下一次 3 秒轮询 —— 而「引擎起来了、模型还没加载」正是用户
-           * 最想立刻看到的那一帧；等 3 秒状态才变，体感就是「点了没反应」。
-           * 现在后端每次 state 都会带上真实的 loadState，拉一次就能显示准。
-           */
-          try { refresh() } catch { /* ignore */ }
-        })
-      }
-      function stopRuntime(source) {
-        if (busy || conflict || stopBlockReason) {
-          if (source === 'command') setError('无法停止推理：' + (conflict ? '存在配置冲突，请先刷新再操作' : (stopBlockReason || '当前有操作进行中，请稍候再试')))
-          return
-        }
-        post('runtime/stop', {}, '停止推理', (data) => {
-          markLaunch('stop', data)
-          // 第六轮 R6-UI-02：调用表(/slots)独立缓存，停止成功后必须重拉，否则仍显示“已加载 · 共享”
-          refreshMultiSlots()
-          // 1.9.104：停止后同样立刻刷新，别让「已停止」和绿灯之间空 3 秒
-          try { refresh() } catch { /* ignore */ }
-        })
-      }
-      /**
-       * 1.9.45：框架切换的**唯一**入口（用户要求：点框架立刻弹窗确认，确认就切、取消就不切）。
-       *
-       * 设计要点，逐条对应踩过的坑：
-       *
-       * 1. **不直接写盘**。点击只把「想切到哪个」放进 `pendingSwitch`，由弹窗裁决。
-       *    这样取消时零副作用——配置和正在跑的推理都不动。
-       *
-       * 2. **`from` 在点击那一刻快照**。因为 `editSelection` 会先把草稿改成新值，
-       *    取消时必须退回到「点之前真正选中的那个」，否则用户取消后看到的是
-       *    一个既没切成功、选中态又对不上的界面。
-       *
-       * 3. **切到当前已在用的框架时直接短路**：不弹窗、不发请求。
-       *    原来点「保存并切换」会真的往 /backend 发一次同值写，触发一次
-       *    无意义的 rev 递增和 `restartRequired` 提示，属于噪音。
-       *
-       * 4. **提交仍走 `post('backend', …)`**，和「启动推理」共用同一个 backend 事务，
-       *    所以 CSRF 头、baseRev、409 冲突处理、busy 互斥全部继承，不另起一套。
-       */
-      function requestSwitch(id) {
-        if (!modeOf(id)) return
-        /**
-         * 已经在用这个框架：不弹窗、不发请求。
-         *
-         * 判据必须同时满足「已保存的 backendPref == 目标」**且**「该框架当前可见」。
-         *
-         * 为什么加上「可见」这个条件（测试抓到的反例）：无 NPU 机器上配置里
-         * 存的是 flm，flm 默认被隐藏、草稿收敛到 llamacpp-vulkan；用户点
-         * 「仍然显示这些框架」把 flm 选回来时，`backendPref` 仍是 flm ——
-         * 只按配置判断就会误认为「已经在用了」，弹窗不出来、点了没反应。
-         * 但实际上这个框架在本机根本不可用，用户点它就是想换过去（哪怕换不成），
-         * 必须弹窗让他看到「运行时尚未就绪」的警告。
-         */
-        const saved = String(((gate.current.state || {}).config || {}).backendPref || '')
-        if (saved === id && frameApplicable(id)) return
-        setPendingSwitch({ id, from: String(draft.selected || '') })
-      }
-      /** 确认切换：写配置（不加载模型），成功后清草稿脏标记并同步真实配置 */
-      function confirmSwitch() {
-        const target = pendingSwitch
-        if (!target) return
-        /**
-         * 审计 R2-14：Enter 快捷键曾绕过 disabled，先乐观修改草稿再被 perform 静默拦截，
-         * 结果没有请求却显示「未保存」并粘住目标框架。门禁不通过时绝不先改草稿，并说明原因。
-         */
-        const g = gate.current
-        const rt = runtimeOf(g.state)
-        const blocked = g.pending
-          ? '有操作正在进行，请稍候再切换框架。'
-          : g.conflict
-            ? '配置已在其他窗口修改：请先点「刷新」，检查草稿后再保存。'
-            : (rt.switching || (g.state && (g.state.inference || {}).switching))
-              ? '正在切换框架，请等它完成。'
-              : rt.slots.some((s) => s && (s.starting || (Number(s.busy) || 0) > 0))
-                ? '已有槽位正在处理请求，请等当前请求结束或先停止推理。'
-                : !g.state ? '状态尚未读取完成，请稍候再试。' : ''
-        if (blocked) { setPendingSwitch(null); setError(blocked); return }
-        const id = target.id
-        const prev = target.from
-        const body = { id, load: false }
-        if (id !== 'amd-hybrid' && draft.picks[id]) body.model = draft.picks[id]
-        setPendingSwitch(null)
-        /**
-         * 乐观更新草稿：先把选中态落到目标框架，再去发请求。
-         *
-         * 为什么不只等响应：`/backend` 的响应体不保证带 `config`（后端在不同路径下
-         * 返回体形态不同，有些只回 `{ok:true}`）。如果只靠 `syncDraftFromConfig`
-         * 重建草稿，那种情况下列表里的单选会「点完没反应」——用户以为没点上。
-         * 先乐观置位，响应真带了 config 再用它收敛，两条路径都对。
-         */
-        setDraft((d) => ({ ...d, selected: id }))
-        gate.current.selectionDirty = true
-        setSelectionDirty(true)
-        post('backend', body, '切换框架', (data) => {
-          gate.current.selectionDirty = false
-          setSelectionDirty(false)
-          syncDraftFromConfig(data)
-          markLaunch('switch', data)
-          /**
-           * 1.9.79 修：切换框架后必须**重新拉一次 /slots**。
-           *
-           * 调用表、并发能力文案、当前框架的槽位清单全部来自 /slots；
-           * 只同步 config 的话，这几次轮询拿到的还是**上一个框架**的快照：
-           * 从 flm 切到 Vulkan 后界面仍然写「当前框架一次只能加载一个模型」，
-           * 旧框架的行冒充成当前框架的行（点「移除」直接 404），
-           * 直到用户手动刷新或增删槽位才会恢复。
-           */
-          refreshMultiSlots()
-        }, {
-          /**
-           * 写盘失败（409 冲突、422 校验、网络错误等）：**必须把乐观更新回滚掉**。
-           *
-           * 不回滚的后果是假象：单选停在「已切到 ROCm」，而配置根本没写进去；
-           * 同时 `selectionDirty` 为 true 会让后续轮询跳过草稿重建，
-           * 于是这个错误状态会一直粘住，直到用户手动刷新。
-           */
-          onFail: () => {
-            if (!gate.current.alive) return
-            setDraft((d) => ({ ...d, selected: prev || d.selected }))
-            // 退回原值后草稿与磁盘一致，脏标记也要撤销，
-            // 让轮询恢复正常、卡片不再挂「未保存」
-            gate.current.selectionDirty = false
-            setSelectionDirty(false)
-          },
-        })
-      }
-      /** 取消切换：草稿回滚到点击前的选中项，配置与运行态一律不动 */
-      function cancelSwitch() {
-        const target = pendingSwitch
-        setPendingSwitch(null)
-        if (!target) return
-        setDraft((d) => ({ ...d, selected: target.from || d.selected }))
-        // 草稿回到原样了，脏标记也要跟着撤销，否则卡片会一直挂着「未保存」
-        const saved = String(((gate.current.state || {}).config || {}).backendPref || '')
-        if (!target.from || target.from === saved) {
-          gate.current.selectionDirty = false
-          setSelectionDirty(false)
-        }
+      function resetSettings() {
+        gate.current.dirtySettings = false
+        if (gate.current.dirtyKeys) gate.current.dirtyKeys.clear()
+        setSettingsDirty(false)
+        setSettings(settingsFrom(c))
       }
       function saveSettings() {
         let patch
-        try { patch = settingsPatch(settings) } catch (e) { setError(errText(e)); return }
-        post('config', { patch }, '保存设置', () => {
-          gate.current.settingsDirty = false
-          setSettingsDirty(false)
-        })
-      }
-      /* ---- 1.9.84：模型搜索 → 选量化 → 下载 ---- */
-      function hubSizeText(bytes) {
-        const n = Number(bytes) || 0
-        if (!n) return ''
-        return n >= 1073741824 ? (n / 1073741824).toFixed(2) + ' GB' : (n / 1048576).toFixed(0) + ' MB'
-      }
-      /** 1.9.92：下载速度（字节/秒 → 人话） */
-      function hubSpeedText(bytesPerSec) {
-        const n = Number(bytesPerSec)
-        if (!Number.isFinite(n) || n <= 0) return ''
-        if (n >= 1048576) return (n / 1048576).toFixed(1) + ' MB/s'
-        return (n / 1024).toFixed(0) + ' KB/s'
-      }
-      function hubCountText(n) {
-        const v = Number(n) || 0
-        return v >= 10000 ? (v / 10000).toFixed(1) + ' 万' : String(v)
-      }
-      /** 搜索模型（只读接口，不走 perform，避免被「有槽位在跑」挡住） */
-      async function hubSearch() {
-        const q = hub.q.trim()
-        if (q.length < 2) { setHub((h) => ({ ...h, error: '关键字至少 2 个字符' })); return }
-        const g = gate.current
-        const seq = ++g.hubSearchSeq
-        g.hubFilesSeq += 1 // 新搜索使旧的选仓库/文件请求失效
-        setHub((h) => ({ ...h, open: true, loading: 'search', error: '', items: [], repo: '', files: [] }))
         try {
-          const data = await request('model/search', { body: { q }, security: gate.current.security })
-          if (!g.alive || seq !== g.hubSearchSeq) return
-          setHub((h) => ({ ...h, items: Array.isArray(data.items) ? data.items : [], loading: '' }))
-        } catch (e) {
-          if (!g.alive || seq !== g.hubSearchSeq) return
-          setHub((h) => ({ ...h, loading: '', error: errText(e) }))
-        }
-      }
-      /** 选一个仓库 → 列出 GGUF 文件（量化/体积） */
-      async function hubPick(repo) {
-        if (!repo) return
-        const g = gate.current
-        const seq = ++g.hubFilesSeq
-        g.hubSearchSeq += 1 // 选仓库后，旧的搜索响应不能再清 loading/覆盖列表
-        setHub((h) => ({ ...h, open: true, loading: 'files', repo, files: [], error: '' }))
-        try {
-          // 1.9.85：同时列 ONNX（落到 Mods/ONNX，与 GGUF 分目录）
-          const data = await request('model/files', { body: { repo, formats: ['gguf', 'onnx'] }, security: gate.current.security })
-          if (!g.alive || seq !== g.hubFilesSeq) return
-          setHub((h) => ({ ...h, files: Array.isArray(data.files) ? data.files : [], loading: '' }))
-        } catch (e) {
-          if (!g.alive || seq !== g.hubFilesSeq) return
-          setHub((h) => ({ ...h, loading: '', error: errText(e) }))
-        }
-      }
-      function hubDownload(file) {
-        const repo = hub.repo
-        if (!repo || !file || !file.path) return
-        const body = { repo }
-        if (file.format === 'ONNX') {
-          // ONNX 模型包：repo 作子目录，多个文件才能凑成一个模型包
-          body.file = file.path
-          body.subdir = repo
-        } else {
-          // GGUF 分片：一次下全（缺一片 llama.cpp 就加载不了）
-          body.files = Array.isArray(file.paths) && file.paths.length ? file.paths : [file.path]
-        }
-        post('model/download', body, '下载模型', () => {
-          setHub((h) => ({ ...h, files: h.files.map((f) => (f.path === file.path ? { ...f, downloaded: true } : f)) }))
-        }, { pollDuring: true })
-      }
-      /** 1.9.121：关闭模型选择弹窗（不丢搜索词，再按回车可重新搜索） */
-      function hubClose() {
-        gate.current.hubSearchSeq += 1
-        gate.current.hubFilesSeq += 1
-        setHub((h) => ({ ...h, open: false, loading: '', error: '', repo: '', files: [] }))
-      }
-      /** 从文件列表返回仓库搜索结果 */
-      function hubBack() {
-        gate.current.hubFilesSeq += 1
-        setHub((h) => ({ ...h, loading: '', error: '', repo: '', files: [] }))
-      }
-      /** 1.9.95：暂停（保留 .part）或取消（删除 .part）当前下载 */
-      async function hubDlAction(pause) {
-        try {
-          await request('model/download/cancel', { body: { pause: !!pause }, security: gate.current.security })
-        } catch (e) {
-          if (gate.current.alive) setError(errText(e))
-        }
-      }
-      /** 1.9.95：继续（后端按 .part 大小自动续传） */
-      function hubResume() {
-        const d = (gate.current.state && gate.current.state.download) || {}
-        // 第七轮 R7-UI-03：直链下载暂停后没有 repo/files，用后端保存的原始 url 续传。
-        const directUrl = String(d.url || '')
-        if (directUrl) {
-          const body = { url: directUrl }
-          if (d.file) body.file = String(d.file).split(/[\\/]/).pop()
-          post('model/download', body, '下载模型', null, { pollDuring: true })
-          return
-        }
-        const repo = String(d.repo || '')
-        const files = Array.isArray(d.files) ? d.files : []
-        if (!repo || !files.length) { setError('继续下载缺少 repo/文件列表，请重新点下载。'); return }
-        post('model/download', { repo, files }, '下载模型', null, { pollDuring: true })
-      }
-      function copyAddress(text) {
-        copyToClipboard(text).then((ok) => {
-          // 审计 R2-17：只有真正复制成功才显示「已复制」；失败不要同时挂成功标签。
-          setCopiedAt(ok ? Date.now() : 0)
-          if (ok) setNotice('已复制接入地址：' + text)
-          else setNotice('复制失败（浏览器未授权剪贴板）：请手动选中并复制地址：' + text)
-        })
-      }
-      function loadDetails() {
-        perform('读取诊断', async (signal) => {
-          const [diag, log] = await Promise.all([request('diagnostics', { signal }), request('logs?tail=100', { signal })])
-          return { diag, log }
-        }, (data) => { setDiagnostics(data.diag); setLogs(data.log) }, false)
-      }
-      function runHealthFix(item) {
-        if (!item || !item.fix) return
-        post(item.fix.suffix, item.fix.body || {}, '重新探测', (data) => {
-          if (data && Array.isArray(data.items)) absorb({ health: { items: data.items, generatedAt: data.generatedAt, ok: data.ok } }, true)
-        })
-      }
-
-      /* ---- 派生值 ---- */
-      const s = state || {}
-      /** 1.9.84：模型下载进度（面板每 3 秒轮询 state，长任务期间也放行） */
-      const dl = (state && state.download) || {}
-      const dlRunning = dl.state === 'running'
-      /** 暂停中也算「有下载活动」（文件行进度条停在暂停位置） */
-      const dlActive = dlRunning || dl.state === 'paused'
-      const dlText = dlRunning
-        ? '下载中 ' + ((Number(dl.got) || 0) / 1048576).toFixed(1) + ' / ' + (dl.total ? (Number(dl.total) / 1048576).toFixed(1) : '?') + ' MB'
-        : ''
-      const c = s.config || {}
-      const inference = s.inference || {}
-      const rt = runtimeOf(s)
-      const slots = rt.slots
-      const view = runtimeView(s, gate.current.overlay)
-      const health = healthOf(s)
-      const backends = backendsOf(s)
-      const sec = securityOf(s)
-      const oga = inference.oga || {}
-      // 1.7.0 一键部署快照：status/steps/nextActions/tail 由后端 lib/oga-install.mjs 产出，
-      // 随 GET state 每 3 秒轮询一起回来，不需要单独轮询接口。
-      const setup = (s.ogaSetup && typeof s.ogaSetup === 'object') ? s.ogaSetup : { status: 'idle', steps: [], nextActions: [], tail: [], current: '' }
-      const setupRunning = setup.status === 'running'
-      const setupSteps = Array.isArray(setup.steps) ? setup.steps : []
-      const setupDone = setupSteps.filter((x) => x && x.state === 'ok').length
-      // 1.8.0 多显卡：结构化 GPU 清单（health.gpu.gpus）与逐后端设备清单（backends.deviceInventory）
-      const gpuInfo = ((health.items || []).find((x) => x && x.id === 'gpu')) || null
-      const gpuRealCount = (gpuInfo && Array.isArray(gpuInfo.gpus) ? gpuInfo.gpus : []).filter((g) => g && !g.virtual && g.vendor).length
-      const deviceInventory = (() => {
-        const inv = (s.backends || {}).deviceInventory
-        return inv && Array.isArray(inv.inventory) ? inv.inventory : []
-      })()
-      // 1.9.0：NPU 门控。npuPresent=true（含"不确定"）时一切照旧；false 时藏 flm / amd-hybrid。
-      // npuHidden = 真的没有 NPU 且用户没点「仍然显示」。
-      const npuPresent = hasNpu(state)
-      const npuHidden = !npuPresent && !npuRevealed
-      /**
-       * 1.9.15：**按硬件能力统一门控**（用户要求）。
-       *
-       * 原来只有 NPU 做了门控，「无 AMD 卡却显示 ROCm」「无 N 卡却显示 CUDA」
-       * 这类不适用项一直摆在运行环境、GPU 设备绑定、推理运行时、引擎与硬件、
-       * 推理模式里，用户看到一堆装不了/用不上的东西。
-       *
-       * 现在统一成一张表，所有页面共用 `frameVisible()`：
-       *   - flm / amd-hybrid → 需要 AMD NPU
-       *   - llamacpp-cuda    → 需要 NVIDIA 卡
-       *   - llamacpp-rocm    → 需要 AMD 卡
-       *   - llamacpp-vulkan  → 永远显示（AMD/Intel/NVIDIA 通吃，是兜底后端）
-       *
-       * **判定要保守**：探测结果缺失/不确定时一律**显示**（做不到"确定没有"就别藏），
-       * 否则探测一失败，用户会以为插件把功能弄丢了。
-       */
-      const gpuVendors = new Set()
-      for (const g of (gpuInfo && Array.isArray(gpuInfo.gpus) ? gpuInfo.gpus : [])) {
-        if (g && !g.virtual && g.vendor) gpuVendors.add(String(g.vendor).toLowerCase())
-      }
-      const hasNvidiaGpu = gpuVendors.has('nvidia')
-      const hasAmdGpu = gpuVendors.has('amd')
-      const hasIntelGpu = gpuVendors.has('intel')
-      // 探测不到任何显卡信息 → 不下"没有"的结论，全部照旧显示
-      const vendorKnown = gpuVendors.size > 0
-      /** 某个框架在当前硬件下是否「适用」（不适用就整行隐藏） */
-      const frameApplicable = (id) => {
-        if (NPU_FRAMEWORKS.indexOf(id) >= 0) return npuPresent || npuRevealed
-        // 厂商门控只在确实探测到显卡时生效；探测失败不隐藏
-        if (!vendorKnown) return true
-        if (id === 'llamacpp-cuda') return hasNvidiaGpu
-        if (id === 'llamacpp-rocm') return hasAmdGpu
-        // 1.9.120：Strata 按后端变体门控；旧 strata 是自动模式，NVIDIA/AMD/Intel 任一真卡即可
-        if (id === 'strata-cuda') return hasNvidiaGpu
-        if (id === 'strata-hip') return hasAmdGpu
-        if (id === 'strata-sycl') return hasIntelGpu
-        if (id === 'strata') return hasNvidiaGpu || hasAmdGpu || hasIntelGpu
-        return true // llamacpp-vulkan 兜底，永远显示
-      }
-      /**
-       * 1.9.48：**没装的框架不该出现在切换列表里**（用户要求）。
-       *
-       * 用户原话：「如果框架没有安装，则切换框架里面也不应该出现」。
-       *
-       * 上一版只做了「硬件能力」门控（有没有 NPU / N 卡 / A 卡），却没管
-       * 「运行时到底装没装」。于是本机明明没装 flm 和 amd-hybrid，
-       * 切换列表里照样列着这两项——点进去才在弹窗里看到一句
-       * 「该框架的运行时尚未就绪」，属于「先让你选，再告诉你选不了」。
-       *
-       * 数据来源：`inference.options[].installed`（后端 `isFile(exe)` 的结果，
-       * 与 `available` 等价）。**只认 installed === false 为「未装」**：
-       *   - `true`  → 装了，显示；
-       *   - `undefined`/缺失（状态还没回来、老版本后端）→ 保守显示，不误藏；
-       *   - `false` → 确定没装，隐藏。
-       *
-       * 例外：**当前已保存的框架即使没装也要显示**。
-       * 否则用户会遇到「当前框架从列表里凭空消失，而且没法切走」——
-       * 配置里存着 flm 但机器上没装时，他需要能看到并主动切到别的框架。
-       * 这条例外也保证了 `checked` 状态不会指向一个不存在的行。
-       */
-      const frameInstalled = (id) => {
-        const o = optionOf(inference, id)
-        // 未探测出结果（状态未到/旧后端）→ 不判死，照常显示
-        if (!o || o.installed === undefined) return true
-        return o.installed !== false
-      }
-      const isCurrentFrame = (id) => String(c.backendPref || '') === String(id)
-      /**
-       * 某个框架当前是否该渲染（硬件适用 + 已安装，当前框架例外保留）。
-       *
-       * 注意：这个判据**只用于「选择/切换」类界面**（切换框架列表、引擎与硬件、
-       * 设备绑定、启动参数等）——因为那里列出来就是为了切换，没装的不该出现。
-       *
-       * **不能**用在「安装/配置」类界面（推理运行时卡片、运行时路径、模型库分组）：
-       * 那些地方正是给用户**去安装**的入口，用未安装当隐藏条件就会
-       * 「因为没装所以不显示安装按钮」——永远装不上。
-       * 那几处请继续用 `frameApplicable()`（只按硬件门控）。
-       */
-      const frameVisible = (id) => {
-        if (!frameApplicable(id)) return false
-        if (isCurrentFrame(id)) return true // 当前框架永远留在列表里，保证能切走
-        return frameInstalled(id)
-      }
-      /** 当前实际会渲染出来的框架（供标题计数、以及判断"还有没有别的可选项"） */
-      const visibleModes = MODES.filter((m) => frameVisible(m.id))
-      /**
-       * 1.9.15：当前被隐藏的框架清单 + 一句能说清原因的提示。
-       * 用户要求「和之前 NPU 逻辑一样」——所以藏的时候必须**明确告诉用户藏了什么、为什么**，
-       * 并留一个"仍然显示"的出口，绝不静默消失。
-       *
-       * 1.9.48：隐藏原因现在有两种，必须分别说清楚：
-       *   ① 硬件不适用（没 NPU / 没 N 卡 / 没 A 卡）→ 可以点「仍然显示」强行看；
-       *   ② 运行时没装（`installed === false`）→ 装了才该出现，这是用户明确要求的，
-       *      不需要「仍然显示」出口（装完自然就出现）。
-       * 混在一起报会让人以为「装了也看不见」，所以拆成两句。
-       */
-      const hiddenByHardware = MODES.filter((m) => !frameApplicable(m.id)).map((m) => m.id)
-      const hiddenByInstall = MODES
-        .filter((m) => frameApplicable(m.id) && !isCurrentFrame(m.id) && !frameInstalled(m.id))
-        .map((m) => m.id)
-      const hiddenFrames = hiddenByHardware.concat(hiddenByInstall)
-      /** 用户点过「仍然显示这些框架」——一个内存态开关，对所有不适用框架统一生效 */
-      const revealAllFrames = npuRevealed
-      /** 短名/别名统一取名（两条提示共用） */
-      const frameLabelOf = (id) => {
-        if (id === 'flm') return 'NPU · FastFlowLM'
-        if (id === 'amd-hybrid') return 'AMD 混合（OGA）'
-        const m = modeOf(id) || {}
-        return m.short || m.label || id
-      }
-      const hiddenFrameHint = (() => {
-        if (!hiddenFrames.length) return ''
-        const parts = []
-        if (hiddenByHardware.length) {
-          const why = []
-          if (hiddenByHardware.some((id) => NPU_FRAMEWORKS.indexOf(id) >= 0)) why.push('未检测到 NPU')
-          if (hiddenByHardware.indexOf('llamacpp-cuda') >= 0) why.push('未检测到 NVIDIA 显卡')
-          if (hiddenByHardware.indexOf('llamacpp-rocm') >= 0) why.push('未检测到 AMD 显卡')
-          // 文案要同时照顾两种读者：想一眼看懂的（短名）和想确认具体框架的（全名）。
-          const labels = hiddenByHardware.map(frameLabelOf).join('、')
-          parts.push(why.join('、') + '：已隐藏 ' + labels + '。')
-        }
-        if (hiddenByInstall.length) {
-          // 未安装的：说明「装好后会自动出现」，否则用户会困惑「我装的东西去哪了」
-          const labels = hiddenByInstall.map(frameLabelOf).join('、')
-          parts.push('尚未安装 ' + labels + '（装好后会自动出现在这里）。')
-        }
-        return parts.join(' ')
-      })()
-      // 已保存的配置原本选的是 NPU 框架、但这台机器没 NPU：草稿被收敛了，要如实告诉用户
-      // 「只是没显示/没选它」，而不是让他以为配置被面板改掉了（配置一个字都没动）。
-      const savedNpuPref = npuHidden && NPU_FRAMEWORKS.indexOf(String(c.backendPref || '')) >= 0 ? String(c.backendPref) : ''
-      const selected = modeOf(draft.selected)
-      const option = optionOf(inference, draft.selected)
-      const model = draft.picks[draft.selected] || ''
-      const choices = choicesFor(s, draft.selected)
-      /**
-       * 1.9.12：判断「已保存的模型」是否还能在扫描结果里找到。
-       *
-       * 用户截图：下拉框里出现两个 `Hy-MT2-1.8B-Q8_0`，一个标「尚未扫描到，保留原选择」、
-       * 一个是正常项。可 mods 目录下**只有一个 gguf 文件**。
-       *
-       * 原来只比完整路径字符串（modelKey），但这两种情况其实指同一个模型：
-       *   - 配置里存的是旧路径（文件在 `mods/` 或 `mods/llamacpp/` 之间搬过）；
-       *   - 盘符/大小写/分隔符差异、或后端返回的是 realpath 解引用后的路径。
-       * 于是被判成 missing → 额外合成一个选项 → 下拉框里同一个模型出现两次。
-       *
-       * 现在按「**文件名**」兜底判等：同一个 .gguf 文件名就是同一个模型
-       * （mods 目录里不会有两个同名但内容不同的 gguf，后端 listModels 也已按 realpath 去重）。
-       * 注意：只有当 choices 里存在同文件名项时才认为「找到了」，不会把不同的模型误并。
-       */
-      const modelLeafLower = (key) => modelLeaf(key).toLowerCase()
-      const findChoiceByModel = (key) => {
-        if (!key) return null
-        const exact = choices.find((m) => modelKey(m) === key)
-        if (exact) return exact
-        // 路径不同但文件名相同 → 就是同一个模型
-        const leaf = modelLeafLower(key)
-        if (!leaf) return null
-        return choices.find((m) => modelLeafLower(modelKey(m)) === leaf) || null
-      }
-      const matchedChoice = findChoiceByModel(model)
-      // 「有没有扫描到」按文件名兜底判，避免同一个模型被重复列一遍
-      const missingChoice = !!model && !matchedChoice
-      const busy = !!pending
-      const slotBusy = rt.switching || !!inference.switching || slots.some((x) => x && (x.starting || (Number(x.busy) || 0) > 0))
-      const disabled = busy || conflict || slotBusy || !state
-      const apiBase = apiBaseOf(s)
-      // 1.9.9：引擎与硬件那几张卡也要跟着 NPU 门控走。
-      // 用户要求：「AMD 混合和 NPU 模块一样处理，没有找到 NPU 就隐藏或者置灰」。
-      // 之前这里无条件列出全部 MODES，于是「推理模式」里已经隐藏了 amd-hybrid，
-      // 「引擎与硬件」却还摆着一行「AMD 混合 · ONNX Runtime GenAI 未安装」——自相矛盾。
-      const engineRows = MODES.filter((m) => frameVisible(m.id)).map((m) => ({ mode: m, info: optionOf(inference, m.id) }))
-      const startBlockReason = (() => {
-        if (!state) return '正在读取状态（首次几秒，之后即时）'
-        if (busy && pending === '启动推理') return ''
-        if (conflict) return '存在配置冲突，请先刷新再操作'
-        if (rt.switching || inference.switching) return '正在切换框架，请等它完成'
-        if (slots.some((x) => x && x.starting)) return '已有槽位正在加载，请勿重复启动'
-        if (slots.some((x) => x && (Number(x.busy) || 0) > 0)) return '已有槽位正在处理请求，请等这次请求结束或先停止推理'
-        if (!selected) return '请先选择推理框架'
-        if (selected.id === 'amd-hybrid') return oga.ready === true ? '' : 'OGA 环境尚未就绪：点上方提示卡里的「一键部署 OGA 环境」，或去「设置 → AMD OGA」手工填 Python 与模型包'
-        if (!option.available) return '该框架的运行时不可用：' + (option.reason || '未检测到运行库')
-        if (!model && !(c.pinned || {})[selected.id]) return '请先为该框架选择模型'
-        return ''
-      })()
-      const stopBlockReason = (() => {
-        if (!state) return '正在读取状态（首次几秒，之后即时）'
-        if (conflict) return '存在配置冲突，请先刷新再操作'
-        if (busy && pending === '停止推理') return ''
-        /**
-         * 1.9.104：**引擎在跑也要算「有东西可停」**。
-         *
-         * 懒加载下「router 活着但一个模型都没加载」是常态：此时所有槽位 running=false，
-         * 原来的判据会得出「没有可停止的推理进程」——可进程明明在，用户点停止却被告知没东西停。
-         */
-        const engineUp = rt.routers.length > 0 || slots.some((x) => x && (x.via === 'router' && x.running))
-        const anyRunning = slots.some((x) => x && (x.ready || x.running || x.starting)) || engineUp
-        if (slots.some((x) => x && (Number(x.busy) || 0) > 0)) return '有请求正在处理：等它结束再停止；确需立即强停请用「运行详情 → 强制回收槽位」'
-        if (!anyRunning && !rt.runtimeEnabled) return '当前没有可停止的推理引擎，且「按需启动」已关闭'
-        return ''
-      })()
-      const pendingText = pending
-        ? (() => {
-          if (!slow) return pending + '中…'
-          // 1.9.0：以前不管在做什么都提示「模型首次加载 60–90 秒」，装运行时也这么说，
-          // 可安装现在是下几百 MB 的包（CUDA 还要连 cudart 一起下），完全是另一回事。
-          if (pending === '安装运行时') return '正在下载并安装运行时（官方最新版，体积较大，请勿重复点击）…'
-          if (pending === '检查更新') return '正在联网检查上游 Release…'
-          if (pending === '安装运行时更新') return '正在提交安装任务…'
-          // 1.9.88：下载大模型时别再套用「等待后端/模型加载」的文案（用户截图就是被这句误导成卡死）
-          if (pending === '下载模型') return '正在下载模型文件；进度和「第几片」显示在「下载 GGUF 模型」卡片里，刷新或重开面板也会保留…'
-          // 修复：更新 Strata 可能持续数分钟（下载/校验/测试启动）。旧命名落到下面的通用
-          // 『模型首次加载 60–90 秒』，看起来像当前框架/模型的问题，实际与推理框架无关。
-          if (pending === '更新 Strata') return '正在启动 Strata 更新任务；启动后阶段和百分比会显示在「推理运行时」的 Strata 行（与当前推理框架无关）…'
-          return '模型首次加载通常需要 60–90 秒，正在等待模型就绪，请勿重复点击…'
-        })()
-        : ''
-
-      /* ------------------------------------------------------ 页签渲染 -- */
-      function tabKey(e, index) {
-        let next = -1
-        if (e.key === 'ArrowRight') next = (index + 1) % TABS.length
-        else if (e.key === 'ArrowLeft') next = (index + TABS.length - 1) % TABS.length
-        else if (e.key === 'Home') next = 0
-        else if (e.key === 'End') next = TABS.length - 1
-        if (next < 0) return
-        e.preventDefault()
-        setTab(TABS[next].id)
-        const button = document.getElementById('dnp-tab-' + TABS[next].id)
-        if (button) button.focus()
-      }
-      function goto(tabId) { if (tabId) setTab(tabId) }
-
-      function renderAddressRow(testid) {
-        if (!apiBase) return h('div', { className: 'dnp-addr' },
-          h('span', { className: 'nui-caption' }, '接入地址尚未生成（代理端口未就绪）'),
-          h(Btn, { label: '刷新', kind: 'ghost', small: true, icon: 'refresh', disabled: busy, onClick: () => refresh(true) }))
-        return h('div', { className: 'dnp-addr' },
-          h('span', { className: 'nui-label' }, 'OpenAI 兼容 Base URL'),
-          h('code', { className: 'nui-mono', 'data-testid': testid || 'dnp-api-url' }, apiBase),
-          h(Btn, {
-            label: '复制', kind: 'secondary', small: true, icon: 'copy', 'data-testid': 'dnp-copy-api',
-            'aria-label': '复制接入地址 ' + apiBase,
-            onClick: () => copyAddress(apiBase),
-          }),
-          copiedAt ? h('span', { className: 'nui-caption' }, '已复制') : null)
-      }
-
-      function setupTone(status) {
-        if (status === 'done') return 'ok'
-        if (status === 'failed' || status === 'cancelled') return 'err'
-        if (status === 'running') return 'warn'
-        return 'neutral'
-      }
-      function stepTone(state) {
-        if (state === 'ok') return 'ok'
-        if (state === 'failed') return 'err'
-        if (state === 'warn' || state === 'running' || state === 'manual') return 'warn'
-        return 'neutral'
-      }
-      function stepTag(state) {
-        return { pending: '等待', running: '进行中', ok: '完成', warn: '需注意', failed: '失败', skipped: '跳过', manual: '需人工' }[state] || String(state || '')
-      }
-      function setupStatusText(status) {
-        return { running: '部署中', done: '部署完成', failed: '部署失败', cancelled: '已取消' }[status] || '未开始'
-      }
-      /** 一键部署进度面板：步骤列表 + 人工步骤 + 折叠日志。idle 时不渲染。 */
-      function renderOgaSetup() {
-        if (!setup || setup.status === 'idle') return null
-        const currentStep = setupSteps.find((x) => x && x.id === setup.current)
-        return h('div', { className: 'dnp-sect-gap', 'data-testid': 'dnp-oga-setup' },
-          h('div', { className: 'dnp-actions' },
-            h(Tag, { tone: setupTone(setup.status) }, setupStatusText(setup.status)),
-            h('span', { className: 'nui-caption', 'data-testid': 'dnp-oga-setup-progress' },
-              setupDone + '/' + setupSteps.length + ' 步完成' + (setupRunning && currentStep ? ' · 正在：' + currentStep.title : '')),
-            setupRunning
-              ? h(Btn, {
-                label: '取消部署', kind: 'ghost', small: true, 'data-testid': 'dnp-oga-deploy-cancel', disabled: busy,
-                onClick: () => post('oga/setup/cancel', {}, '取消 OGA 部署', (d) => { if (d) absorb({ ogaSetup: d }, true) }),
-              })
-              : null),
-          setup.error ? h('p', { className: 'dnp-reason', 'data-testid': 'dnp-oga-setup-error' }, '失败原因：' + setup.error) : null,
-          setupSteps.length
-            ? h('ul', { className: 'dnp-steps', 'data-testid': 'dnp-oga-setup-steps' },
-              setupSteps.map((step) => h('li', { key: step.id, 'data-state': step.state, 'data-testid': 'dnp-oga-step-' + step.id, title: step.detail || '' },
-                h(Dot, { tone: stepTone(step.state), live: step.state === 'running' }),
-                h('span', { className: 'dnp-step-title' }, step.title),
-                h('span', { className: 'dnp-step-detail' }, step.detail || stepTag(step.state)))))
-            : null,
-          (setup.nextActions && setup.nextActions.length)
-            ? h(Note, {
-              tone: 'warn', title: '还差人工步骤（脚本不会假装装完）', testid: 'dnp-oga-next-actions',
-              children: h('ul', { className: 'dnp-steps' }, setup.nextActions.map((a) => h('li', { key: a.id },
-                h(Dot, { tone: 'warn' }),
-                h('span', { className: 'dnp-step-title' }, a.title),
-                h('span', { className: 'dnp-step-detail' },
-                  a.detail || '',
-                  a.url ? h('a', { href: a.url, target: '_blank', rel: 'noreferrer noopener' }, ' 打开官方下载页') : null)))),
-            })
-            : null,
-          (setup.tail && setup.tail.length)
-            ? h('details', { className: 'dnp-fold', open: setup.status === 'failed' },
-              h('summary', null, '部署日志（最近 ' + setup.tail.length + ' 行）'),
-              h('pre', { className: 'dnp-pre', 'data-testid': 'dnp-oga-setup-log' }, setup.tail.join('\n')))
-            : null)
-      }
-
-      /**
-       * 1.9.45：框架切换确认弹窗。`pendingSwitch` 为空时不渲染。
-       *
-       * 为什么用 `role="dialog"` + `aria-modal`：这是真的模态，键盘用户需要知道
-       * 焦点被限制在这里；Esc 取消、Enter 确认是弹窗的基本预期（见下）。
-       *
-       * 文案必须回答用户此刻最关心的三件事，缺一件就会被追问：
-       *   1. 从哪个切到哪个（含框架全名，不只用短名）；
-       *   2. 会不会立刻影响正在跑的推理（不会，只写配置）；
-       *   3. 切完还要不要再点一次才真的跑起来（要，点「启动推理」）。
-       */
-      /**
-       * 1.9.120：运行时版本列表（llama.cpp 三后端 / Strata 三后端）。
-       * 弹窗与运行时卡片共用，避免两处「已安装/版本」判定漂移。
-       */
-      function runtimeVariantList(family) {
-        const sInfo = backends.strata || {}
-        const installedStrata = Array.isArray(sInfo.variants) ? sInfo.variants : []
-        const ids = family === 'llamacpp' ? LLAMA_VARIANTS : STRATA_VARIANTS
-        return ids.filter((id) => frameApplicable(id)).map((id) => {
-          const m = modeOf(id) || { label: id, short: id, desc: '' }
-          if (family === 'llamacpp') {
-            const info = optionOf(inference, id)
-            const be = (backends.list || []).find((b) => b && b.id === id) || {}
-            return {
-              id,
-              label: m.label || id,
-              short: m.short || id,
-              desc: m.desc || '',
-              installed: !!info.installed,
-              version: String(be.version || info.version || ''),
-              active: String(c.backendPref || '') === id,
+          const full = settingsPatch(settings)
+          const dk = gate.current.dirtyKeys
+          if (dk && dk.size > 0) {
+            const keyMap = {
+              frontPort: 'frontPort',
+              lanAccess: 'lanAccess',
+              lanNoAuth: 'lanNoAuth',
+              apiToken: 'apiToken',
+              clearToken: 'apiToken',
+              displayName: 'displayName',
+              dataRoot: 'dataRoot',
+              updateCheck: 'updateCheck',
+              updateMirror: 'updateMirror',
+              agentTools: 'agentTools',
+              flmExe: 'flmExe',
+              llamaExe: 'llamaExe',
+              strataExe: 'strataExe',
+              deviceBinding: 'deviceBinding',
+              lazyLoad: 'lazyLoad',
+              tts: 'tts',
+              scheduler: 'scheduler',
+              media: 'media',
+              workflow: 'workflow',
+              download: 'download',
+              hybrid: 'hybrid',
+              computeBase: 'computeBase',
+              preferredGpu: 'preferredGpu',
+              advancedHardwareMode: 'advancedHardwareMode',
+              autoStart: 'autoStart',
+              preload: 'preload',
+              idleSec: 'idleSec',
+              maxConcurrent: 'maxConcurrent',
+              routerMemoryMarginMB: 'routerMemoryMarginMB',
+              modelsMax: 'modelsMax',
             }
-          }
-          const v = installedStrata.find((x) => x && x.id === id) || {}
-          return {
-            id,
-            label: 'Strata ' + (STRATA_VARIANT_LABELS[id] || id),
-            short: STRATA_VARIANT_LABELS[id] || id,
-            desc: m.desc || '',
-            installed: v.installed === true || (sInfo.available === true && String(c.backendPref || '') === id),
-            version: '',
-            active: v.active === true || String(c.backendPref || '') === id,
-          }
-        })
-      }
-
-      function openInstallPicker(family) {
-        const opts = runtimeVariantList(family)
-        const first = opts.find((o) => !o.installed) || opts[0]
-        setInstallPicker({ family, selected: first ? first.id : '' })
-      }
-
-      function confirmInstallPicker() {
-        if (!installPicker) return
-        const family = installPicker.family
-        const id = String(installPicker.selected || '')
-        const opt = runtimeVariantList(family).find((o) => o.id === id)
-        if (!opt) return
-        setInstallPicker(null)
-        if (family === 'llamacpp') {
-          post('runtime/download', { id }, '安装运行时', (data) => {
-            if (data) absorb({ runtimeInstall: stripOk(data) }, true)
-          }, { pollDuring: true })
-          return
-        }
-        const terminalReady = (backends.strata || {}).available === true
-        if (!terminalReady) {
-          post('strata/install', { confirm: true, variant: id, activate: true }, '安装 Strata', null, { pollDuring: true })
-        } else {
-          post('strata/install-variant', { confirm: true, variant: id }, '安装 Strata 版本', null, { pollDuring: true })
-        }
-      }
-
-      function renderInstallPicker() {
-        if (!installPicker) return null
-        const family = installPicker.family
-        const options = runtimeVariantList(family)
-        const selected = options.find((o) => o.id === installPicker.selected) || null
-        const title = family === 'llamacpp' ? '选择 llama.cpp 版本' : '选择 Strata 版本'
-        const terminalReady = (backends.strata || {}).available === true
-        const sub = family === 'llamacpp'
-          ? '首次安装选择一个后端；装好后可点「安装其他版本」补齐其他后端。'
-          : (terminalReady
-            ? 'Strata 已安装：这里会安装/更新所选后端的引擎组件，不会自动切换当前框架。'
-            : '首次安装会选择版本并设为当前框架；确认后下载并执行官方 install.ps1。')
-        return h('div', {
-          className: 'dnp-modal-mask', role: 'presentation',
-          'data-testid': 'dnp-install-picker-mask',
-          onClick: (e) => { if (e.target === e.currentTarget && !busy) setInstallPicker(null) },
-        },
-        h('div', {
-          className: 'dnp-modal', role: 'dialog', 'aria-modal': 'true',
-          'aria-labelledby': 'dnp-install-picker-title',
-          'data-testid': 'dnp-install-picker',
-        },
-        h('div', { className: 'dnp-modal-head' },
-          h('div', { className: 'dnp-modal-title', id: 'dnp-install-picker-title' }, title),
-          h('div', { className: 'dnp-modal-sub' }, sub)),
-        h('div', { className: 'dnp-modal-body' },
-          options.length
-            ? h('div', { className: 'dnp-modal-facts', role: 'radiogroup', 'aria-label': title },
-              options.map((o) => {
-                const checked = !!selected && selected.id === o.id
-                const stateText = o.installed
-                  ? (o.version ? '（已安装 ' + o.version + '）' : '（已安装）')
-                  : '（未安装）'
-                return h('label', {
-                  key: o.id, className: 'dnp-modal-fact',
-                  'data-testid': 'dnp-install-option-' + o.id,
-                },
-                h('input', {
-                  type: 'radio', name: 'dnp-install-version', checked, disabled: busy || conflict,
-                  onChange: () => setInstallPicker({ family, selected: o.id }),
-                }),
-                h('span', { 'data-testid': 'dnp-install-option-text-' + o.id },
-                  o.label + stateText + (o.active ? ' · 当前使用' : '')
-                  + (o.desc ? ' — ' + o.desc : '')))
-              }))
-            : h('div', { className: 'dnp-modal-warn' }, '没有适用于当前硬件的可选版本'),
-          family === 'strata'
-            ? h('div', { className: 'dnp-modal-facts' },
-              h('div', { className: 'dnp-modal-fact' },
-                terminalReady
-                  ? '「安装所选版本」会执行 strata update --backend <cuda|hip|sycl> 准备该后端引擎；当前框架不变。'
-                  : '「安装所选版本」会下载并执行官方 install.ps1，装到数据根 runtimes/Strata，并把所选后端设为当前框架。'))
-            : null),
-        h('div', { className: 'dnp-modal-actions' },
-          h(Btn, {
-            label: '取消', kind: 'secondary', 'data-testid': 'dnp-install-cancel',
-            disabled: busy, onClick: () => setInstallPicker(null),
-          }),
-          h(Btn, {
-            label: pending === '安装运行时' || pending === '安装 Strata' || pending === '安装 Strata 版本' ? '安装中…' : '安装所选版本',
-            kind: 'primary', 'data-testid': 'dnp-install-confirm',
-            disabled: busy || conflict || !selected,
-            onClick: () => confirmInstallPicker(),
-          }))))
-      }
-
-      /**
-       * 1.9.121：模型搜索/下载选择弹窗。
-       * 输完关键词按回车后打开：先列仓库，再列量化/文件；全部在弹窗内选，
-       * 不再把模型页签的卡片向下撑开。下载进度仍留在卡片里，关闭弹窗即可看到。
-       */
-      function renderHubPicker() {
-        if (!hub.open) return null
-        const q = String(hub.q || '').trim()
-        const items = Array.isArray(hub.items) ? hub.items : []
-        const files = Array.isArray(hub.files) ? hub.files : []
-        const viewingFiles = !!hub.repo
-        const title = viewingFiles ? '选择量化文件' : '选择模型仓库'
-        const sub = viewingFiles
-          ? '仓库：' + hub.repo
-          : '关键词：' + (q || '—') + '；选一个仓库查看可下载文件'
-        return h('div', {
-          className: 'dnp-modal-mask', 'data-testid': 'dnp-hub-picker-mask',
-          onClick: (e) => { if (e.target === e.currentTarget && !busy) hubClose() },
-        },
-        h('div', {
-          className: 'dnp-modal', role: 'dialog', 'aria-modal': 'true',
-          'aria-labelledby': 'dnp-hub-picker-title',
-          'data-testid': 'dnp-hub-picker',
-        },
-        h('div', { className: 'dnp-modal-head' },
-          h('div', { className: 'dnp-modal-title', id: 'dnp-hub-picker-title' }, title),
-          h('div', { className: 'dnp-modal-sub' }, sub)),
-        h('div', { className: 'dnp-modal-body' },
-          hub.error ? h('div', { className: 'dnp-modal-warn', 'data-testid': 'dnp-hub-error' }, hub.error) : null,
-          viewingFiles
-            ? h(React.Fragment, null,
-              h('div', { className: 'nui-row', 'data-testid': 'dnp-hub-repo' },
-                h('div', { className: 'nui-row-main' },
-                  h('div', { className: 'nui-row-title' }, hub.repo)),
-                h('div', { className: 'nui-row-ctl' },
-                  h(Btn, {
-                    label: '返回搜索结果', kind: 'ghost', small: true,
-                    disabled: hub.loading === 'files', onClick: hubBack,
-                  }))),
-              hub.loading === 'files'
-                ? h('div', { className: 'nui-empty', 'data-testid': 'dnp-hub-files-loading' }, '正在读取文件列表…')
-                : (files.length
-                  ? h('div', { className: 'nui-rows' }, files.map((f) => h('div', {
-                    key: f.path, className: 'nui-row', 'data-testid': 'dnp-hub-file-' + f.path,
-                  },
-                  h('div', { className: 'nui-row-main' },
-                    h('div', { className: 'nui-row-title' }, f.label || f.path),
-                    h('div', { className: 'nui-row-desc' }, [
-                      f.format && f.format !== 'GGUF' ? f.format : '',
-                      f.mtp ? '投机解码草稿（配合主模型，不能单独当模型）' : (f.mmproj ? '视觉投影（可选）' : (f.quant || '')),
-                      hubSizeText(f.size),
-                      f.shards > 1 ? (f.shards + ' 个分片，一次下全') : '',
-                      f.format === 'ONNX' ? '多文件包' : '',
-                      f.downloaded ? '已下载' : '',
-                    ].filter(Boolean).join(' · '))),
-                  h('div', { className: 'nui-row-ctl' },
-                    h(Btn, {
-                      label: f.downloaded ? '已下载' : '下载', kind: 'secondary', small: true,
-                      'data-testid': 'dnp-hub-dl-' + f.path,
-                      disabled: !!disabled || f.downloaded || pending === '下载模型',
-                      onClick: () => { hubDownload(f); hubClose() },
-                    })))))
-                  : (hub.loading ? null : h('div', { className: 'nui-empty' }, '这个仓库里没有可下载的 GGUF / ONNX 文件'))))
-            : (hub.loading === 'search'
-              ? h('div', { className: 'nui-empty', 'data-testid': 'dnp-hub-searching' }, '正在搜索…')
-              : (items.length
-                ? h('div', { className: 'nui-rows' }, items.map((it) => h('div', {
-                  key: it.id, className: 'nui-row', 'data-testid': 'dnp-hub-item-' + it.id,
-                },
-                h('div', { className: 'nui-row-main' },
-                  h('div', { className: 'nui-row-title' }, it.id),
-                  h('div', { className: 'nui-row-desc' }, '下载 ' + hubCountText(it.downloads) + ' · ★ ' + hubCountText(it.likes)
-                    + ((it.tags || []).includes('gguf') ? ' · GGUF' : ''))),
-                h('div', { className: 'nui-row-ctl' },
-                  h(Btn, {
-                    label: '选量化', kind: 'ghost', small: true,
-                    disabled: !!conflict || !state, onClick: () => hubPick(it.id),
-                  })))))
-                : (hub.loading ? null : h('div', { className: 'nui-empty' }, q.length >= 2 ? '没有搜到结果，换个关键字试试' : '请输入至少 2 个字符的关键词'))))
-        ),
-        h('div', { className: 'dnp-modal-actions' },
-          h(Btn, {
-            label: '关闭', kind: 'secondary', 'data-testid': 'dnp-hub-close',
-            disabled: busy, onClick: hubClose,
-          }))))
-      }
-
-      function renderSwitchConfirm() {
-        if (!pendingSwitch) return null
-        const to = modeOf(pendingSwitch.id)
-        if (!to) return null
-        const from = modeOf(pendingSwitch.from)
-        const toInfo = optionOf(inference, pendingSwitch.id)
-        const fromLabel = from ? from.label : '（尚未选择）'
-        // 目标框架没装运行时：如实劝一句，但**不阻止**切换（用户可能马上就去装）
-        const unavailable = toInfo && toInfo.available !== true && pendingSwitch.id !== 'amd-hybrid'
-        const keyDown = (e) => {
-          if (e.key === 'Escape') { e.preventDefault(); cancelSwitch() }
-          else if (e.key === 'Enter') {
-            /**
-             * 审计 R2-14：Enter 不能绕过确认按钮的 disabled（含请求在途/slotBusy）。
-             * 焦点在按钮上时也不截走 Enter——否则在「取消」上按 Enter 反而确认切换。
-             */
-            const tag = String((e.target && e.target.tagName) || '').toUpperCase()
-            if (tag === 'BUTTON' || tag === 'A') return
-            e.preventDefault()
-            if (!disabled) confirmSwitch()
-          }
-        }
-        /**
-         * 1.9.47：结构改成 DSH 原生对话框的三段式——
-         *   头部（标题 + 副标）→ 主体（「从 → 到」两行 + 图标化说明）→ 底栏（按钮）。
-         *
-         * 关键取舍：
-         *   - 原来正文写「当前是 X，要换成 Y 吗？」把两件事压成一句，读起来要回读。
-         *     现在拆成两行结构化对照（左标签「从」/「到」、右侧等宽模型名），
-         *     一眼看清「哪个框架 → 哪个框架」，不需要解析句子。
-         *   - 说明行原来用「·」手打项目符号，标点和文字混在同一行。
-         *     现在每行前置一个 13px 图标（info 圆点），文字块独立换行。
-         *   - 取消键从 ghost（无描边裸文字）改为 secondary（有发丝描边），
-         *     与右侧实心主按钮重量对等，不再一头重一头轻。
-         */
-        const fact = (text, testid) => h('div', { className: 'dnp-modal-fact' },
-          h(Icon, { name: 'info', size: 13 }),
-          h('span', testid ? { 'data-testid': testid } : null, text))
-
-        return h('div', {
-          className: 'dnp-modal-mask', role: 'presentation',
-          'data-testid': 'dnp-switch-confirm-mask',
-          onClick: (e) => { if (e.target === e.currentTarget) cancelSwitch() },
-          onKeyDown: keyDown,
-        },
-        h('div', {
-          className: 'dnp-modal', role: 'dialog', 'aria-modal': 'true',
-          'aria-labelledby': 'dnp-switch-confirm-title',
-          'aria-describedby': 'dnp-switch-confirm-desc',
-          'data-testid': 'dnp-switch-confirm',
-        },
-        // ── 头部
-        h('div', { className: 'dnp-modal-head' },
-          h('div', { className: 'dnp-modal-title', id: 'dnp-switch-confirm-title' },
-            '切换推理框架'),
-          h('div', { className: 'dnp-modal-sub', id: 'dnp-switch-confirm-desc' },
-            '只是换框架，不会立刻加载模型')),
-        // ── 主体
-        h('div', { className: 'dnp-modal-body' },
-          h('div', { className: 'dnp-modal-route' },
-            h('div', { className: 'dnp-modal-line' },
-              h('span', { className: 'dnp-modal-line-label' }, '从'),
-              h('span', { className: 'dnp-modal-line-name', title: fromLabel }, fromLabel)),
-            h('div', { className: 'dnp-modal-arrow', 'aria-hidden': 'true' },
-              h(Icon, { name: 'arrowDown', size: 11 })),
-            h('div', { className: 'dnp-modal-line is-to' },
-              h('span', { className: 'dnp-modal-line-label' }, '到'),
-              h('span', { className: 'dnp-modal-line-name', title: to.label }, to.label))),
-          h('div', { className: 'dnp-modal-facts' },
-            // 第六轮 R6-UI-04：switchBackend 会先 killAll 已加载引擎，只拦截有在途请求的切换
-            fact('切换会先停止当前已加载的推理引擎（不会打断进行中的请求），切换只改配置、不加载模型'),
-            fact('切换后需点「启动推理」才会用新框架运行')),
-          unavailable
-            ? h('div', { className: 'dnp-modal-warn' },
-              h(Icon, { name: 'alert', size: 13 }),
-              h('span', { 'data-testid': 'dnp-switch-confirm-warn' },
-                '该框架的运行时尚未就绪'
-                + (toInfo.reason ? '（' + toInfo.reason + '）' : '')
-                + '，切换后启动会失败'))
-            : null),
-        // ── 底栏
-        h('div', { className: 'dnp-modal-actions' },
-          h(Btn, {
-            label: '取消', kind: 'secondary', 'data-testid': 'dnp-switch-cancel',
-            disabled: busy,
-            onClick: () => cancelSwitch(),
-          }),
-          h(Btn, {
-            label: '确认切换', kind: 'primary', 'data-testid': 'dnp-switch-confirm-btn',
-            // 门禁与原来的「保存并切换」完全一致：复用 `disabled`（含 busy / conflict /
-            // slotBusy / 未读到时序），不再自己拼一套，避免两处判定漂移。
-            disabled: !!disabled,
-            onClick: () => confirmSwitch(),
-          }))))
-      }
-
-      /**
-       * 1.9.49：模型级启动参数编辑弹窗（用户要求）。
-       *
-       * 用户原话：「这个按钮没用了，改成修改模型启动参数吧，现在正好没地方自定义模型的启动参数」。
-       *
-       * 为什么要**按模型**而不是继续用全局「启动参数文件」：
-       *   全局那份按框架（flm / llamacpp）配，所有模型共享一套参数。
-       *   实际需要的粒度是按模型——embedding 模型想单独开 `--ubatch-size`、
-       *   视觉模型想单独压 `-ngl`、某个模型想单独关 flash-attn。
-       *
-       * 底层一直支持（槽位 `extraArgs` 会被 router 的 `buildPresetIni()`
-       * 和单进程的 `supervisor._spawn()` 各自消费），只是面板从没给入口。
-       *
-       * 交互与切换框架弹窗保持一致：同样三段式骨架、同样的 DSH 原生外观，
-       * 让两种弹窗在面板里看起来是一套东西。
-       */
-      /**
-       * 1.9.54：把参数声明里的 `slider: 'model.contextLength'` 之类解析成**具体数字范围**。
-       *
-       * 数据来源（都是后端算好的真实值，不是猜的）：
-       *   model.contextLength ← GGUF 头里的 `<arch>.context_length`
-       *   model.blockCount    ← GGUF 头里的 `<arch>.block_count`
-       *   cpu.physical        ← state.backends.hardware.cpu.physical
-       *
-       * 解析不到就返回 null —— 调用方据此**退回手填输入框**。
-       * 绝不编一个凑合的范围：给错标尺比不给更糟（用户会以为 262144 是安全上界，
-       * 从而把显存撑爆）。
-       *
-       * @param {object} item  参数声明（含 slider 字段）
-       * @param {object} ctx   { limits, cpu }
-       * @returns {{min:number,max:number,step:number}|null}
-       */
-      /**
-     * 1.9.79：槽位**当前生效**的参数值（用于「启动参数」弹窗里滑块的初始位置）。
-     *
-     * 事故现场：chat 槽位的 args 是 `-c 16384 -ngl all`，但弹窗打开时 ctx-size 滑块
-     * 停在 fallback 8192 —— 用户以为当前上下文就是 8K，实际是 16K。反过来也一样：
-     * 他照着滑块显示的 8192 去判断显存占用，结论全错。
-     *
-     * 这里从槽位模板 args 里解析出「没显式设置时真正生效的值」；解析不到才让滑块
-     * 用 fallback。**只用于显示**：用户不动滑块，保存时不会把生效值写进 preset。
-     */
-    function currentParamsOf(slot) {
-      const out = {}
-      const args = Array.isArray(slot && slot.args) ? slot.args.map(String) : []
-      const take = (flags) => {
-        for (let i = 0; i < args.length; i += 1) {
-          const a = args[i]
-          for (const f of flags) {
-            if (a === f && i + 1 < args.length) return args[i + 1]
-            if (a.startsWith(f + '=')) return a.slice(f.length + 1)
-          }
-        }
-        return ''
-      }
-      const ctx = take(['-c', '--ctx-size', '--ctx-len'])
-      if (ctx) out['ctx-size'] = ctx
-      else if (slot && Number(slot.contextWindow) > 0) out['ctx-size'] = String(slot.contextWindow)
-      const ngl = take(['-ngl', '--n-gpu-layers'])
-      if (ngl) out['n-gpu-layers'] = ngl
-      const threads = take(['-t', '--threads'])
-      if (threads) out.threads = threads
-      return out
-    }
-
-    function sliderRangeOf(item, ctx) {
-        if (!item || !item.slider) return null
-        const c = ctx || {}
-        const limits = c.limits || {}
-        const cpu = c.cpu || {}
-        let max = 0
-        let min = 0
-        if (item.slider === 'model.contextLength') {
-          max = Number(limits.contextLength) || 0
-          // 上下文最少给 512：再小模型基本没法对话
-          min = 512
-        } else if (item.slider === 'model.blockCount') {
-          max = Number(limits.blockCount) || 0
-          min = 0
-        } else if (item.slider === 'cpu.physical') {
-          max = Number(cpu.physical) || Number(cpu.logical) || 0
-          min = 1
-        }
-        if (!(max > 0) || max < min) return null
-        return { min, max, step: Number(item.step) || 1 }
-      }
-
-      /**
-       * 1.9.52：模型启动参数 —— **图形化表单**（常用） + **折叠的高级模式**。
-       *
-       * 用户原话：
-       *   「不是所有人都能记得 llama.cpp 的指令写法，还是得有个简单直观的界面，
-       *     指令框作为高级模式呈现，想要易用就得类似于 LM Studio 那样图形化操作」
-       *   「只保留常用参数设置吧，不太常用的一起和直填指令框丢进高级模式里去」
-       *
-       * 结构：
-       *   常用（默认）  性能 / 显存与缓存 / 采样  三组，共 15 项
-       *   高级（折叠）  进阶性能 / 进阶采样 + 直填命令行框
-       *
-       * 三个原则：
-       *   ① **留空 = 不设置**（不是设成空字符串）——空值提交时被剔除，
-       *      这样「没填」和「填了空」语义一致，不会给 llama.cpp 传空参数。
-       *   ② 每项都有一句人话解释，参数名只是附属信息。
-       *   ③ 命令行框在高级里，但**不是唯一入口**——基础表单填完直接用。
-       *
-       * 写法上刻意用「先拼片段、后组合」，而不是一个巨大的嵌套 h(...)：
-       * 上一版因为嵌套太深导致括号不平衡，改一次错一次。
-       */
-      function renderArgsDialog() {
-        if (!argsEdit) return null
-        const close = () => setArgsEdit(null)
-        const setParam = (key, val) => setArgsEdit((x) => (x ? { ...x, preset: { ...x.preset, [key]: val } } : x))
-        const save = () => {
-          const target = argsEdit
-          /**
-           * 审计 R2-15/16：写门禁不通过时（busy/conflict/slotBusy/未读状态）不关弹窗、不发请求，
-           * 避免输入被静默丢弃；成功后才关窗（下面 post 的 onSuccess）。
-           */
-          if (disabled) return
-          /**
-           * 1.9.73 修 P0-2（纵深防御第二层）：**没改动就不要把空值提交上去**。
-           *
-           * 后端修了 publicSlot 之后面板已经能读到真实参数，这一层是保险：
-           * 即便以后又出现「读不到」的字段（投影漏了 / 老后端），
-           * 「打开看一眼就点保存」也不该把用户已存的参数清掉。
-           *
-           * 语义：只有**用户真的改过**（preset 有变化 / 命令行有变化）才提交；
-           * 没改动时直接关闭弹窗（按钮本来就是「保存」，这里返回 undefined
-           * 等于 no-op，不会发请求）。真要清空，走「清空后保存」——那时
-           * savedPreset/saved 非空而新值为空，属于真实改动，会正常提交。
-           */
-          const prevPreset = target.savedPreset || {}
-          /**
-           * 1.9.79 修（P0）：这里原来是 `String(target.saved || []).join(' ')`。
-           * `String(array)` 已经是「逗号连接后的字符串」，它没有 .join —— 于是
-           * 点「保存」必抛 TypeError：弹窗先被 setArgsEdit(null) 关掉，异常发生在
-           * 算「有没有改动」那一步，请求根本没发出、也没有任何报错/提示。
-           * 用户以为存了，实际一个字都没落盘（图形化 preset + 手填命令行整条链路失效）。
-           * 正确写法与下面 4383 行的 savedText 一致：先 join 再 String。
-           */
-          const prevText = String((target.saved || []).join(' ')).trim()
-          const nextPreset = target.preset || {}
-          const nextText = String(target.value || '').trim()
-          const norm = (o) => JSON.stringify(Object.keys(o).sort().map((k) => [k, String(o[k] == null ? '' : o[k])]))
-          const changed = norm(prevPreset) !== norm(nextPreset) || prevText !== nextText
-          if (!changed) {
-            // 无改动：不发请求，也不弹「保存成功」的假回执
-            setNotice('启动参数没有变化')
-            setArgsEdit(null)
-            return
-          }
-          for (const [key, raw] of Object.entries(nextPreset)) {
-            const lim = NUMERIC_PARAM_LIMITS.get(key)
-            if (!lim) continue
-            const s = String(raw == null ? '' : raw).trim()
-            if (!s) continue
-            const n = Number(s)
-            const valid = /^[+-]?(?:\d+(?:\.\d*)?|\.\d+)$/.test(s) && Number.isFinite(n)
-              && (lim.min == null || n >= Number(lim.min)) && (lim.max == null || n <= Number(lim.max))
-            if (!valid) {
-              setError('启动参数 ' + key + ' 的值 ' + JSON.stringify(s) + ' 无效：允许范围 ' + lim.min + '–' + lim.max + '。')
+            const allowedTop = new Set()
+            dk.forEach((k) => {
+              const top = keyMap[k] || k
+              if (top) allowedTop.add(top)
+            })
+            patch = {}
+            Object.entries(full).forEach(([k, v]) => {
+              if (allowedTop.has(k)) patch[k] = v
+            })
+            if (Object.keys(patch).length === 0) {
+              gate.current.dirtySettings = false
+              if (gate.current.dirtyKeys) gate.current.dirtyKeys.clear()
+              setSettingsDirty(false)
+              setNotice('没有需要保存的有效变更')
               return
             }
+          } else {
+            patch = full
           }
-          post('slot/args', {
-            id: target.id,
-            preset: nextPreset,
-            argsText: nextText,
-          }, '保存启动参数', () => { setArgsEdit(null); refreshMultiSlots() })
+        } catch (e) {
+          setError(errText(e))
+          return
         }
+        post('config', { patch }, '保存设置', () => {
+          gate.current.dirtySettings = false
+          if (gate.current.dirtyKeys) gate.current.dirtyKeys.clear()
+          setSettingsDirty(false)
+          refresh(true)
+        })
+      }
 
-        const preset = argsEdit.preset || {}
-        const savedPreset = argsEdit.savedPreset || {}
-        const savedText = Array.isArray(argsEdit.saved) ? argsEdit.saved.join(' ') : ''
-        const advanced = argsEdit.mode === 'advanced'
-        const isStrata = argsEdit.family === 'strata'
+      function requestSwitch(id) {
+        if (!id || id === currentBackend) return
+        setPendingSwitch(id)
+      }
+      function confirmSwitch() {
+        const target = pendingSwitch
+        setPendingSwitch('')
+        if (!target) return
+        post('backend', { id: target, load: false }, '切换框架', () => { refresh(); refreshMultiSlots() })
+      }
+      function cancelSwitch() { setPendingSwitch('') }
 
-        /** 统计改动项数（让用户知道这次保存会不会有变化） */
-        let presetChanged = 0
-        const allKeys = new Set(Object.keys(savedPreset).concat(Object.keys(preset)))
-        for (const k of allKeys) {
-          const a = String(savedPreset[k] == null ? '' : savedPreset[k]).trim()
-          const b = String(preset[k] == null ? '' : preset[k]).trim()
-          if (a !== b) presetChanged += 1
-        }
-        const argsChanged = String(argsEdit.value || '').trim() !== savedText.trim()
-        const dirty = presetChanged > 0 || argsChanged
+      function startSelected() {
+        if (busy || conflict || startBlockReason) return
+        const target = currentBackend || (visibleModes[0] && visibleModes[0].id) || 'llamacpp-vulkan'
+        const hasSlotsForTarget = Array.isArray(c.slots) && c.slots.some((sl) => sl && sl.backend === target)
+        const pinnedModel = c.pinned && c.pinned[target]
+        const body = { id: target, load: true }
+        if (target !== 'amd-hybrid' && pinnedModel && !hasSlotsForTarget) body.model = pinnedModel
+        post('backend', body, '启动推理', (data) => {
+          const rtSlots = (data && data.runtime && Array.isArray(data.runtime.slots)) ? data.runtime.slots : []
+          const readyIds = rtSlots.filter((sl) => sl && sl.ready === true && sl.id).map((sl) => sl.id)
+          gate.current.overlay = readyIds.length ? { until: Date.now() + OVERLAY_MS, ids: readyIds } : null
+          refresh(true)
+          refreshMultiSlots()
+        })
+      }
+      function stopRuntime() {
+        gate.current.overlay = null
+        post('runtime/stop', {}, '停止推理', () => { refresh(true); refreshMultiSlots() })
+      }
 
-        /* ── 片段 1：单个参数行 ── */
-        /** 单个参数行：滑杆 / 下拉 / 输入框三种 */
-        const paramRow = (item) => {
-          const raw = preset[item.key]
-          const val = raw == null ? '' : String(raw)
-          const isSet = val !== ''
-          /** 未显式设置时的**当前生效值**（来自槽位模板 args / contextWindow），只用于显示 */
-          const curVal = isSet ? '' : String(((argsEdit.current || {})[item.key]) || '')
-          const effVal = isSet ? val : curVal
-          const range = item.kind === 'slider' ? sliderRangeOf(item, { limits: argsEdit.limits, cpu: argsEdit.cpu }) : null
-
-          const dot = isSet ? h('span', { className: 'dnp-param-dot', 'aria-hidden': 'true' }) : null
-          const label = h('div', { className: 'dnp-param-label' }, item.label, dot)
-          const hint = h('div', { className: 'dnp-param-hint' }, item.hint)
-
-          /**
-           * 1.9.53：叉号常驻（未设置时用 visibility 隐藏而不是不渲染），
-           * 否则同组里已设置/未设置两行的控件左边缘会差 28px，一列看起来参差不齐。
-           */
-          const clearBtn = h('button', {
-            type: 'button',
-            className: 'dnp-param-clear' + (isSet ? '' : ' is-off'),
-            'aria-label': '清除 ' + item.label,
-            'aria-hidden': isSet ? undefined : 'true',
-            'data-testid': 'dnp-param-clear-' + item.key,
-            title: '清除这一项，回到默认值',
-            tabIndex: isSet ? 0 : -1,
-            onClick: isSet ? () => setParam(item.key, '') : undefined,
-          }, '×')
-
-          /* ── 滑杆（有真实范围时） ── */
-          if (item.kind === 'slider' && range) {
-            /**
-             * 滑块的初始位置：没设过就落在**建议默认值**上，而不是最小值。
-             * 比如上下文默认 8192（大多数模型跑得动的保守值），
-             * 直接落在 512 会让用户以为默认就该那么小。
-             */
-            const fallback = item.fallback === 'all' ? range.max
-              : (Number(item.fallback) > 0 ? Number(item.fallback) : range.min)
-            const fallbackClamped = Math.min(Math.max(fallback, range.min), range.max)
-            /**
-             * all 是特殊值：滑块位置显示为最大值，但真值是字符串 all。
-             * 判断时要看当前值是否正好是 'all'。
-             */
-            const isAll = effVal === 'all'
-            const numVal = isAll ? range.max : (effVal === '' ? fallbackClamped : (Number(effVal) || range.min))
-            const clampVal = Math.min(Math.max(numVal, range.min), range.max)
-            const shownValue = isAll ? '全部' : String(clampVal)
-            const setFromSlider = (n) => {
-              const v = Number(n)
-              // 拖到最右端且允许 all → 写 all（让 llama.cpp 自己算，比硬编码层数稳）
-              if (item.allowAll && v >= range.max) setParam(item.key, 'all')
-              else setParam(item.key, String(v))
-            }
-            const track = h('input', {
-              type: 'range',
-              className: 'dnp-param-range',
-              'data-testid': 'dnp-param-' + item.key,
-              'aria-label': item.label,
-              min: String(range.min),
-              max: String(range.max),
-              step: String(range.step),
-              value: String(clampVal),
-              onInput: (e) => setFromSlider(e.target.value),
-              onChange: (e) => setFromSlider(e.target.value),
-            })
-            /**
-             * 右侧数值：既是显示也是**精确输入**。
-             * 滑块拖不准（比如 8192 → 8192±1），需要能直接敲。
-             */
-            const numBox = h('input', {
-              type: 'number',
-              className: 'nui-input dnp-param-num',
-              'data-testid': 'dnp-param-num-' + item.key,
-              'aria-label': item.label + '（精确值）',
-              min: String(range.min),
-              max: String(range.max),
-              value: isAll ? String(range.max) : shownValue,
-              disabled: isAll,
-              onChange: (e) => {
-                const n = Number(e.target.value)
-                if (!Number.isFinite(n)) return
-                setParam(item.key, String(Math.min(Math.max(n, range.min), range.max)))
-              },
-            })
-            const allBtn = item.allowAll
-              ? h('button', {
-                type: 'button',
-                className: 'dnp-param-all' + (isAll ? ' is-on' : ''),
-                'data-testid': 'dnp-param-all-' + item.key,
-                title: '让 llama.cpp 自己决定放多少层（等价于 --n-gpu-layers all）',
-                onClick: () => setParam(item.key, isAll ? String(range.max) : 'all'),
-              }, '全部')
-              : null
-            const scale = h('div', { className: 'dnp-param-scale' },
-              h('span', null, String(range.min)),
-              h('span', null, String(range.max)))
-            const sliderCtl = h('div', { className: 'dnp-param-slider' },
-              clearBtn, track,
-              h('div', { className: 'dnp-param-numwrap' }, numBox, allBtn))
-            return h('div', {
-              className: 'dnp-param-row is-slider',
-              key: item.key,
-              'data-set': isSet ? '1' : '0',
-            },
-            h('div', { className: 'dnp-param-main' }, label, hint),
-            sliderCtl,
-            scale)
+      async function copyAddress(txt) {
+        const val = String(txt || apiBase || '')
+        if (!val) return
+        try {
+          const ok = await copyToClipboard(val)
+          if (!ok) {
+            if (!gate.current.disposed) setError('复制失败')
+            return
           }
-
-          /* ── 下拉 / 输入框（原有逻辑；包括「滑块数据缺失」的退回） ── */
-          const common = {
-            className: (item.kind === 'select' ? 'nui-select' : 'nui-input') + ' dnp-param-ctl'
-              + (item.kind === 'text' || item.kind === 'slider' ? ' nui-mono' : ''),
-            'data-testid': 'dnp-param-' + item.key,
-            'aria-label': item.label,
-            value: val,
-            /**
-             * 1.9.53：未设置时给控件打 data-empty，CSS 把文字渲染成「灰色的无」。
-             * select 没有 placeholder 概念，只能靠一个空值 option 兜底。
-             */
-            'data-empty': isSet ? '0' : '1',
-            onChange: (e) => setParam(item.key, e.target.value),
+          if (!gate.current.disposed) {
+            setCopied(true)
+            setNotice('已复制接入地址：' + val)
+            if (gate.current.copyTimer) clearTimeout(gate.current.copyTimer)
+            gate.current.copyTimer = setTimeout(() => {
+              gate.current.copyTimer = null
+              if (!gate.current.disposed) setCopied(false)
+            }, 1800)
           }
-          const ctl = item.kind === 'select'
-            ? h('select', common, (item.options || []).map((opt) => h('option', {
-              key: opt === '' ? '__default' : opt,
-              value: opt,
-            }, opt === '' ? '无' : opt)))
-            : h('input', {
-              ...common,
-              type: item.kind === 'number' ? 'number' : 'text',
-              placeholder: item.placeholder || (item.kind === 'slider' ? '无法读取模型信息，请手填' : ''),
-              step: item.kind === 'number' ? 'any' : undefined,
-              min: item.kind === 'number' ? item.min : undefined,
-              max: item.kind === 'number' ? item.max : undefined,
+        } catch (e) { if (!gate.current.disposed) setError('复制失败：' + errText(e)) }
+      }
+
+      async function copyDiagReport() {
+        const parts = []
+        parts.push('=== dsh-npu 诊断报告 (' + VERSION + ') ===')
+        if (diagnostics) parts.push('\n[Diagnostics]\n' + JSON.stringify(diagnostics, null, 2))
+        if (logs && Array.isArray(logs.lines)) {
+          parts.push('\n[Logs]\n' + logs.lines.map((l) => typeof l === 'string' ? l : JSON.stringify(l)).join('\n'))
+        }
+        const text = parts.join('\n')
+        if (!text.trim()) return
+        try {
+          const ok = await copyToClipboard(text)
+          if (!gate.current.disposed) {
+            if (ok) setNotice('已复制诊断报告到剪贴板')
+            else setError('复制诊断报告失败')
+          }
+        } catch {
+          if (!gate.current.disposed) setError('复制诊断报告失败')
+        }
+      }
+
+      async function loadDetails() {
+        const seq = (gate.current.diagSeq || 0) + 1
+        gate.current.diagSeq = seq
+        try {
+          const [d, l] = await Promise.all([requestJson('diagnostics'), requestJson('logs?tail=120')])
+          if (gate.current.disposed || gate.current.diagSeq !== seq) return
+          if (d.res.ok && d.data) setDiagnostics(d.data)
+          if (l.res.ok && l.data) setLogs(l.data)
+        } catch (e) {
+          if (!gate.current.disposed && gate.current.diagSeq === seq) setError(errText(e))
+        }
+      }
+
+      function choicesForBackend(bid) {
+        return choicesFor(s, bid).map((m) => ({
+          value: modelKey(m),
+          label: m.name || modelLeaf(m.file || m.id || modelKey(m)),
+          backend: m.backend || '',
+        }))
+      }
+
+      function runtimeVariantList(fam) {
+        if (fam === 'strata') return [
+          { id: 'strata-cuda', label: 'Strata CUDA', desc: 'NVIDIA 显卡' },
+          { id: 'strata-hip', label: 'Strata HIP', desc: 'AMD 显卡' },
+          { id: 'strata-sycl', label: 'Strata SYCL', desc: 'Intel Arc 显卡（实验）' },
+        ]
+        if (fam === 'sd-cpp') return [
+          { id: 'sd-cpp-cuda', label: 'stable-diffusion.cpp CUDA', desc: 'NVIDIA 显卡（含 cudart）' },
+          { id: 'sd-cpp-vulkan', label: 'stable-diffusion.cpp Vulkan', desc: 'AMD / Intel / NVIDIA 通用' },
+          { id: 'sd-cpp-rocm', label: 'stable-diffusion.cpp ROCm', desc: 'AMD 显卡（HIP/ROCm）' },
+          { id: 'sd-cpp-cpu', label: 'stable-diffusion.cpp CPU', desc: '纯 CPU（AVX2，无独显可用）' },
+        ]
+        const hubFw = s && s.hub && s.hub.frameworks && s.hub.frameworks[fam]
+        if (hubFw && Array.isArray(hubFw.variants) && hubFw.variants.length) {
+          return hubFw.variants.map((v) => ({ id: 'hub:' + fam + ':' + v.id, label: v.label, desc: v.desc }))
+        }
+        return [
+          { id: 'llamacpp-cuda', label: 'llama.cpp CUDA', desc: 'NVIDIA 显卡' },
+          { id: 'llamacpp-vulkan', label: 'llama.cpp Vulkan', desc: 'AMD / Intel / NVIDIA 通用' },
+          { id: 'llamacpp-rocm', label: 'llama.cpp ROCm', desc: 'AMD 显卡' },
+        ]
+      }
+      function openInstallPicker(family) {
+        const list = runtimeVariantList(family)
+        const base = String(c.computeBase || '').trim().toLowerCase()
+        const wantSuffix = (family === 'strata' && base === 'rocm') ? 'hip' : base
+        const preferred = wantSuffix ? list.find((v) => v && String(v.id || '').toLowerCase().endsWith('-' + wantSuffix)) : null
+        setInstallPicker({ family, variant: (preferred || list[0]).id })
+      }
+      function installRuntime(id) {
+        if (String(id).startsWith('hub:')) {
+          const parts = String(id).split(':')
+          const fwId = parts[1]
+          const variant = parts.slice(2).join(':')
+          post('hub/install', { id: fwId, variant }, '安装 ' + fwId, () => refresh())
+        } else if (String(id).startsWith('strata')) {
+          const installed = !!(backends && backends.strata && backends.strata.available)
+          const route = installed ? 'strata/install-variant' : 'strata/install'
+          post(route, { variant: id, async: true }, '安装 Strata', () => refresh(true))
+        } else if (String(id).startsWith('sd-cpp')) {
+          post('sd/install', { variant: id }, '安装 stable-diffusion.cpp', () => refresh(true))
+        } else {
+          post('runtime/download', { id, async: true }, '安装运行时', () => refresh(true))
+        }
+      }
+      function confirmInstallPicker() {
+        if (!installPicker) return
+        const v = installPicker.variant
+        setInstallPicker(null)
+        installRuntime(v)
+      }
+
+      async function searchHub(q, filterOverride) {
+        const kw = String(q || '').trim()
+        const activeFilter = String(filterOverride !== undefined ? filterOverride : hubFilter).trim().toLowerCase()
+        if (!kw) return
+        const seq = (gate.current.hubSearchSeq || 0) + 1
+        gate.current.hubSearchSeq = seq
+        setHubSearching(true)
+        try {
+          const headers = { 'content-type': 'application/json' }
+          if (gate.current.csrf) headers['x-dsh-npu-csrf'] = gate.current.csrf
+          const reqBody = { q: kw, filter: activeFilter || 'all' }
+          const { res, data } = await requestJson('model/search', { method: 'POST', headers, body: JSON.stringify(reqBody) })
+          if (gate.current.disposed || gate.current.hubSearchSeq !== seq) return
+          if (res.ok && data) {
+            if (data.mirror) setHubMirror(String(data.mirror))
+            setHubResults(Array.isArray(data.items) ? data.items : (Array.isArray(data.models) ? data.models : []))
+          } else setError(errText((data && data.error) || ('搜索失败 HTTP ' + res.status)))
+        } catch (e) {
+          if (!gate.current.disposed && gate.current.hubSearchSeq === seq) setError(errText(e))
+        }
+        finally { if (!gate.current.disposed && gate.current.hubSearchSeq === seq) setHubSearching(false) }
+      }
+      async function openHubRepo(repo) {
+        const seq = (gate.current.hubRepoSeq || 0) + 1
+        gate.current.hubRepoSeq = seq
+        setHub({ open: true, repo, loading: true, files: [], error: '', offlineFallback: false, remoteError: '', pleChoice: 'auto', includeMtp: true, mtpPath: '', includeVision: false, visionPath: '' })
+        try {
+          const headers = { 'content-type': 'application/json' }
+          if (gate.current.csrf) headers['x-dsh-npu-csrf'] = gate.current.csrf
+          const reqFilesBody = { repo }
+          if (hubMirror) reqFilesBody.mirror = hubMirror
+          const { res, data } = await requestJson('model/files', { method: 'POST', headers, body: JSON.stringify(reqFilesBody) })
+          if (gate.current.disposed || gate.current.hubRepoSeq !== seq) return
+          if (res.ok && data && data.ok !== false) {
+            setHub({
+              open: true, repo, loading: false,
+              files: Array.isArray(data.files) ? data.files : [],
+              mirror: String(data.mirror || hubMirror || ''),
+              revision: String(data.revision || ''),
+              skippedWeights: data.skippedWeights || null,
+              error: '',
+              offlineFallback: !!data.offlineFallback,
+              remoteError: String(data.remoteError || ''),
+              pleChoice: 'auto', includeMtp: true, mtpPath: '', includeVision: false, visionPath: '',
             })
-          const main = h('div', { className: 'dnp-param-main' }, label, hint)
-          const ctlWrap = h('div', { className: 'dnp-param-ctlwrap' }, clearBtn, ctl)
-          return h('div', {
-            className: 'dnp-param-row',
-            key: item.key,
-            'data-set': isSet ? '1' : '0',
-          }, main, ctlWrap)
-        }
-
-
-        /* ── 片段 2：一个参数分组 ── */
-        const groupBlock = (g) => {
-          const head = h('div', { className: 'dnp-param-group-head' },
-            h('span', { className: 'dnp-param-group-title' }, g.title),
-            h('span', { className: 'dnp-param-group-desc' }, g.desc))
-          const list = h('div', { className: 'dnp-param-list' }, g.items.map(paramRow))
-          return h('div', { className: 'dnp-param-group', key: g.id }, head, list)
-        }
-
-        /* ── 片段 3：常用 / 高级 切换 ── */
-        const modeBtn = (id, text, on) => h('button', {
-          type: 'button',
-          role: 'tab',
-          'aria-selected': on,
-          className: 'dnp-args-mode' + (on ? ' is-on' : ''),
-          'data-testid': 'dnp-args-mode-' + id,
-          onClick: () => setArgsEdit((x) => (x ? { ...x, mode: id } : x)),
-        }, text)
-        const modes = h('div', { className: 'dnp-args-modes' },
-          modeBtn('basic', '常用', !advanced),
-          modeBtn('advanced', '高级', advanced),
-          h('span', { className: 'dnp-args-modehint' },
-            advanced ? '进阶参数与直填命令行' : '只列常用项，填完直接用'))
-
-        /* ── 片段 4：命令行输入框（仅高级） ── */
-        const argsBox = h('div', { className: 'dnp-param-group' },
-          h('div', { className: 'dnp-param-group-head' },
-            h('span', { className: 'dnp-param-group-title' }, isStrata ? 'Strata 命令行参数' : '命令行参数'),
-            h('span', { className: 'dnp-param-group-desc' },
-              isStrata
-                ? '直接附加到 strata launch。支持 --kv q4_0、--mtp off 等选项。'
-                : '直接附加到 llama-server。适合上面没覆盖到的参数。')),
-          h('textarea', {
-            id: 'dnp-args-input',
-            'data-testid': 'dnp-args-input',
-            className: 'dnp-modal-textarea nui-mono',
-            rows: 3,
-            spellCheck: false,
-            value: argsEdit.value,
-            placeholder: isStrata ? '例如：--kv q4_0 --mtp off' : '例如：--lora D:/adapters/x.gguf --mmproj D:/mmproj.gguf',
-            onInput: (e) => setArgsEdit((x) => (x ? { ...x, value: e.target.value } : x)),
-            onChange: (e) => setArgsEdit((x) => (x ? { ...x, value: e.target.value } : x)),
-          }),
-          h('div', { className: 'dnp-param-hint', style: { marginTop: '6px' } },
-            isStrata
-              ? '命令行优先级最高；模型路径、端口、调用名、后端、引擎与安全相关项由插件托管，写了会被忽略。'
-              : '这里的参数优先级最高，会覆盖上面表单里的同名项。端口、模型路径、调用名由插件托管，写了会被忽略。'))
-
-        /* ── 片段 5：主体内容 ── */
-        const basicGroups = isStrata ? STRATA_PARAM_GROUPS : PARAM_GROUPS
-        const advGroups = isStrata ? [] : ADV_PARAM_GROUPS
-        const basicContent = h(React.Fragment, null, basicGroups.map(groupBlock))
-        const advContent = h(React.Fragment, null,
-          advGroups.map(groupBlock),
-          argsBox)
-        const body = h('div', { className: 'dnp-modal-body dnp-args-body' },
-          modes,
-          advanced ? advContent : basicContent)
-
-        /* ── 片段 6：头部 ── */
-        const head = h('div', { className: 'dnp-modal-head' },
-          h('div', { className: 'dnp-modal-title', id: 'dnp-args-title' }, '模型启动参数'),
-          h('div', { className: 'dnp-modal-sub', id: 'dnp-args-desc' },
-            (argsEdit.name || argsEdit.id) + ' · 只对这个模型生效'))
-
-        /* ── 片段 7：改动摘要 ── */
-        let summary = null
-        if (dirty) {
-          const bits = []
-          if (presetChanged) bits.push(presetChanged + ' 项参数')
-          if (argsChanged) bits.push('命令行')
-          summary = h('span', { className: 'dnp-args-dirty', 'data-testid': 'dnp-args-dirty' },
-            bits.join(' + ') + ' 有改动')
-        } else if (savedText || Object.keys(savedPreset).length) {
-          summary = h('span', { className: 'dnp-args-dirty is-clean', 'data-testid': 'dnp-args-saved' },
-            '已保存 ' + Object.keys(savedPreset).length + ' 项参数')
-        }
-
-        /* ── 片段 8：底栏 ── */
-        const cancelBtn = h(Btn, {
-          label: '取消', kind: 'secondary', 'data-testid': 'dnp-args-cancel',
-          disabled: busy, onClick: close,
-        })
-        const saveBtn = h(Btn, {
-          label: '保存', kind: 'primary', 'data-testid': 'dnp-args-save',
-          disabled: !!disabled, onClick: save,
-        })
-        const actions = h('div', { className: 'dnp-modal-actions' }, summary, cancelBtn, saveBtn)
-
-        /* ── 组装 ── */
-        const dialog = h('div', {
-          className: 'dnp-modal is-wide',
-          'data-testid': 'dnp-args-dialog',
-          role: 'dialog',
-          'aria-modal': 'true',
-          'aria-labelledby': 'dnp-args-title',
-          onClick: (e) => e.stopPropagation(),
-        }, head, body, actions)
-
-        return h('div', {
-          className: 'dnp-modal-mask',
-          'data-testid': 'dnp-args-mask',
-          role: 'presentation',
-          onClick: close,
-          onKeyDown: (e) => {
-            if (e.key === 'Escape') { e.preventDefault(); close() }
-            if (e.key === 'Enter' && (e.ctrlKey || e.metaKey)) { e.preventDefault(); if (!disabled) save() }
-          },
-        }, dialog)
-      }
-
-      /**
-       * 1.9.127：空闲 CD（分钟）设置弹窗。
-       * 用户原话：「放开空闲CD时间设置窗口，不要写死180秒，要让用户能自己手动设置，时间单位按分钟算」。
-       * 入口：调用表每行「上下文 / 空闲CD」列里的 CD 胶囊；保存 POST slot/idle。
-       */
-      function renderIdleDialog() {
-        if (!idleEdit) return null
-        const close = () => setIdleEdit(null)
-        const raw = String(idleEdit.minutes == null ? '' : idleEdit.minutes).trim()
-        const minutes = raw === '' ? NaN : Number(raw)
-        const valid = Number.isFinite(minutes) && Number.isInteger(minutes)
-          && minutes >= 0 && minutes <= IDLE_CD_MAX_MINUTES
-        const save = () => {
-          if (!valid) return
-          const target = idleEdit
-          // 审计 R2-15：等保存成功再关窗；门禁不通过不丢输入，也不静默关窗。
-          if (disabled) return
-          post('slot/idle', { id: target.id, minutes }, '保存空闲 CD', () => { setIdleEdit(null); refreshMultiSlots() })
-        }
-        return h('div', {
-          className: 'dnp-modal-mask', 'data-testid': 'dnp-idle-mask', role: 'presentation',
-          onClick: (e) => { if (e.target === e.currentTarget && !busy) close() },
-          onKeyDown: (e) => {
-            if (e.key === 'Escape') { e.preventDefault(); close() }
-            if (e.key === 'Enter') {
-              // 在按钮上按 Enter 交给按钮自身默认行为（取消/保存各走各的 disabled）。
-              const tag = String((e.target && e.target.tagName) || '').toUpperCase()
-              if (tag === 'BUTTON' || tag === 'A') return
-              e.preventDefault()
-              if (!disabled) save()
-            }
-          },
-        }, h('div', {
-          className: 'dnp-modal', role: 'dialog', 'aria-modal': 'true',
-          'aria-labelledby': 'dnp-idle-title', 'data-testid': 'dnp-idle-dialog',
-          onClick: (e) => e.stopPropagation(),
-        },
-        h('div', { className: 'dnp-modal-head' },
-          h('div', { className: 'dnp-modal-title', id: 'dnp-idle-title' }, '空闲 CD 时间'),
-          h('div', { className: 'dnp-modal-sub', id: 'dnp-idle-desc' },
-            idleEdit.callAs + ' · 单位：分钟')),
-        h('div', { className: 'dnp-modal-body' },
-          h('label', { className: 'dnp-idle-field' },
-            h('span', { className: 'nui-row-title', htmlFor: 'dnp-idle-minutes' }, '调用结束后的空闲 CD（冷却）时间'),
-            h('input', {
-              id: 'dnp-idle-minutes', type: 'number', min: 0, max: IDLE_CD_MAX_MINUTES, step: 1,
-              className: 'nui-input', 'data-testid': 'dnp-idle-minutes',
-              value: idleEdit.minutes,
-              onChange: (e) => setIdleEdit((x) => (x ? { ...x, minutes: e.target.value } : x)),
-            })),
-          h('p', { className: 'dnp-idle-hint' },
-            '最后一次调用结束后至少等这么久，才允许空闲回收或显存压力回收；调用进行中永远不回收。0 = 不等待冷却（空闲回收不按时间触发，压力回收可在调用结束后介入）。'),
-          valid ? null : h('p', { className: 'dnp-idle-error', 'data-testid': 'dnp-idle-error' },
-            '请输入 0–' + IDLE_CD_MAX_MINUTES + ' 的整数分钟')),
-        h('div', { className: 'dnp-modal-actions' },
-          h(Btn, { label: '取消', kind: 'secondary', 'data-testid': 'dnp-idle-cancel', disabled: busy, onClick: close }),
-          h(Btn, { label: '保存', kind: 'primary', 'data-testid': 'dnp-idle-save', disabled: !!disabled || !valid, onClick: save }))))
-      }
-
-      /** 1.8.0：多显卡分卡展示（每张卡一行 + 后端设备号 + 跨厂商提示 + 虚拟适配器折叠） */
-      function renderGpuRows() {
-        const item = (health.items || []).find((x) => x && x.id === 'gpu')
-        const gpus = item && Array.isArray(item.gpus) ? item.gpus : []
-        if (!gpus.length) return null
-        const real = gpus.filter((g) => g && !g.virtual && g.vendor)
-        const virtual = gpus.filter((g) => g && g.virtual)
-        return h('div', { className: 'nui-rows', 'data-testid': 'dnp-gpu-rows' },
-          real.length
-            ? real.map((g) => h(Row, {
-              key: 'gpu-' + g.index,
-              testid: 'dnp-gpu-' + g.index,
-              // 1.9.15：有 PCI 裁决结果时用 displayName（正确型号，如 T10）。
-              // 后端按 PCI 总线位置配对 + 设备号裁决得出，比驱动自称的名字可靠。
-              title: h(React.Fragment, null, g.displayName || g.name,
-                h(Tag, { tone: 'neutral' }, vendorName(g.vendor)),
-                // 驱动型号与实际不符时，把三方数据标出来，不让用户对着错名字猜
-                g.modelMismatch
-                  ? h(Tag, { tone: 'warn' }, '驱动报 ' + String(g.modelMismatch.reported || '').replace(/^NVIDIA\s+/i, ''))
-                  : null,
-                // 1.9.4：优先用后端归一好的 vramGB（15360 MiB → 16），绝不再显示「15G」。
-                // 1.9.5：紧跟 ECC 状态。显存少 1G 的直接原因就是 ECC 校验区吃掉 1/16，
-                // 只显示「16 GB」会让人以为可用显存是满的，必须把 ECC 一并标出：
-                //   支持且开启 → ECC ON；支持但关闭 → ECC OFF；不支持 → 不显示。
-                (g.vramGB || vramCapacityGB(g.vramMB))
-                  ? h(Tag, { tone: 'neutral' },
-                    // 1.9.14：核显/APU 标注「共享」。
-                    // Windows 只报核显的专用显存（本机实测 512 MB），旧代码因此把
-                    // AMD Radeon 8060S 显示成「显存 1 GB」，而它实际能用 16 GB
-                    //（专用 334 MB + 共享系统内存 15947 MB）。
-                    // 现在显存取「总量」，并明确标出共享，避免被误读成独占显存。
-                    '显存 ' + (g.vramGB || vramCapacityGB(g.vramMB)) + ' GB' + (g.vramShared ? '（共享）' : ''))
-                  : null,
-                // 1.9.80：ECC 只属于 NVIDIA 数据中心卡。后端已按厂商写入 null，
-                // 这里再用 gpuEccTag 兜一道——旧缓存/异常数据也不会把 AMD 卡标成 ECC。
-                gpuEccTag(g)
-                  ? h(Tag, { tone: g.eccEnabled ? 'warn' : 'neutral' }, gpuEccTag(g))
-                  : null,
-                // 1.9.5：改了 ECC 但没重启时 current ≠ pending，显存还占着。
-                // 用户实测就是这状态（Current: Enabled / Pending: Disabled），
-                // 不说清会以为「关了怎么还少 1G」。
-                gpuEccTag(g) && typeof g.eccPending === 'boolean' && g.eccPending !== g.eccEnabled
-                  ? h(Tag, { tone: 'warn' }, '重启后 ECC ' + (g.eccPending ? 'ON' : 'OFF'))
-                  : null),
-              // 1.9.9：有设备号就只显示设备号（和 9070 XT 那行保持一致），
-              // 不再把「当前已装后端没有把这张卡报成设备（已识别的设备是 Vulkan0 / CUDA0）」
-              // 这种长解释铺在卡片下面——用户明确要求：和 9070XT 一样只显示设备号。
-              // 真没设备号时才解释原因（那时这条信息才是有用的）。
-              desc: (g.devices && g.devices.length)
-                ? '设备号：' + g.devices.map((d) => d.id + '（' + backendTitle(d.backend) + '）').join(' / ')
-                : (g.noDeviceReason || '当前已装的后端没有把这张卡报成设备'),
-              // 1.9.14：核显的显存在共享系统内存里，Windows 只报专用那几百 MB。
-              // 把「为什么显示 16 GB 却带共享二字」讲清楚，免得用户以为标错了。
-              note: [
-                g.driver ? '驱动 ' + g.driver : '',
-                g.vramShared
-                  ? (g.vramNote || '核显显存来自共享系统内存，非独占')
-                  : '',
-                // 1.9.15：兼容性安装（T10 装 T4 驱动）要说明「为什么标题写 T10」
-                g.modelMismatch
-                  ? '兼容性安装：驱动自称 ' + String(g.modelMismatch.reported || '').replace(/^NVIDIA\s+/i, '') +
-                    '，卡实际是 ' + g.modelMismatch.authoritative +
-                    (g.modelMismatch.pciDevice ? '（PCI 设备号 ' + g.modelMismatch.pciDevice + '）' : '')
-                  : '',
-              ].filter(Boolean).join(' · '),
-            }))
-            : h('p', { className: 'nui-row-desc' }, '未探测到可用 GPU（llama.cpp 会回退 CPU）'),
-          // 1.9.16：多卡提示点「知道了」后**直接消失**，不再留「重新显示」那一行。
-          // 用户原话：「多卡提示只需要弹出一次，点知道了后应该直接消失，而不是留一个
-          // 多卡提示 重新显示的另一个提示」——上一版收起后还挂一行「多卡提示已收起。重新显示」，
-          // 等于用一行新提示替代了旧提示，一样扎眼。
-          // 现在：纯内存态开关，点掉就彻底不渲染（刷新页面才会再出现）。
-          // 这条提示只在多厂商显卡机器上出现，且真出问题时「GPU 落点」自检仍会报，信息不丢。
-          /**
-           * 1.9.79：**「知道了」要真正记住**（用户要求：点掉后刷新页面、重启 DSH 都不再出现）。
-           *
-           * 内存态 `multiVendorDismissed` 只负责「点完立刻隐藏」；持久化靠后端
-           * `config.dismissedHints` —— 点一次写进配置，之后无论怎么刷新都不再渲染。
-           */
-          item && item.multiVendor && !multiVendorDismissed
-            && !(Array.isArray((s.config || {}).dismissedHints) && s.config.dismissedHints.includes('multi-vendor-gpu'))
-            ? h(Note, {
-              tone: 'warn', title: '检测到多种厂商的显卡', testid: 'dnp-gpu-multivendor',
-              actions: h(Btn, {
-                label: '知道了', kind: 'ghost', small: true, 'data-testid': 'dnp-gpu-multivendor-close',
-                onClick: () => {
-                  setMultiVendorDismissed(true)
-                  post('hint/dismiss', { id: 'multi-vendor-gpu' }, '记住提示')
-                },
-              }),
-              children: h('div', null, 'CUDA 只认 NVIDIA、ROCm 只认 AMD，Vulkan 两家都能跑但默认用哪张由驱动序号决定。一次推理只会占用其中一张卡，不能把同一个模型切开用两块卡；要固定就先去「设置 → GPU 设备」指定设备号，启动后自检会核验实际落卡。'),
+          } else {
+            setHub({
+              open: true, repo, loading: false, files: [],
+              error: errText((data && data.error) || ('读取仓库文件失败 HTTP ' + res.status)),
+              offlineFallback: false, remoteError: '',
+              pleChoice: 'auto', includeMtp: true, mtpPath: '', includeVision: false, visionPath: '',
             })
-            : null,
-          virtual.length
-            ? h('details', { className: 'dnp-fold', 'data-testid': 'dnp-gpu-virtual' },
-              h('summary', null, '虚拟/远程显示适配器 ' + virtual.length + ' 个（不参与推理）'),
-              h('ul', { className: 'dnp-steps' }, virtual.map((g) => h('li', { key: 'vgpu-' + g.index },
-                h(Dot, { tone: 'neutral' }),
-                h('span', { className: 'dnp-step-title' }, g.name)))))
-            : null)
-      }
-
-      /**
-       * 1.9.120：推理运行时卡片按「框架」合并：
-       *   - FastFlowLM：单版本
-       *   - llama.cpp：Vulkan / ROCm / CUDA 三个变体合为一行
-       *   - Strata：CUDA / HIP / SYCL 三个变体合为一行
-       * 首次安装与「安装其他版本」共用同一个版本选择弹窗。
-       */
-      function runtimeFamilyRows() {
-        const rows = []
-        const dl = backends.download || {}
-        const runningDl = dl.state === 'running' ? dl : null
-
-        // ---- FastFlowLM（保持原来的单行逻辑）
-        if (frameApplicable('flm')) {
-          const id = 'flm'
-          const m = modeOf(id) || { label: id }
-          const info = optionOf(inference, id)
-          const be = (backends.list || []).find((b) => b && b.id === id) || {}
-          const installedNow = !!info.installed
-          const versionNow = String(be.version || info.version || '')
-          const exeNow = info.exe || be.exe || ''
-          const isDownloading = runningDl && String(runningDl.runtime || '') === id
-          const installLabel = installedNow ? '重新安装最新版 FastFlowLM' : '安装最新版 FastFlowLM'
-          rows.push(h(Row, {
-            key: id, testid: 'dnp-runtime-' + id,
-            /** 1.9.128：运行时行始终纵向排列（描述在上、按钮换行在下）；
-             *  宽屏开始页左栏只有 260–300px，横向 grid 的 ctl auto 列会把描述挤成每行 1 个字 */
-            stack: true,
-            title: h(React.Fragment, null, m.label,
-              installedNow ? h(Tag, { tone: 'ok' }, '已安装') : h(Tag, { tone: 'neutral' }, '未安装'),
-              installedNow && versionNow ? h(Tag, { tone: 'neutral', 'data-testid': 'dnp-runtime-version-' + id }, versionNow) : null,
-              be.sizeMB ? h(Tag, { tone: 'neutral' }, be.sizeMB + ' MB') : null),
-            desc: info.reason || (info.installed ? '运行库已找到' : '尚未配置或安装该运行时'),
-            note: (isDownloading ? downloadProgressText(dl) : '') || (installedNow ? exeNow : ''),
-            ctl: confirming === 'removeRuntime:' + id
-              ? h('span', { className: 'dnp-confirm' }, '确认卸载？',
-                h(Btn, {
-                  label: '确认卸载', kind: 'danger', small: true, 'data-testid': 'dnp-runtime-remove-confirm-' + id,
-                  disabled: busy || conflict, onClick: () => { setConfirming(''); post('runtime/remove', { id }, '卸载运行时') },
-                }),
-                h(Btn, { label: '取消', kind: 'ghost', small: true, disabled: busy, onClick: () => setConfirming('') }))
-              : h(React.Fragment, null,
-                isDownloading
-                  ? h('div', {
-                    className: 'nui-progress' + (Number(dl.total) > 0 ? '' : ' is-indet'),
-                    role: 'status', 'data-testid': 'dnp-runtime-progress-' + id,
-                    'aria-label': '正在下载 ' + m.label,
-                  }, h('i', Number(dl.total) > 0 ? { style: { width: Math.min(100, Math.round((Number(dl.got) || 0) / Number(dl.total) * 100)) + '%' } } : null))
-                  : null,
-                h(Btn, {
-                  label: pending === '安装运行时' ? '安装中…' : installLabel, kind: 'secondary', small: true,
-                  'data-testid': 'dnp-runtime-install-' + id, disabled: busy || conflict,
-                  onClick: () => post('runtime/download', { id }, '安装运行时', (data) => {
-                    if (data) absorb({ runtimeInstall: stripOk(data) }, true)
-                  }, { pollDuring: true }),
-                }),
-                h(Btn, { label: '自动查找 flm.exe', kind: 'ghost', small: true, disabled: busy || conflict, 'data-testid': 'dnp-flm-detect', onClick: () => post('flm/detect', {}, '自动查找 flm.exe') }),
-                info.installed
-                  ? h(Btn, { label: '卸载运行时', kind: 'ghost', small: true, 'data-testid': 'dnp-runtime-remove-' + id, disabled: busy || conflict, onClick: () => setConfirming('removeRuntime:' + id) })
-                  : h(Btn, { label: '配置路径', kind: 'ghost', small: true, onClick: () => goto('settings'), disabled: busy })),
-          }))
-        }
-
-        // ---- llama.cpp（三个后端变体合并为一行）
-        const llamaVariants = runtimeVariantList('llamacpp')
-        if (llamaVariants.length) {
-          const installed = llamaVariants.filter((o) => o.installed)
-          const anyInstalled = installed.length > 0
-          const downloading = runningDl && LLAMA_VARIANTS.includes(String(runningDl.runtime || '')) ? String(runningDl.runtime) : ''
-          const beOf = (vid) => (backends.list || []).find((b) => b && b.id === vid) || {}
-          const infOf = (vid) => optionOf(inference, vid)
-          const paths = installed.map((o) => infOf(o.id).exe || beOf(o.id).exe || '').filter(Boolean)
-          rows.push(h(Row, {
-            key: 'llamacpp', testid: 'dnp-runtime-llamacpp',
-            stack: true,
-            title: h(React.Fragment, null, 'llama.cpp',
-              anyInstalled ? h(Tag, { tone: 'ok' }, '已安装') : h(Tag, { tone: 'neutral' }, '未安装'),
-              installed.map((o) => h(Tag, {
-                key: o.id, tone: 'neutral',
-                'data-testid': 'dnp-runtime-version-' + o.id,
-              }, o.short + (o.version ? ' ' + o.version : '')))),
-            desc: anyInstalled
-              ? '已安装：' + installed.map((o) => o.short + (o.version ? ' ' + o.version : '')).join(' / ') + '；三个后端独立安装，可并存'
-              : (llamaVariants[0].desc || 'Vulkan / ROCm / CUDA 三个独立后端；首次安装弹窗选择版本。'),
-            note: (downloading ? downloadProgressText(runningDl) : '') || paths.join(' ; '),
-            ctl: h(React.Fragment, null,
-              downloading
-                ? h('div', {
-                  className: 'nui-progress' + (Number(runningDl.total) > 0 ? '' : ' is-indet'),
-                  role: 'status', 'data-testid': 'dnp-runtime-progress-' + downloading,
-                  'aria-label': '正在下载 llama.cpp ' + downloading,
-                }, h('i', Number(runningDl.total) > 0 ? { style: { width: Math.min(100, Math.round((Number(runningDl.got) || 0) / Number(runningDl.total) * 100)) + '%' } } : null))
-                : null,
-              anyInstalled
-                ? h(Btn, {
-                  label: '安装其他版本', kind: 'secondary', small: true,
-                  'data-testid': 'dnp-runtime-install-other-llamacpp', disabled: busy || conflict,
-                  onClick: () => openInstallPicker('llamacpp'),
-                })
-                : h(Btn, {
-                  label: pending === '安装运行时' ? '安装中…' : '安装运行时', kind: 'secondary', small: true,
-                  'data-testid': 'dnp-runtime-install-llamacpp', disabled: busy || conflict,
-                  onClick: () => openInstallPicker('llamacpp'),
-                }),
-              installed.map((o) => confirming === 'removeRuntime:' + o.id
-                ? h('span', { key: 'rm-' + o.id, className: 'dnp-confirm' }, '确认卸载 ' + o.short + '？',
-                  h(Btn, {
-                    label: '确认卸载', kind: 'danger', small: true, 'data-testid': 'dnp-runtime-remove-confirm-' + o.id,
-                    disabled: busy || conflict,
-                    onClick: () => { setConfirming(''); post('runtime/remove', { id: o.id }, '卸载运行时') },
-                  }),
-                  h(Btn, { label: '取消', kind: 'ghost', small: true, disabled: busy, onClick: () => setConfirming('') }))
-                : h(Btn, {
-                  key: 'rmbtn-' + o.id, label: '卸载 ' + o.short, kind: 'ghost', small: true,
-                  'data-testid': 'dnp-runtime-remove-' + o.id, disabled: busy || conflict,
-                  onClick: () => setConfirming('removeRuntime:' + o.id),
-                })),
-              h(Btn, { label: '配置路径', kind: 'ghost', small: true, onClick: () => goto('settings'), disabled: busy })),
-          }))
-        }
-
-        // ---- Strata（CUDA / HIP / SYCL 三个后端变体合并为一行）
-        const strataInfo = backends.strata || {}
-        const strataVariants = runtimeVariantList('strata')
-        if (strataVariants.length || strataInfo.available === true) {
-          const installedNow = strataInfo.available === true
-          const versionNow = String(strataInfo.version || '')
-          const installedVariants = strataVariants.filter((o) => o.installed)
-          const activeVariant = installedVariants.find((o) => o.active)
-          const activeLabel = activeVariant ? activeVariant.short : ''
-          /**
-           * Strata 更新进度来自后端后台任务（state.strataUpdate，随 3 秒轮询/刷新保留）：
-           * 阶段名来自 strata update 的真实输出（读取源/下载/解压/校验/试启动/切换），
-           * 只有真实下载行带百分比；其余阶段显示不确定进度条，不伪造总体进度。
-           */
-          const su = (s.strataUpdate && typeof s.strataUpdate === 'object') ? s.strataUpdate : null
-          const suRunning = !!su && su.state === 'running'
-          const suError = !!su && su.state === 'error'
-          const suDone = !!su && su.state === 'done' && (() => {
-            const at = Number(su.finishedAt) || 0
-            return !at || Date.now() - at < 10 * 60 * 1000
-          })()
-          const suDisp = strataUpdateDisplay(su)
-          const suPercent = suDisp.percent
-          const suStage = suDisp.stage
-          const suRaw = su ? String(su.line || '') : ''
-          const descNow = installedNow
-            ? 'Strata 终端已就绪' + (installedVariants.length ? '；已安装版本：' + installedVariants.map((o) => o.short).join(' / ') : '；尚未安装特定后端版本')
-              + (activeLabel ? '；当前使用：' + activeLabel : '')
-            : String(strataInfo.reason || '未找到 Strata：点「安装运行时」选择版本')
-          rows.push(h(Row, {
-            key: 'strata', testid: 'dnp-runtime-strata',
-            stack: true,
-            title: h(React.Fragment, null, 'Strata',
-              installedNow ? h(Tag, { tone: 'ok' }, '已安装') : h(Tag, { tone: 'neutral' }, '未安装'),
-              installedNow && versionNow ? h(Tag, { tone: 'neutral', 'data-testid': 'dnp-runtime-version-strata' }, versionNow) : null,
-              installedVariants.map((o) => h(Tag, {
-                key: o.id, tone: 'neutral',
-                'data-testid': 'dnp-runtime-strata-variant-' + o.id,
-              }, o.short + (o.active ? ' · 当前' : ''))),
-              suRunning ? h(Tag, { tone: 'info', 'data-testid': 'dnp-strata-update-running' }, '更新中' + (suPercent != null ? ' ' + suPercent + '%' : '')) : null,
-              suDone ? h(Tag, { tone: 'ok', 'data-testid': 'dnp-strata-update-done' }, su.version ? '已更新到 ' + su.version : '更新完成') : null,
-              suError ? h(Tag, { tone: 'warn', 'data-testid': 'dnp-strata-update-error' }, '更新失败') : null),
-            desc: descNow,
-            note: suRunning
-              ? ('更新中：' + (suStage || '处理中…') + (suRaw && !suStage ? '（' + suRaw + '）' : ''))
-              : suError
-                ? ('更新失败：' + String(su.error || su.reason || '未知原因'))
-                : suDone
-                  ? ('更新完成' + (su.version ? '：Strata ' + su.version : '') + (installedNow ? '（' + String(strataInfo.python || '') + '）' : ''))
-                  : (installedNow ? String(strataInfo.python || '') : ''),
-            ctl: h(React.Fragment, null,
-              installedNow
-                ? h(Btn, {
-                  label: '安装其他版本', kind: 'secondary', small: true,
-                  'data-testid': 'dnp-runtime-install-other-strata', disabled: busy || conflict || suRunning,
-                  onClick: () => openInstallPicker('strata'),
-                })
-                : h(Btn, {
-                  label: '安装运行时', kind: 'secondary', small: true,
-                  'data-testid': 'dnp-runtime-install-strata', disabled: busy || conflict,
-                  title: '首次安装会弹窗选择 Strata 版本（会下载官方 install.ps1 并装到 <dataRoot>/runtimes/Strata）',
-                  onClick: () => openInstallPicker('strata'),
-                }),
-              h(Btn, {
-                label: '重新探测', kind: 'ghost', small: true, 'data-testid': 'dnp-runtime-probe-strata',
-                disabled: busy || conflict,
-                onClick: () => post('health/refresh', {}, '重新探测 Strata'),
-              })),
-          }))
-        }
-        return rows
-      }
-
-      function renderStart() {
-        const primaryBtnLabel = pending === '启动推理'
-          ? '启动中…'
-          : (view.key === 'running' || view.key === 'warm' ? '按当前选择重启' : '启动推理')
-        return h(React.Fragment, null,
-          h('div', { className: 'nui-cols', 'data-layout': 'start' },
-          /**
-           * 1.9.117：四个区块收进三根列（左：推理框架 + 引擎与硬件；中：运行状态；右：实时遥测）。
-           * 原来它们是 grid 的直接子元素、靠 grid-area 摆位，列高各算各的，
-           * 右下角就空出一大块。现在每根列自己是一根 flex 列、最后一张卡撑到列底。
-           * 区域分配仍走 CSS grid-area，DOM 顺序不动（见 PANEL_CSS 的 1.9.117 块）。
-           */
-          h('div', { className: 'nui-col' },
-          h('div', { className: 'nui-sect' },
-            h(ConsoleCard, {
-              view, slots, c, rt,
-              backendId: inference.selected || c.backendPref,
-            })),
-          ),
-          h('div', { className: 'nui-col' },
-          h('div', { className: 'nui-sect' },
-            h(Card, {
-              title: h(React.Fragment, null, h(Icon, { name: 'play' }), '运行状态'),
-              side: h(React.Fragment, null,
-                h('span', { className: 'nui-status', 'data-testid': 'dnp-status-pill' },
-                  h(Dot, { tone: view.tone, live: view.live }),
-                  h('span', { 'data-testid': 'dnp-status-text' }, view.text))),
-              testid: 'dnp-start-card',
-              children: h(React.Fragment, null,
-                h('div', { className: 'dnp-hero' },
-                  h('div', { className: 'dnp-hero-top' },
-                    h(HeroGauge, { view }),
-                    h('div', { className: 'dnp-hero-main' },
-                  /**
-                   * 1.9.107：**灯带挪进英雄行**，与「代理已就绪，可直接调用」同一行。
-                   *
-                   * 原来它自己占一整行（左边一条进度条、右边一句重复的状态文案），
-                   * 卡片顶部因此多出一行纯装饰，还把真正的主文案挤到第二行。
-                   * 现在：灯带在最左，紧跟着状态主文案，副标题跟在后面。
-                   */
-                  h(StageLamp, { stage: view.stage }),
-                  /**
-                 * 1.9.104：warm 现在有两种情况，副标题要说准 ——
-                 *   ① 模型真在加载（loadState=loading）→「模型正在加载」
-                 *   ② 引擎已起、模型还没加载（懒加载常态）→「引擎已启动，模型将在首次请求时加载」
-                 * 以前这格固定写「模型正在加载」，于是没加载任何模型时也在那儿假装转圈。
-                 */
-                h('span', { className: 'dnp-hero-text' }, !state ? '正在读取状态'
-                  : view.key === 'running' ? '代理已就绪，可直接调用'
-                    : view.key === 'warm' ? (slots.some((x) => x && slotLoadState(x) === 'loading') ? '模型正在加载' : '引擎已启动，模型将在首次请求时加载')
-                      : view.key === 'starting' ? '正在启动引擎'
-                        : view.key === 'switching' ? '正在切换框架'
-                          : '引擎未启动'),
-                  h('span', { className: 'dnp-hero-sub' },
-                    h('span', null, '已保存框架：' + (modeOf(c.backendPref) ? modeOf(c.backendPref).label : '尚未选择')),
-                    h('span', { 'aria-hidden': 'true' }, '·'),
-                    h('span', null, '按需启动：' + (rt.runtimeEnabled ? '允许' : '已关闭')),
-                    h('span', { 'aria-hidden': 'true' }, '·'),
-                    h('span', null, '端口 ' + (rt.front ? rt.front.replace(/^https?:\/\//, '').replace(/\/v1$/, '') : (c.runtimePort || '—'))))),
-                    ),
-                  ),
-                h('div', { className: 'dnp-slot-head' },
-                  h('span', null, '模型槽位'),
-                  h('span', { className: 'dnp-slot-head-side' }, slotReadyCount + ' / ' + slots.length + ' 在服务')),
-                slots.length
-                  ? h('div', { className: 'dnp-slot-grid' }, slots.map((x) => {
-                    /**
-                     * 1.9.70：行尾「常驻 ON / 常驻 OFF」开关（用户要求：空闲不再回收这个槽位）。
-                     *
-                     * 状态有两个来源，优先运行态：
-                     *   - runtime.slots[i].keepLoaded 是权威值——只有它代表「此刻真的不回收」；
-                     *   - 老后端还没透出这个字段时，回退到 config.slots[i].keepLoaded 这条持久值，
-                     *     否则按钮会永远停在 OFF，用户点了也看不出结果。
-                     *
-                     * 不做乐观更新：这里只显示后端确认过的状态，点击成功后由 perform 的 refresh()
-                     * 拉回新快照再翻转——请求失败时按钮不会先翻过去再翻回来，与「启动/停止」一致。
-                     */
-                    const cfgSlot = (c.slots || []).find((sl) => sl && sl.id === x.id)
-                    const cur = x.keepLoaded !== undefined ? x.keepLoaded === true : !!(cfgSlot && cfgSlot.keepLoaded)
-                    const pinLabel = '常驻 ' + x.id
-                    /**
-                     * 1.9.76（用户要求）：**运行状态这一行只显示模型名，不显示路径**。
-                     *
-                     * 旧写法 `(x.model || x.id)` 直接把 `D:\DSHQK\SuiXin\Mods\xxx\xxx.gguf`
-                     * 铺进一行——一屏四行全是同一个长路径前缀，模型叫什么反而看不见。
-                     * 现在：取文件名主干（去目录、去 .gguf），与下拉框的 modelLeaf 同一套规则。
-                     */
-                    /**
-                     * 1.9.76：名字格只放模型名（文件名主干），不铺路径。
-                     *
-                     * 1.9.79 补：**前面再加一个用途标签**（role）。
-                     * 用户在这个列表里找的是「哪一行是翻译、哪一行是向量、哪一行是对话」，
-                     * 而 `LFM3-Omni-2B-Q4_K_M` / `Index-Translate-omni-2B.Q4_K_S` 这种长模型名
-                     * 一眼分不出来。`/slots` 一直在下发 `role`，前端从没读过。
-                     * 两者都要：模型名是「跑的是哪个文件」，用途是「这行是干什么的」。
-                     * 模型名仍是主文本（1.9.76 的用户要求），role 只是它前面的小标签。
-                     */
-                    const slotName = modelLeaf(x.model) || modelLeaf(cfgSlot && cfgSlot.model) || String(x.id || '')
-                    const slotRole = String(x.role || (cfgSlot && cfgSlot.role) || '').trim()
-                    /** 框架短名（CUDA / Vulkan / ROCm / FLM / OGA）；认不出就退回后端 id */
-                    const frameShort = (modeOf(x.backend) || {}).short || String(x.backend || '—')
-                    /**
-                     * 1.9.105：行 title 汇总完整信息。
-                     * 窄宽度下端口/pid/落卡会被隐藏（见 dnp-slot-secondary），
-                     * 但排查时鼠标悬停仍要能看到，不能因为省地方就把信息丢掉。
-                     */
-                    const isSlotBusy = !!(x.starting || slotLoadState(x) === 'loading' || (Number(x.busy) || 0) > 0)
-          const slotTitle = [slotName, slotStateText(x)
-                      , x.port ? '端口 ' + x.port : ''
-                      , x.pid ? 'pid ' + x.pid : ''
-                      , x.device ? ('实际 ' + (x.device.deviceId || x.device.deviceName || '未知设备')) : ''
-                    ].filter(Boolean).join(' · ')
-                    return h('div', { className: 'dnp-slot' + ((Number(x.busy) || 0) > 0 ? ' is-busy' : ''), key: x.id, 'data-testid': 'dnp-slot-' + x.id, title: slotTitle },
-                      h(Dot, { tone: slotTone(x), live: slotTone(x) === 'ok' }),
-                      /**
-                       * 名字与状态**同一个单元格**：名字过长时在这里就地截断（省略号），
-                       * 不会把后面的框架、常驻按钮挤到下一行去——用户要求「同一排且不能错位」。
-                       */
-                      h('span', { className: 'dnp-slot-name', title: String(x.model || slotName) + ' · ' + slotStateText(x) },
-                        slotRole ? h('span', { className: 'dnp-slot-role', 'data-testid': 'dnp-slot-role-' + x.id }, slotRole) : null,
-                        h('span', { className: 'dnp-slot-name-text' }, slotName),
-                        h('span', { className: 'dnp-slot-state-inline' }, ' · ' + slotStateText(x))),
-                      /**
-                       * 1.9.105：端口与 pid 是「排查时才需要」的次要信息，标上 dnp-slot-secondary，
-                       * 窄到放不下时由容器查询先隐藏它们，而不是把「常驻」按钮挤到下一行。
-                       */
-                      x.port ? h('span', { className: 'nui-mono dnp-slot-secondary' }, ':' + x.port) : null,
-                      x.pid ? h('span', { className: 'nui-mono dnp-slot-secondary' }, 'pid ' + x.pid) : null,
-                      /**
-                       * 1.9.79：router 承载的槽位要标「共享」。
-                       *
-                       * 本机实测：vision / memory / chat 三个槽位显示同一个 `:2615` 和
-                       * `pid 39376`。用户看到三个模型共用同一个端口，第一反应是「状态错了」；
-                       * 而 `/slots` 一直在下发 `via: 'router'`，前端没读过。标出来顺便解释
-                       * 「卸载其中一个不会影响其它模型，但杀进程会一起没」这件事。
-                       */
-                      x.via === 'router'
-                        ? h(Tag, {
-                          tone: 'neutral', 'data-testid': 'dnp-slot-shared-' + x.id,
-                          title: '与同框架的其它槽位共用同一个 router 进程（端口 ' + (x.port || '—') + '）：模型按需加载，互不影响；但停止这个进程会一起卸载',
-                        }, '共享')
-                        : null,
-                      x.busy ? h(Tag, { tone: 'info' }, '处理中 ' + x.busy) : null,
-                      /**
-                       * 1.8.0：实际落卡（llama.cpp 日志解析）；和绑定不符时自检会标红。
-                       * 1.9.105：与端口/pid 同属次要信息 —— 窄宽度时一起让位，保住「名字·状态 | 框架 | 常驻」这条主信息。
-                       */
-                      x.device ? h('span', { className: 'dnp-slot-secondary' },
-                        h(Tag, { tone: x.device.onGpu === false ? 'warn' : 'neutral', 'data-testid': 'dnp-slot-device-' + x.id },
-                          '实际 ' + (x.device.deviceId || x.device.deviceName || '未知设备') + (x.device.onGpu === false ? '（CPU）' : ''))) : null,
-                      /**
-                       * 1.9.76（用户要求）：**框架名紧跟在模型名后面**，且与「常驻」按钮同一排。
-                       *
-                       * 为什么不做成单独一行：用户明确要求「名字后面要保留框架，且与常驻按钮在同一排、不能错位」。
-                       * 位置就在这里——名字（可压缩）→ 状态 → 端口/pid/设备 → **框架** → 常驻（margin-left:auto 贴右）。
-                       * 名字那一格是 flex:1 且可省略，所以最长的那行也只会压名字，不会把框架和按钮挤走。
-                       */
-                      h('span', { className: 'dnp-slot-frame', 'data-testid': 'dnp-slot-frame-' + x.id, title: String(x.backend || '') }, frameShort),
-                      /**
-                       * 常驻按钮固定贴在这一行最右（margin-left:auto，见 PANEL_CSS 的 .dnp-slot-pin）。
-                       * 为什么套一层 span 而不是直接给 Btn 传 className：Btn 先算好
-                       * 'nui-btn ...' 再用 ...props 展开，同名的 className 会被覆盖掉，
-                       * 直接传就会把宿主按钮样式整套冲掉。
-                       */
-                      h('span', { className: 'dnp-slot-pin' },
-                        h(Btn, {
-                          label: pending === pinLabel ? '处理中…' : (cur ? '常驻 ON' : '常驻 OFF'),
-                          kind: cur ? 'secondary' : 'ghost',
-                          small: true,
-                          'aria-pressed': cur,
-                          'data-testid': 'dnp-slot-pin-' + x.id,
-                          title: cur ? '该槽位空闲时不再被回收；点一下取消常驻' : '设为常驻：这个槽位空闲时不再被回收',
-                          disabled: busy || conflict || slotBusy,
-                          onClick: () => post('slot/keep', { id: x.id, on: !cur }, pinLabel, () => refresh()),
-                        })))
-                  }))
-                  : h('p', { className: 'nui-row-desc' }, '尚未加载任何模型：选好框架与模型后点「启动推理」。'),
-                renderAddressRow('dnp-api-url'),
-                /**
-                 * 1.9.17：启动/停止合并为**一个**按钮（用户要求「合并启动推理和停止推理按钮」）。
-                 *
-                 * 为什么可以合并：这两个动作本来就是互斥的——引擎要么在跑要么没跑，
-                 * 并列摆两个按钮时永远有一个是灰的，占地方还让人先判断"我现在该点哪个"。
-                 * 合并后按钮本身就是状态的一部分：没跑→「启动推理」，跑了→「停止推理」。
-                 *
-                 * 但**不删** stop 的独立性：视图处于中间态（starting/switching/stopping）时
-                 * 按钮保持禁用，避免在过渡期连点造成状态错乱。
-                 */
-                h('div', { className: 'dnp-actions' },
-                  (() => {
-                    const canStop = slots.some((x) => x && (x.ready || x.pid)) || view.key === 'running' || view.key === 'warm'
-                    if (canStop) {
-                      /**
-                       * 1.9.79 修：**部分槽位已加载时，必须还能「加载剩下的」**。
-                       *
-                       * 1.9.17 把启动/停止合并成一个按钮（谁在跑就显示谁），逻辑上没错，
-                       * 但它默认了「要么全在跑、要么全没跑」。真实情况不是这样：router 按需加载，
-                       * 本机就是 vision/memory/chat 已就绪、translate/organize 还没加载。此时
-                       * canStop=true → 只剩「停止推理」，用户想用 translate 时**没有任何按钮能把它拉起来**，
-                       * 只能先停掉全部（连带卸掉正在用的三个）再重新启动。
-                       *
-                       * 所以在停止按钮旁边补一个「加载剩余 N 个」：走同一条 startSelected
-                       * （POST /backend {load:true}），后端会 ensure 全部槽位，已经 ready 的不会被重复拉起。
-                       */
-                      const notReady = slots.filter((x) => x && x.ready !== true && x.enabled !== false)
-        const hasActivity = !!pending || !state || view.key === 'starting' || view.key === 'switching' || view.key === 'stopping'
-        const liveNow = view.live || view.key === 'starting' || view.key === 'switching' || view.key === 'stopping'
-                      return h(React.Fragment, null,
-                        h(Btn, {
-                          label: pending === '停止推理' ? '停止中…' : '停止服务',
-                          kind: 'secondary', icon: 'stop', 'data-testid': 'dnp-stop-btn',
-                          disabled: !!stopBlockReason || busy || conflict,
-                          onClick: stopRuntime,
-                        }),
-                        notReady.length
-                          ? h(Btn, {
-                            label: '加载剩余 ' + notReady.length + ' 个',
-                            kind: 'primary', icon: 'play', 'data-testid': 'dnp-start-more',
-                            /**
-                             * 1.9.104：说清楚这个按钮到底做什么 —— 「加载剩余」听起来像立刻把权重读进显存，
-                             * 实际上它只是把槽位挂到引擎上（ensure），权重仍是首次请求时才加载。
-                             */
-                            title: '还有 ' + notReady.length + ' 个槽位没挂上：' + notReady.map((x) => x.role || x.id).join('、')
-                              + '。点它会启动引擎并把它们登记好；模型权重在首次请求时读取（大模型约 30–60 秒）。',
-                            disabled: !!startBlockReason || busy || conflict,
-                            onClick: () => startSelected('button'),
-                          })
-                          : null)
-                    }
-                    return h(Btn, {
-                      label: primaryBtnLabel, kind: 'primary', icon: 'play', 'data-testid': 'dnp-start-btn',
-                      disabled: !!startBlockReason || busy || conflict, loading: pending === '启动推理',
-                      onClick: () => startSelected('button'),
-                    })
-                  })(),
-                  h(Btn, {
-                    label: '刷新状态', kind: 'ghost', small: true, icon: 'refresh',
-                    'data-testid': 'dnp-refresh-btn', disabled: busy, onClick: () => refresh(true),
-                  })),
-                startBlockReason && !(busy && pending === '启动推理')
-                  ? h('p', { className: 'dnp-reason', 'data-testid': 'dnp-start-reason' }, '启动按钮不可用：' + startBlockReason)
-                  : null,
-                state && !startBlockReason && stopBlockReason && !slots.some((x) => x && x.ready)
-                  ? h('p', { className: 'dnp-reason' }, '启动后接入地址即可用于 OpenAI 兼容客户端。')
-                  : null)})),
-          ),
-          h('div', { className: 'nui-col' },
-          h('div', { className: 'nui-sect' },
-            h(Card, {
-              title: '引擎与硬件',
-              side: h('span', { className: 'nui-caption' }, backends.chosen ? ('当前选路：' + (backends.chosen.label || backends.chosen.id)) : '尚未完成硬件选路'),
-              testid: 'dnp-engines-card',
-              children: h(React.Fragment, null,
-                h('div', { className: 'dnp-grid2' },
-                  h('div', { className: 'nui-row' },
-                    h('div', { className: 'nui-row-main' },
-                      h('div', { className: 'nui-row-title' }, 'NPU', h(Tag, { tone: hardwareTone(health, 'npu', backends) }, hardwareTagText(health, 'npu', backends))),
-                      h('div', { className: 'nui-row-desc' }, hardwareDetail(health, 'npu', backends) || '未探测到 NPU'))),
-                  // 1.8.0：GPU 概览只给「几张卡 + 状态」，具体每张卡在下面逐行列，不再拼成一行
-                  h('div', { className: 'nui-row' },
-                    h('div', { className: 'nui-row-main' },
-                      h('div', { className: 'nui-row-title' }, 'GPU',
-                        h(Tag, { tone: hardwareTone(health, 'gpu', backends) }, hardwareTagText(health, 'gpu', backends)),
-                        gpuRealCount ? h(Tag, { tone: 'neutral' }, gpuRealCount + ' 张') : null),
-                      h('div', { className: 'nui-row-desc' }, gpuRealCount ? '每张卡一行见下；混合厂商时一次推理只用其中一张' : '未探测到 GPU')))),
-                renderGpuRows(),
-                h('div', { className: 'nui-rows', 'data-testid': 'dnp-engine-rows' },
-                  engineRows.map(({ mode, info }) => h(Row, {
-                    key: mode.id,
-                    title: mode.label,
-                    tags: h(React.Fragment, null,
-                      h(Tag, { tone: 'neutral' }, mode.device),
-                      info.available === true ? h(Tag, { tone: 'ok' }, '可用') : info.installed ? h(Tag, { tone: 'warn' }, '已安装未验证') : h(Tag, { tone: 'neutral' }, '未安装')),
-                    desc: info.reason || (info.available ? '运行库已找到' : '尚未配置或安装该运行时'),
-                    ctl: mode.id === 'amd-hybrid'
-                      ? h(Btn, { label: '查看 OGA 设置', kind: 'ghost', small: true, onClick: () => goto('settings'), disabled: busy })
-                      : h(Btn, { label: '配置路径', kind: 'ghost', small: true, onClick: () => goto('settings'), disabled: busy }),
-                  })))),
-            })),
-          h('div', { className: 'nui-sect' },
-            h(Card, {
-              /**
-               * 1.9.48：标题不再写死「五选一」。
-               *
-               * 未安装的框架会被隐藏，可选项数会变（本机只剩 3 个），
-               * 写死「五选一」就与实际不符。改成按当前可见数量动态生成。
-               */
-              title: '推理框架 · ' + visibleModes.length + ' 选一',
-              side: selectionDirty ? h(Tag, { tone: 'warn' }, '未保存') : null,
-              testid: 'dnp-modes-card',
-              children: h(React.Fragment, null,
-                // 1.9.0：没有 NPU 就把 flm / amd-hybrid 两个框架藏掉（用户要求：默认不显示跑不起来的框架）。
-                // 1.9.15：扩展为**按能力统一隐藏**——没 N 卡藏 CUDA、没 A 卡藏 ROCm，提示文案
-                // 要把「藏了哪些、为什么」一次说清，并给一个统一的"仍然显示"出口。
-                // 1.9.48：「仍然显示」这个出口**只对硬件不适用的情况开放**。
-                //   未安装的框架不该有出口——装了它自然会出现，给个「强制显示」按钮
-                //   只会让人显示出一个点了也跑不了的选项（那正是用户这次要求消除的）。
-                hiddenFrames.length
-                  ? h('div', { className: 'nui-row is-stack', 'data-testid': 'dnp-npu-hidden-hint' },
-                    h('div', { className: 'nui-row-main' },
-                      h('div', { className: 'nui-row-note' }, hiddenFrameHint)),
-                    hiddenByHardware.length
-                      ? h('div', { className: 'nui-row-ctl' },
-                        h(Btn, {
-                          label: '仍然显示这些框架', kind: 'ghost', small: true, 'data-testid': 'dnp-npu-reveal',
-                          disabled: busy,
-                          onClick: () => {
-                            setNpuRevealed(true)
-                            // 1.9.45：同步写 ref 镜像，否则轮询的旧闭包仍读 false，
-                            // 下一次 absorb 会把用户选回的 flm 又收敛成 vulkan。
-                            gate.current.revealed = true
-                            // 原来选的框架被藏掉了：把那个选择还原进草稿（仍只改草稿、不写盘）。
-                            const keep = savedNpuPref || (hiddenFrames.indexOf(String(draft.selected || '')) >= 0 ? draft.selected : '')
-                            if (keep) setDraft((d) => ({ ...d, selected: keep }))
-                          },
-                        }))
-                      : null)
-                  : null,
-                // 用户明确说过：无 NPU 时"默认隐藏"就够，但也允许他显式要求显示出来看看。
-                // 点了「仍然显示」之后说明一下：这些框架在本机跑不起来，只是给用户看。
-                // 1.9.48：这条提示只对「硬件不适用」有意义——未安装的框架不给这个出口，
-                // 所以仅当确实有硬件原因被隐藏时才说明。
-                revealAllFrames && hiddenByHardware.length
-                  ? h('p', { className: 'nui-row-note', 'data-testid': 'dnp-npu-reveal-hint' },
-                    '已按你的要求显示全部框架：被隐藏的那些在本机缺少对应硬件，启动会失败。')
-                  : null,
-                h('div', { className: 'dnp-modes', role: 'radiogroup', 'aria-label': '推理框架' },
-                  visibleModes.map((m) => {
-                    const info = optionOf(inference, m.id)
-                    const hint = m.id === 'amd-hybrid'
-                      ? (oga.ready === true ? 'OGA 环境探测通过' : '需要配置 OGA 环境')
-                      : info.available === true ? '可用' : info.installed ? '已安装，切换时校验设备' : '未检测到运行时'
-                    // 无 NPU 但用户点了显示：仍然可选中（不夺权），但标出「无 NPU」让他知道跑不起来
-                    const noNpu = !npuPresent && NPU_FRAMEWORKS.indexOf(m.id) >= 0
-                    return h('label', { className: 'dnp-mode', key: m.id, 'data-selected': draft.selected === m.id, 'data-testid': 'dnp-mode-' + m.id },
-                      h('input', {
-                        type: 'radio', name: 'dnp-backend', value: m.id,
-                        checked: draft.selected === m.id, disabled: busy,
-                        /**
-                         * 1.9.45：点框架**立刻弹窗确认**，不再只是改草稿等用户去找
-                         * 那个不显眼的「保存并切换」。确认 → 写配置切换；取消 → 什么都不变。
-                         */
-                        onChange: () => requestSwitch(m.id),
-                      }),
-                      h('span', { className: 'dnp-mode-main' },
-                        h('span', { className: 'dnp-mode-title' }, m.label,
-                          h(Tag, { tone: 'neutral' }, m.device),
-                          noNpu ? h(Tag, { tone: 'warn' }, '无 NPU') : null),
-                        h('span', { className: 'dnp-mode-desc' }, draft.selected === m.id ? m.desc : hint)))
-                  })),
-                // 1.9.0：草稿被收敛过（原来存的是 NPU 框架、但本机没 NPU）——说清楚"只改了草稿、
-                // 配置没动"，并保留原来的提示文案机制（不静默改配置，也不假装用户自己换的）。
-                savedNpuPref
-                  ? h(Note, {
-                    tone: 'warn',
-                    title: '已保存的框架是「' + (modeOf(savedNpuPref) || { label: savedNpuPref }).label + '」，但本机没有 NPU',
-                    testid: 'dnp-npu-pref-converged',
-                    children: '该框架已隐藏，草稿已暂时收敛到「' + (modeOf(NPU_FALLBACK_MODE) || { label: NPU_FALLBACK_MODE }).label +
-                      '」；配置一个字都没改，点「确认切换」或「启动推理」才会写盘。要保留原来的选择，点上面的「仍然显示 NPU 框架」。',
-                  })
-                  : null,
-                // 无 NPU 且用户仍选了被隐藏的框架（点了"仍然显示"后选的）：明确劝退，不夺权
-                selected && !npuPresent && NPU_FRAMEWORKS.indexOf(selected.id) >= 0
-                  ? h('p', { className: 'dnp-reason', 'data-testid': 'dnp-npu-selected-warning' },
-                    '本机没有 NPU：「' + selected.label + '」即使选中也启动不了（插件会直接报错），请改选一个 GPU 框架。')
-                  : null,
-                /**
-                 * 1.9.25：**删掉这里的「GGUF 模型」下拉**（用户图 2 指的那个）。
-                 *
-                 * 用户反馈：「这个卡片下的 GGUF 模型选择可以一栏可以删掉了」。
-                 *
-                 * 为什么该删：模型选择已经在**模型调用表**里了，而且那张表
-                 * 才是真正的入口——它为每个模型分配调用名、标出状态、支持多模型。
-                 * 这里再来一个下拉，等于同一个配置有两个入口：
-                 *   - 在这改 → 只影响「启动用哪个模型」（pinned）
-                 *   - 在调用表改 → 影响槽位
-                 * 两个入口写的是不同字段，用户看不出区别，只觉得"改了没生效"。
-                 *
-                 * 现在模型一律在调用表里管；这张卡只负责「选推理框架」。
-                 * `pinned` 仍由调用表里那一行的主槽位承载，不再靠这个下拉。
-                 */
-                // 给用户一条明确指路，避免「模型没了」的困惑
-                draft.selected
-                  ? h('p', { className: 'nui-row-note', 'data-testid': 'dnp-model-moved-hint' },
-                    '模型统一在「模型调用表」里管理：为每个模型设置调用名、查看加载状态。')
-                  : null,
-                draft.selected === 'amd-hybrid'
-                  ? h(Note, {
-                    tone: oga.ready === true ? 'ok' : 'warn',
-                    title: oga.ready === true ? 'OGA 环境探测通过' : 'OGA 环境尚未就绪',
-                    testid: 'dnp-oga-guide',
-                    children: h(React.Fragment, null,
-                      h('div', null, oga.reason || '请配置 Python 解释器、AMD SDK 根目录与匹配的 hybrid ONNX 模型包。'),
-                      h('div', { className: 'nui-mono dnp-sect-gap' }, '模型目录：' + (((c.oga || {}).modelDir) || '未配置')),
-                      // 红框位置：一键部署。只做能自动化的部分（Python 3.12 → venv → AMD wheel → 探测 → 回填），
-                      // AMD SDK 与 hybrid 模型包必须人工准备，进度面板里以「还差人工步骤」明示，不谎报成功。
-                      h('div', { className: 'dnp-actions' },
-                        h(Btn, { label: '配置 OGA 环境', kind: 'secondary', small: true, onClick: () => goto('settings'), disabled: busy }),
-                        confirming === 'ogaDeploy'
-                          ? h('span', { className: 'dnp-confirm' }, '确认一键部署？会联网下载/安装 Python 3.12，并在数据目录建 venv、装 AMD OGA wheel；不改动系统 Python。',
-                            h(Btn, {
-                              label: '确认部署', kind: 'primary', small: true, 'data-testid': 'dnp-oga-deploy-confirm',
-                              disabled: busy || conflict || setupRunning,
-                              onClick: () => {
-                                setConfirming('')
-                                // pythonAutoInstall：确认文案承诺了「缺 3.12 时自动装到数据目录」，
-                                // 这里必须真的带上，否则就是一键部署里唯一说一套做一套的地方。
-                                post('oga/setup/start', { pythonAutoInstall: true }, '一键部署 OGA 环境', (d) => { if (d) absorb({ ogaSetup: d }, true) })
-                              },
-                            }),
-                            h(Btn, { label: '取消', kind: 'ghost', small: true, disabled: busy, onClick: () => setConfirming('') }))
-                          : h(Btn, {
-                            label: setupRunning ? '部署中…' : (setup.status === 'idle' ? '一键部署 OGA 环境' : '重新部署 OGA 环境'),
-                            kind: 'primary', small: true, 'data-testid': 'dnp-oga-deploy',
-                            disabled: busy || conflict || setupRunning,
-                            onClick: () => setConfirming('ogaDeploy'),
-                          })),
-                      renderOgaSetup()),
-                  })
-                  : null,
-                selected && option.reason && draft.selected !== 'amd-hybrid'
-                  ? h('p', { className: 'nui-row-note' }, '运行时：' + option.reason)
-                  : null,
-                /**
-                 * 1.9.45：**删掉「保存并切换」按钮**。
-                 *
-                 * 用户原话：「点击框架立刻弹窗确认是否切换，确认就切，取消就不切。
-                 * 而不是给一个选择表单保存切换按钮还非常不显眼。」
-                 *
-                 * 原来这个按钮有两个毛病：
-                 *   1. 它是「选了」和「切了」之间的第二道门槛，但长得像次要操作（secondary），
-                 *      用户选完框架后很容易以为已经生效，实际配置一个字都没写；
-                 *   2. 它下面还有一行小字解释「只写配置、不加载模型」——需要一行注解才能
-                 *      说清自己干什么的按钮，本身就是设计问题。
-                 *
-                 * 现在点框架即弹窗，弹窗里同时说明「只写配置、不加载模型」，
-                 * 信息在**需要它的那一刻**出现，不用常驻一行小字。
-                 */
-                h('p', { className: 'nui-row-note', 'data-testid': 'dnp-mode-switch-hint' },
-                  selected
-                    ? '点击上方框架会先确认再切换。切换只写配置、不加载模型；要真正加载，请点上方的「启动推理」。'
-                    : '请先在上方选择一个推理框架，确认后切换。'),
-                // 1.9.16：删掉「用此模式启动」。用户明确要求「保存并切换与用此模式启动保留保存，
-                // 去掉用此模式启动按钮」——启动入口在上方运行卡里已经有主按钮（「启动推理」/
-                // 「按当前选择重启」），这里再放一个完全是重复，还让两个按钮的语义差别
-                //（一个只写配置、一个等模型就绪）需要额外一行文案解释，属于自找麻烦。
-                //
-                // 1.9.45：原来这里还有一行「「保存并切换」只写配置、不加载模型；要真正跑起来
-                // 点上方的「启动推理」」。现在按钮没了（见上面 dnp-mode-switch-hint 的说明），
-                // 这句话随按钮一起删掉——否则会出现「注释一个已经不存在的按钮」的悬空文案。
-                )}
-          )),
-          ),
-          )
-        )
-      }
-
-      /* ══════════════════════════════════════════════════════════════════
-         dsh-npu · 2.0 清晰界面：概览
-         先回答「现在能不能用、该怎么点」，再让用户按需展开细节。
-         第一屏只放服务状态、主操作、模型列表；框架/硬件/遥测默认收起。
-         ══════════════════════════════════════════════════════════════════ */
-      function renderHomeV2() {
-        const savedMode = modeOf(c.backendPref)
-        const viewTitle = !state ? '正在读取本地推理状态'
-          : view.key === 'running' ? '已有 ' + slotReadyCount + ' 个模型可用'
-            : view.key === 'warm' ? '推理引擎已启动，等待模型加载'
-              : view.key === 'starting' ? '正在启动推理服务'
-                : view.key === 'switching' ? '正在切换运行框架'
-                  : view.key === 'stopping' ? '正在停止推理服务'
-                    : view.key === 'error' ? '最近一次推理请求失败'
-                      : '本地模型尚未启动'
-        const viewDetail = !state
-          ? '首次打开需要枚举本机硬件与模型，几秒后会自动更新。'
-          : view.key === 'running'
-            ? (slotReadyCount ? '已有 ' + slotReadyCount + ' 个模型就绪，可以通过下方地址调用。' : '推理服务已就绪。')
-            : view.key === 'warm'
-              ? '当前还没有已加载的模型。首次请求会自动加载；也可以点下方按钮，一次把其余模型加载到当前引擎（大模型可能需要数十秒）。'
-              : view.key === 'starting'
-                ? '正在准备本次启动，首次加载通常需要 30–90 秒；期间按钮会保持禁用。'
-                : view.key === 'switching'
-                  ? '配置切换完成后，新的框架会接管后续请求。'
-                  : view.key === 'stopping'
-                    ? '正在关闭推理引擎，请稍候。'
-                    : view.key === 'error'
-                      ? '上面的状态里有服务端返回的原因；也可以到诊断页查看日志，或稍后刷新状态。'
-                      : (slots.length
-                        ? '点击「启动推理」后，模型会按需加载，并通过下面的地址提供兼容 OpenAI 的接口。'
-                        : '还没有配置模型。先到「模型」页添加一个模型，再回来启动。')
-        const canStop = slots.some((x) => x && (x.ready || x.pid)) || view.key === 'running' || view.key === 'warm'
-        const notReady = slots.filter((x) => x && x.ready !== true && x.enabled !== false)
-        const hasActivity = !!pending || !state || view.key === 'starting' || view.key === 'switching' || view.key === 'stopping'
-        const liveNow = view.live || view.key === 'starting' || view.key === 'switching' || view.key === 'stopping'
-        const startLabel = pending === '启动推理' ? '启动中…' : (canStop ? '启动其余模型' : '启动推理')
-        const shotFrame = savedMode ? savedMode.label : '未选择'
-        const slotNodes = slots.map((x) => {
-          const cfgSlot = (c.slots || []).find((sl) => sl && sl.id === x.id)
-          const cur = x.keepLoaded !== undefined ? x.keepLoaded === true : !!(cfgSlot && cfgSlot.keepLoaded)
-          const pinLabel = '常驻 ' + x.id
-          const slotName = modelLeaf(x.model) || modelLeaf(cfgSlot && cfgSlot.model) || String(x.id || '')
-          const slotRole = String(x.role || (cfgSlot && cfgSlot.role) || '').trim()
-          const frameShort = (modeOf(x.backend) || {}).short || String(x.backend || '—')
-          const readableRole = slotRole ? roleLabelOf(slotRole) : ''
-          const isSlotBusy = !!(x.starting || slotLoadState(x) === 'loading' || (Number(x.busy) || 0) > 0)
-          const slotTitle = [slotName, slotStateText(x)
-            , x.port ? '端口 ' + x.port : ''
-            , x.pid ? 'pid ' + x.pid : ''
-            , x.device ? ('实际 ' + (x.device.deviceId || x.device.deviceName || '未知设备')) : ''
-          ].filter(Boolean).join(' · ')
-          return h('div', { className: 'dnp-slot' + ((Number(x.busy) || 0) > 0 ? ' is-busy' : ''), key: x.id, role: 'listitem', 'data-testid': 'dnp-slot-' + x.id, title: slotTitle, 'data-busy': isSlotBusy ? '1' : undefined, 'aria-busy': isSlotBusy ? 'true' : undefined },
-            h(Dot, { tone: slotTone(x), live: slotTone(x) === 'ok' }),
-            h('span', { className: 'dnp-slot-name', title: String(x.model || slotName) + ' · ' + slotStateText(x) },
-              slotRole ? h('span', { className: 'dnp-slot-role', 'data-testid': 'dnp-slot-role-' + x.id }, readableRole) : null,
-              h('span', { className: 'dnp-slot-name-text' }, slotName),
-              h('span', { className: 'dnp-slot-state-inline' }, ' · ' + slotStateText(x))),
-            x.port ? h('span', { className: 'nui-mono dnp-slot-secondary dnp-slot-conn' }, ':' + x.port) : null,
-            x.pid ? h('span', { className: 'nui-mono dnp-slot-secondary dnp-slot-conn' }, 'pid ' + x.pid) : null,
-            x.via === 'router'
-              ? h(Tag, {
-                tone: 'neutral', 'data-testid': 'dnp-slot-shared-' + x.id,
-                title: '与同框架的其它槽位共用同一个 router 进程（端口 ' + (x.port || '—') + '）：模型按需加载，互不影响；但停止这个进程会一起卸载',
-              }, '共享')
-              : null,
-            x.busy ? h(Tag, { tone: 'info' }, '处理中 ' + x.busy) : null,
-            x.device ? h('span', { className: 'dnp-slot-secondary', 'data-testid': 'dnp-slot-device-wrap-' + x.id },
-              h(Tag, { tone: x.device.onGpu === false ? 'warn' : 'neutral', 'data-testid': 'dnp-slot-device-' + x.id },
-                '实际 ' + (x.device.deviceId || x.device.deviceName || '未知设备') + (x.device.onGpu === false ? '（CPU）' : ''))) : null,
-            h('span', { className: 'dnp-slot-frame', 'data-testid': 'dnp-slot-frame-' + x.id, title: String(x.backend || '') }, frameShort),
-            h('span', { className: 'dnp-slot-pin' },
-              h(Btn, {
-                label: pending === pinLabel ? '处理中…' : (cur ? '常驻 ON' : '常驻 OFF'),
-                kind: cur ? 'secondary' : 'ghost',
-                small: true,
-                'aria-pressed': cur,
-                'data-testid': 'dnp-slot-pin-' + x.id,
-                title: cur ? '该槽位空闲时不再被回收；点一下取消常驻' : '设为常驻：这个槽位空闲时不会被回收',
-                disabled: busy || conflict || slotBusy,
-                onClick: () => post('slot/keep', { id: x.id, on: !cur }, pinLabel, () => refresh()),
-              })))
-        })
-
-        return h('div', { className: 'dnp-screen', 'data-screen': 'home' },
-          h('section', { className: 'dnp-hero-card', 'data-testid': 'dnp-start-card', 'aria-label': '推理服务状态', 'aria-busy': hasActivity ? 'true' : undefined },
-            h('div', { className: 'dnp-hero' },
-              hasActivity ? h('div', { className: 'dnp-activity', role: 'progressbar', 'aria-label': pending ? ('正在处理：' + pending) : viewTitle }, h('i', null)) : null,
-              h('div', { className: 'dnp-hero-top' },
-                h('span', { className: 'dnp-status-pill', 'data-tone': view.tone || 'idle', 'data-testid': 'dnp-status-pill' },
-                  h(Dot, { tone: view.tone, live: liveNow }),
-                  h('span', { 'data-testid': 'dnp-status-text', role: 'status', 'aria-live': 'polite' }, view.text)),
-                h(StageLamp, { stage: view.stage })),
-              h('h2', { className: 'dnp-hero-title' }, viewTitle),
-              h('p', { className: 'dnp-hero-desc' }, viewDetail),
-              h('div', { className: 'dnp-actions dnp-hero-actions' },
-                (() => {
-                  if (canStop) {
-                    return h(React.Fragment, null,
-                      h(Btn, {
-                        label: pending === '停止推理' ? '停止中…' : '停止服务',
-                        kind: notReady.length ? 'secondary' : 'primary', icon: 'stop', 'data-testid': 'dnp-stop-btn',
-                        disabled: !!stopBlockReason || busy || conflict,
-                        onClick: stopRuntime,
-                      }),
-                      notReady.length
-                        ? h(Btn, {
-                          label: '加载其余 ' + notReady.length + ' 个模型', kind: 'primary', icon: 'play', 'data-testid': 'dnp-start-more',
-                          title: '还有 ' + notReady.length + ' 个模型尚未加载：' + notReady.map((x) => x.role || x.id).join('、')
-                            + '。点击会立即把它们全部加载到当前引擎；大模型可能需要数十秒。',
-                          disabled: !!startBlockReason || busy || conflict,
-                          onClick: () => startSelected('button'),
-                        })
-                        : null)
-                  }
-                  return h(Btn, {
-                    label: startLabel, kind: 'primary', icon: 'play', 'data-testid': 'dnp-start-btn',
-                    disabled: !!startBlockReason || busy || conflict, loading: pending === '启动推理',
-                    onClick: () => startSelected('button'),
-                  })
-                })(),
-                h(Btn, {
-                  label: '刷新状态', kind: 'ghost', small: true, icon: 'refresh',
-                  'data-testid': 'dnp-refresh-btn', disabled: busy, onClick: () => refresh(true),
-                })),
-              startBlockReason && !(busy && pending === '启动推理')
-                ? h('p', { className: 'dnp-reason', 'data-testid': 'dnp-start-reason' }, '启动按钮不可用：' + startBlockReason)
-                : null,
-              state && !startBlockReason && stopBlockReason && !slots.some((x) => x && x.ready)
-                ? h('p', { className: 'dnp-reason' }, '启动后接入地址即可用于 OpenAI 兼容客户端。')
-                : null,
-              renderAddressRow('dnp-api-url'),
-              h('div', { className: 'dnp-hero-facts' },
-                h('div', { className: 'dnp-fact' },
-                  h('span', { className: 'dnp-fact-label' }, '已保存框架：'),
-                  h('span', { className: 'dnp-fact-value' }, shotFrame)),
-                h('div', { className: 'dnp-fact' },
-                  h('span', { className: 'dnp-fact-label' }, '按需启动：'),
-                  h('span', { className: 'dnp-fact-value' }, rt.runtimeEnabled ? '允许' : '已关闭')),
-                ))),
-          h('section', { 'aria-labelledby': 'dnp-home-models-title' },
-            h('div', { className: 'dnp-section-head' },
-              h('div', { className: 'dnp-section-heading' },
-                h('h3', { className: 'dnp-section-title', id: 'dnp-home-models-title' }, '模型'),
-                h('span', { className: 'dnp-section-meta' }, slotReadyCount + ' / ' + slots.length + ' 个已就绪',
-                slots.length && slotReadyCount < slots.length ? h('span', { className: 'dnp-section-hint' }, ' 「未加载」的模型会在首次调用时自动加载') : null)),
-              slots.length ? h(Btn, {
-                label: '管理模型', kind: 'ghost', small: true, 'data-testid': 'dnp-home-manage-models',
-                onClick: () => goto('models'),
-              }) : null),
-            slots.length
-              ? h('div', { className: 'dnp-slot-grid', role: 'list', 'aria-label': '已配置的模型' }, slotNodes)
-              : h('div', { className: 'dnp-empty is-box' },
-                '还没有已配置的模型。先在「模型」页添加模型。',
-                h('div', { className: 'dnp-actions', style: { justifyContent: 'center' } },
-                  h(Btn, { label: '去模型页', kind: 'secondary', icon: 'plus', onClick: () => goto('models') })))),
-          h('div', { className: 'dnp-details-stack' },
-            h('details', { className: 'dnp-advanced', 'data-testid': 'dnp-framework-disclosure' },
-              h('summary', { className: 'dnp-advanced-summary' },
-                h('span', { className: 'dnp-advanced-title' }, '运行框架与硬件'),
-                h('span', { className: 'dnp-advanced-caption' }, (savedMode ? savedMode.label : '未选择框架') + ' · 点击展开切换'),
-                h('span', { className: 'dnp-advanced-caret', 'aria-hidden': 'true' })),
-              h('div', { className: 'dnp-advanced-body' },
-                h(Card, {
-                  title: '推理框架 · ' + visibleModes.length + ' 选一',
-                  side: selectionDirty ? h(Tag, { tone: 'warn' }, '未保存') : null,
-                  testid: 'dnp-modes-card',
-                  children: h(React.Fragment, null,
-                    hiddenFrames.length
-                      ? h('div', { className: 'nui-row is-stack', 'data-testid': 'dnp-npu-hidden-hint' },
-                        h('div', { className: 'nui-row-main' },
-                          h('div', { className: 'nui-row-note' }, hiddenFrameHint)),
-                        hiddenByHardware.length
-                          ? h('div', { className: 'nui-row-ctl' },
-                            h(Btn, {
-                              label: '仍然显示这些框架', kind: 'ghost', small: true, 'data-testid': 'dnp-npu-reveal',
-                              disabled: busy,
-                              onClick: () => {
-                                setNpuRevealed(true)
-                                gate.current.revealed = true
-                                const keep = savedNpuPref || (hiddenFrames.indexOf(String(draft.selected || '')) >= 0 ? draft.selected : '')
-                                if (keep) setDraft((d) => ({ ...d, selected: keep }))
-                              },
-                            }))
-                          : null)
-                      : null,
-                    revealAllFrames && hiddenByHardware.length
-                      ? h('p', { className: 'nui-row-note', 'data-testid': 'dnp-npu-reveal-hint' },
-                        '已按你的要求显示全部框架：被隐藏的那些在本机缺少对应硬件，启动会失败。')
-                      : null,
-                    h('div', { className: 'dnp-modes', role: 'radiogroup', 'aria-label': '推理框架' },
-                      visibleModes.map((m) => {
-                        const info = optionOf(inference, m.id)
-                        const hint = m.id === 'amd-hybrid'
-                          ? (oga.ready === true ? 'OGA 环境探测通过' : '需要配置 OGA 环境')
-                          : info.available === true ? '可用' : info.installed ? '已安装，切换时校验设备' : '未检测到运行时'
-                        const noNpu = !npuPresent && NPU_FRAMEWORKS.indexOf(m.id) >= 0
-                        return h('label', { className: 'dnp-mode', key: m.id, 'data-selected': draft.selected === m.id, 'data-testid': 'dnp-mode-' + m.id },
-                          h('input', {
-                            type: 'radio', name: 'dnp-backend', value: m.id,
-                            checked: draft.selected === m.id, disabled: busy,
-                            onChange: () => requestSwitch(m.id),
-                          }),
-                          h('span', { className: 'dnp-mode-main' },
-                            h('span', { className: 'dnp-mode-title' }, m.label,
-                              h(Tag, { tone: 'neutral' }, m.device),
-                              noNpu ? h(Tag, { tone: 'warn' }, '无 NPU') : null),
-                            h('span', { className: 'dnp-mode-desc' }, draft.selected === m.id ? m.desc : hint)))
-                      })),
-                    savedNpuPref
-                      ? h(Note, {
-                        tone: 'warn',
-                        title: '已保存的框架是「' + (modeOf(savedNpuPref) || { label: savedNpuPref }).label + '」，但本机没有 NPU',
-                        testid: 'dnp-npu-pref-converged',
-                        children: '该框架已隐藏，草稿已暂时收敛到「' + (modeOf(NPU_FALLBACK_MODE) || { label: NPU_FALLBACK_MODE }).label +
-                          '」；配置一个字都没改，点「确认切换」或「启动推理」才会写盘。要保留原来的选择，点上面的「仍然显示这些框架」。',
-                      })
-                      : null,
-                    selected && !npuPresent && NPU_FRAMEWORKS.indexOf(selected.id) >= 0
-                      ? h('p', { className: 'dnp-reason', 'data-testid': 'dnp-npu-selected-warning' },
-                        '本机没有 NPU：「' + selected.label + '」即使选中也启动不了（插件会直接报错），请改选一个 GPU 框架。')
-                      : null,
-                    draft.selected
-                      ? h('p', { className: 'nui-row-note', 'data-testid': 'dnp-model-moved-hint' },
-                        '模型统一在「模型调用表」里管理：为每个模型设置调用名、查看加载状态。')
-                      : null,
-                    draft.selected === 'amd-hybrid'
-                      ? h(Note, {
-                        tone: oga.ready === true ? 'ok' : 'warn',
-                        title: oga.ready === true ? 'OGA 环境探测通过' : 'OGA 环境尚未就绪',
-                        testid: 'dnp-oga-guide',
-                        children: h(React.Fragment, null,
-                          h('div', null, oga.reason || '请配置 Python 解释器、AMD SDK 根目录与匹配的 hybrid ONNX 模型包。'),
-                          h('div', { className: 'nui-mono dnp-sect-gap' }, '模型目录：' + (((c.oga || {}).modelDir) || '未配置')),
-                          h('div', { className: 'dnp-actions' },
-                            h(Btn, { label: '配置 OGA 环境', kind: 'secondary', small: true, onClick: () => goto('settings'), disabled: busy }),
-                            confirming === 'ogaDeploy'
-                              ? h('span', { className: 'dnp-confirm' }, '确认一键部署？会联网下载/安装 Python 3.12，并在数据目录建 venv、装 AMD OGA wheel；不改动系统 Python。',
-                                h(Btn, {
-                                  label: '确认部署', kind: 'primary', small: true, 'data-testid': 'dnp-oga-deploy-confirm',
-                                  disabled: busy || conflict || setupRunning,
-                                  onClick: () => {
-                                    setConfirming('')
-                                    post('oga/setup/start', { pythonAutoInstall: true }, '一键部署 OGA 环境', (d) => { if (d) absorb({ ogaSetup: d }, true) })
-                                  },
-                                }),
-                                h(Btn, { label: '取消', kind: 'ghost', small: true, disabled: busy, onClick: () => setConfirming('') }))
-                              : h(Btn, {
-                                label: setupRunning ? '部署中…' : (setup.status === 'idle' ? '一键部署 OGA 环境' : '重新部署 OGA 环境'),
-                                kind: 'primary', small: true, 'data-testid': 'dnp-oga-deploy',
-                                disabled: busy || conflict || setupRunning,
-                                onClick: () => setConfirming('ogaDeploy'),
-                              })),
-                          renderOgaSetup()),
-                      })
-                      : null,
-                    selected && option.reason && draft.selected !== 'amd-hybrid'
-                      ? h('p', { className: 'nui-row-note' }, '运行时：' + option.reason)
-                      : null,
-                    h('p', { className: 'nui-row-note', 'data-testid': 'dnp-mode-switch-hint' },
-                      selected
-                        ? '点击上方框架会先确认再切换。切换只写配置、不加载模型；要真正加载，请点上方的「启动推理」。'
-                        : '请先在上方选择一个推理框架，确认后切换。'))}),
-                h(Card, {
-                  title: '引擎与硬件',
-                  side: h('span', { className: 'nui-caption' }, backends.chosen ? ('当前选路：' + (backends.chosen.label || backends.chosen.id)) : '尚未完成硬件选路'),
-                  testid: 'dnp-engines-card',
-                  children: h(React.Fragment, null,
-                    h('div', { className: 'dnp-grid2' },
-                      h('div', { className: 'nui-row' },
-                        h('div', { className: 'nui-row-main' },
-                          h('div', { className: 'nui-row-title' }, 'NPU', h(Tag, { tone: hardwareTone(health, 'npu', backends) }, hardwareTagText(health, 'npu', backends))),
-                          h('div', { className: 'nui-row-desc' }, hardwareDetail(health, 'npu', backends) || '未探测到 NPU'))),
-                      h('div', { className: 'nui-row' },
-                        h('div', { className: 'nui-row-main' },
-                          h('div', { className: 'nui-row-title' }, 'GPU',
-                            h(Tag, { tone: hardwareTone(health, 'gpu', backends) }, hardwareTagText(health, 'gpu', backends)),
-                            gpuRealCount ? h(Tag, { tone: 'neutral' }, gpuRealCount + ' 张') : null),
-                          h('div', { className: 'nui-row-desc' }, gpuRealCount ? '每张卡一行见下；混合厂商时一次推理只用其中一张' : '未探测到 GPU')))),
-                    renderGpuRows(),
-                    h('div', { className: 'nui-rows', 'data-testid': 'dnp-engine-rows' },
-                      engineRows.map(({ mode, info }) => h(Row, {
-                        key: mode.id,
-                        title: mode.label,
-                        tags: h(React.Fragment, null,
-                          h(Tag, { tone: 'neutral' }, mode.device),
-                          info.available === true ? h(Tag, { tone: 'ok' }, '可用') : info.installed ? h(Tag, { tone: 'warn' }, '已安装未验证') : h(Tag, { tone: 'neutral' }, '未安装')),
-                        desc: info.reason || (info.available ? '运行库已找到' : '尚未配置或安装该运行时'),
-                        ctl: mode.id === 'amd-hybrid'
-                          ? h(Btn, { label: '查看 OGA 设置', kind: 'ghost', small: true, onClick: () => goto('settings'), disabled: busy })
-                          : h(Btn, { label: '配置路径', kind: 'ghost', small: true, onClick: () => goto('settings'), disabled: busy }),
-                      }))))}))),
-            h('details', { className: 'dnp-advanced', 'data-testid': 'dnp-telemetry-disclosure' },
-              h('summary', { className: 'dnp-advanced-summary' },
-                h('span', { className: 'dnp-advanced-title' }, '性能与遥测'),
-                h('span', { className: 'dnp-advanced-caption' }, view.key === 'running' || view.key === 'warm' ? '实时采样 · 默认收起' : '服务启动后可看实时曲线'),
-                h('span', { className: 'dnp-advanced-caret', 'aria-hidden': 'true' })),
-              h('div', { className: 'dnp-advanced-body' },
-                h(ConsoleCard, {
-                  view, slots, c, rt,
-                  backendId: inference.selected || c.backendPref,
-                })))))
-      }
-
-
-      /* 1.9.115：自检与运行详情独立成「诊断」模块（原来埋在启动页最下面）。 */
-      function renderDiag() {
-        return h(React.Fragment, null,
-          h('div', { className: 'nui-cols', 'data-layout': 'diag' },
-          h('div', { className: 'nui-sect' },
-            h(Card, {
-              title: '自检',
-              side: h(React.Fragment, null,
-                h('span', { className: 'nui-caption', 'data-testid': 'dnp-health-summary' },
-                  health.total
-                    ? (health.bad.length
-                      ? health.total + ' 项 · ' + health.bad.length + ' 项需注意'
-                      // 1.9.12：全绿但有跳过项时，如实说明「N 项不适用」，
-                      // 否则用户会以为自检只查了这么几项。
-                      : health.total + ' 项 · 全部正常' + (health.skipped.length ? '（' + health.skipped.length + ' 项不适用）' : ''))
-                    : '尚未返回自检结果'),
-                h(Btn, {
-                  label: pending === '重新探测' ? '探测中…' : '重新探测', kind: 'ghost', small: true, icon: 'refresh',
-                  'data-testid': 'dnp-health-refresh', disabled: busy || conflict,
-                  onClick: () => post('health/refresh', {}, '重新探测', (data) => {
-                    if (data && Array.isArray(data.items)) absorb({ health: { items: data.items, generatedAt: data.generatedAt, ok: data.ok } }, true)
-                  }),
-                })),
-              testid: 'dnp-health-card',
-              children: health.total
-                ? h(React.Fragment, null,
-                  health.bad.length
-                    ? h('div', { className: 'nui-rows', 'data-testid': 'dnp-health-issues' }, health.bad.map((item) => h(Row, {
-                      key: item.id,
-                      title: h(React.Fragment, null, h(Dot, { tone: healthTone(item.state) }), item.label || item.id,
-                        h(Tag, { tone: healthTone(item.state) }, item.state === 'fail' ? '失败' : item.state === 'warn' ? '注意' : '待确认')),
-                      desc: item.detail || '',
-                      ctl: item.fix && item.fix.suffix === 'health/refresh'
-                        ? h(Btn, {
-                          label: item.fix.label || '修复', kind: 'secondary', small: true, 'data-testid': 'dnp-health-fix-' + item.id,
-                          disabled: busy || conflict, onClick: () => runHealthFix(item),
-                        })
-                        : item.go
-                          ? h(Btn, { label: item.goLabel || '查看', kind: 'ghost', small: true, onClick: () => goto(item.go), disabled: busy })
-                          : h(Btn, { label: '查看设置', kind: 'ghost', small: true, onClick: () => goto('settings'), disabled: busy }),
-                    })))
-                    : h('p', { className: 'nui-row-desc', 'data-testid': 'dnp-health-all-ok' }, '全部 ' + health.total + ' 项自检通过：' + (health.at ? '生成于 ' + clockText(Date.parse(health.at)) : '刚探测')),
-                  h('details', { className: 'dnp-fold', 'data-testid': 'dnp-health-all' },
-                    h('summary', null, '展开全部 ' + health.total + ' 项自检'),
-                    h('div', { className: 'nui-rows' }, health.items.map((item) => h(Row, {
-                      key: item.id,
-                      title: h(React.Fragment, null, h(Dot, { tone: healthTone(item.state) }), item.label || item.id),
-                      desc: item.detail || '',
-                      ctl: h(Tag, { tone: healthTone(item.state) }, item.state || '未知'),
-                    })))))
-                : h('p', { className: 'nui-row-desc' }, '后端尚未返回自检结果。')
-            })),
-          h('div', { className: 'nui-sect' },
-            h('details', {
-              className: 'nui-card dnp-details', 'data-testid': 'dnp-details',
-              /* 1.9.115：诊断模块里默认展开——这里是它的主内容，不是启动页的可选折叠项。 */
-              open: diagOpen,
-              onToggle: (e) => {
-                const next = !!(e.target && e.target.open)
-                if (next !== diagOpen) setDiagOpen(next)
-                if (next && !diagnostics && !busy) loadDetails()
-              },
-            },
-              h('summary', { className: 'nui-card-head', 'data-testid': 'dnp-details-summary' },
-                h(Icon, { name: 'clock' }), '运行详情',
-                h('span', { className: 'nui-caption' }, '诊断行 · 诊断信息 · 最近日志'),
-                h('span', { className: 'dnp-chev', 'aria-hidden': 'true' })),
-              h('div', { className: 'dnp-details-body' },
-                h('div', { className: 'dnp-kv', 'data-testid': 'dnp-diag-row' },
-                  h('span', null, '最近刷新'),
-                  h('span', { className: 'nui-mono' }, gate.current.lastRead ? clockText(gate.current.lastRead) : '—'),
-                  h('span', { 'aria-hidden': 'true' }, '·'),
-                  h('span', null, '状态来源'),
-                  h('span', { className: 'nui-mono' }, s.runtime ? 'runtime.slots' : s.status ? 'status.slots' : '未返回'),
-                  h('span', { 'aria-hidden': 'true' }, '·'),
-                  h('span', null, '槽位'),
-                  h('span', { className: 'nui-mono' }, slots.length ? slots.map((x) => x.id + ':' + (x.starting ? 'starting' : slotLoadState(x) === 'loading' ? 'loading' : x.ready ? 'ready' : slotLoadState(x) === 'unloaded' ? 'unloaded' : x.running ? 'running' : 'off')).join(' ') : '无'),
-                ),
-                gate.current.events && gate.current.events.length
-                  ? h('p', { className: 'nui-row-note' }, '最近事件：' + gate.current.events.map((ev) => clockText(ev.at) + ' ' + ev.text).join(' · '))
-                  : h('p', { className: 'nui-row-note' }, '启动/停止确认后会在这里留下时间线，便于排查「状态不同步」。'),
-                h('div', { className: 'dnp-actions' },
-                  h(Btn, { label: diagnostics ? '重新读取诊断' : '读取诊断与日志', kind: 'secondary', small: true, 'data-testid': 'dnp-diag-btn', disabled: busy, onClick: loadDetails }),
-                  h(Btn, {
-                    label: confirming === 'evict' ? '确认强制回收？' : '强制回收槽位（slot/evict）', kind: 'ghost', small: true,
-                    'data-testid': 'dnp-evict-btn', disabled: busy || conflict,
-                    onClick: () => setConfirming(confirming === 'evict' ? '' : 'evict'),
-                  }),
-                  confirming === 'evict'
-                    ? h('span', { className: 'dnp-confirm' }, '会立即停止全部推理引擎（包括共享同一 router 的其它已加载模型），未保存的请求会失败。',
-                      h(Btn, { label: '确认回收', kind: 'danger', small: true, 'data-testid': 'dnp-evict-confirm', disabled: busy, onClick: () => { setConfirming(''); post('slot/evict', {}, '强制回收槽位', () => { refresh(); refreshMultiSlots() }) } }),
-                      h(Btn, { label: '取消', kind: 'ghost', small: true, disabled: busy, onClick: () => setConfirming('') }))
-                    : null),
-                diagnostics ? h('pre', { className: 'dnp-pre', 'data-testid': 'dnp-diag-pre' }, JSON.stringify(diagnostics, null, 2)) : null,
-                logs ? h('pre', { className: 'dnp-pre', 'data-testid': 'dnp-logs-pre' }, Array.isArray(logs.lines) ? logs.lines.map((line) => typeof line === 'string' ? line : JSON.stringify(line)).join('\n') : JSON.stringify(logs, null, 2)) : null)),
-            ),
-          )
-        )
-      }
-
-      function hardwareItem(health, id, backends2) {
-        const item = health.items.find((x) => x && x.id === id)
-        if (item) return item
-        return null
-      }
-      function hardwareTone(health, id, backends2) {
-        const item = hardwareItem(health, id, backends2)
-        if (item) return healthTone(item.state)
-        return 'neutral'
-      }
-      /**
-       * 1.9.0：NPU 一栏的 Tag 文案。无 NPU 时明确写「无 NPU」（neutral，不是错误），
-       * 用户一眼就知道为什么下面的 flm / OGA 没了。其余情况沿用老逻辑。
-       */
-      function hardwareTagText(health, id, backends2) {
-        if (id === 'npu' && !npuPresent) return '无 NPU'
-        const item = hardwareItem(health, id, backends2)
-        if (item) return item.state === 'ok' ? '已识别' : item.state === 'fail' ? '异常' : '待确认'
-        return '未探测'
-      }
-      function hardwareDetail(health, id, backends2) {
-        // 1.9.0：无 NPU 时优先用结构化清单/自检的 detail 说明原因，都没有再给固定文案
-        if (id === 'npu' && !npuPresent) {
-          const hw = hardwareOf(state)
-          const item = hardwareItem(health, id, backends2)
-          if (hw.known && hw.npus.length === 0 && hw.available) return '本机未探测到 NPU 设备'
-          if (item && item.detail) return item.detail
-          return '本机未探测到 NPU 设备'
-        }
-        const item = hardwareItem(health, id, backends2)
-        if (item && item.detail) return item.detail
-        const list = (backends2.devices || []).filter((d) => d && d.kind === id)
-        if (list.length) return list.map((d) => d.name || d.id).join(' · ')
-        return ''
-      }
-
-      /**
-       * 1.9.0：安装进度文案。只读后端给的 got/total 字节数，**不写死任何尺寸**：
-       * CUDA 的包会连 cudart 一起下（体积随 Release 变），写死「约 274MB」之类会立刻过时。
-       * 拿不到 total 就只显示已下载量，绝不编一个百分比。
-       */
-      function downloadProgressText(dl) {
-        const got = Number(dl && dl.got) || 0
-        const total = Number(dl && dl.total) || 0
-        if (!got && !total) return '正在下载安装包…'
-        const mb = (n) => (n / 1048576).toFixed(total && n / 1048576 >= 100 ? 0 : 1) + ' MB'
-        if (total > 0) return '正在下载安装包：' + Math.min(100, Math.round((got / total) * 100)) + '%（' + mb(got) + ' / ' + mb(total) + '）'
-        return '正在下载安装包：已下载 ' + mb(got)
-      }
-/**
- * 1.9.21：统一调用表（替换旧的「多模型同时推理」卡片）
- *
- * 设计要点（用户 2026-11-04 拍板）：
- *   1. **不设「单模型 / 多模型」两个模式**——后端本来就是同一套槽位，
- *      配 1 行就是单模型，配 N 行就是多模型。UI 造模式只会让用户迷惑。
- *   2. 表格第一列是「调用名」(`callAs`)，因为那是插件唯一需要知道的东西：
- *      `POST /v1/chat/completions {"model": "<callAs>", ...}`
- *   3. 用途按**端点**分档（chat / audio / embeddings），而不是把 6 个用途平铺。
- *      对话、翻译、整理、识图都走 chat 端点，只是标注不同；语音走 audio；
- *      检索走 embeddings。平铺会让人以为 6 种用途对应 6 种调用方式。
- *   4. 主槽位（`main` / `main-<backend>`）也进表格——它就是「单模型」那一行。
- */
-      /**
-       * 用途 → 端点的映射（1.9.27 按用户要求重排）。
-       *
-       * 用户原话：「分别是 工具对话、文本翻译、向量检索、多模态识别，
-       * 整理和向量默认都是 embeddings」。
-       *
-       * 关键变化：
-       *   1. 「对话」→「工具对话」：它承载插件/工具发起的对话，不给人聊天用；
-       *   2. 「翻译」→「文本翻译」、「识图」→「多模态识别」，名字更准确；
-       *   3. **「文本整理」从 chat 挪到 embeddings**，与「向量检索」一组。
-       *      整理类任务本质是嵌入 + 重排，不该占 chat 端点。
-       *
-       * 这样 chat 端点只剩三个真正走 /v1/chat/completions 的用途，
-       * 「按端点分档」才名副其实。
-       */
-      /**
-       * 1.9.32：**取消「按端点分三档」的分类**（用户要求）。
-       *
-       * 原来的设计把用途按端点分成 chat / embeddings / audio 三档，
-       * 添加模型时要先选端点再选用途。用户反馈这层分类是多余的：
-       *
-       *   「取消调用名分类，所有模型统一都在 /v1 下面，能避免很多调用错误，
-       *     毕竟 openai 兼容格式基本都是 /v1 为止」
-       *
-       * 这个判断是对的。OpenAI 兼容客户端只认 `base_url` + `model` 字段，
-       * 具体打到哪个 path 是客户端按 API 规范自己决定的，用户不需要
-       * 在配置模型的时候关心「这个模型属于哪个端点」。
-       *
-       * 所以现在：**用途是一个扁平列表**，不再按端点分组；
-       * 界面上只给一个统一的 `/v1` 入口，不再展示三档各自的完整路径。
-       *
-       * 保留 `endpointOfRole` 仅用于内部提示「这个用途的模型该走哪个 API」，
-       * 不再作为 UI 的分组维度。
-       */
-      const ROLES = [
-        { id: 'chat', label: '工具对话' },
-        { id: 'translate', label: '文本翻译' },
-        { id: 'vision', label: '多模态识别' },
-        { id: 'organize', label: '文本整理' },
-        { id: 'memory', label: '向量检索' },
-        { id: 'stt', label: '语音转写' },
-      ]
-      /**
-       * 统一的 OpenAI 兼容入口。
-       *
-       * `base_url` 只到 `/v1` 为止——这是 OpenAI 兼容的事实标准，
-       * 各家 SDK / 插件都按这个填。具体端点由客户端调：
-       *   chat        → POST /v1/chat/completions
-       *   向量        → POST /v1/embeddings
-       *   语音        → POST /v1/audio/transcriptions
-       */
-      const API_BASE_PATH = '/v1'
-      /** 内部用：某个用途实际会打到哪个端点（只用于提示文案，不做 UI 分组） */
-      const endpointOfRole = (role) => {
-        const r = String(role || 'chat')
-        if (r === 'stt') return 'audio'
-        if (r === 'memory' || r === 'organize') return 'embeddings'
-        return 'chat'
-      }
-      const roleLabelOf = (role) => {
-        const hit = ROLES.find((x) => x.id === role)
-        return hit ? hit.label : String(role || 'chat')
-      }
-
-      /* ── 1.9.76：任务分类（可做的事）── */
-
-      /**
-       * 任务目录里的单项（按 id 找）。
-       *
-       * 为什么每次现查而不是建索引：任务目录很小（16 项），而且它会随后端版本变；
-       * 建一份模块级缓存就要处理失效，得不偿失。
-       */
-      function taskEntryOf(id) {
-        const catalog = (slotsMeta && Array.isArray(slotsMeta.taskCatalog)) ? slotsMeta.taskCatalog : []
-        for (const g of catalog) {
-          const hit = (g.tasks || []).find((t) => t && t.id === id)
-          if (hit) return hit
-        }
-        return null
-      }
-      /** 任务 id → 中文标签（后端下发的一手数据；查不到就用 id，绝不编名字） */
-      function taskLabelOf(id) {
-        const hit = taskEntryOf(id)
-        return (hit && hit.label) || String(id || '')
-      }
-      /**
-       * 这个 role 默认包含哪些任务。
-       *
-       * 数据来自后端下发的 `default_roles`（每个任务自己声明「哪些 role 默认含我」），
-       * 前端**不抄**一份 ROLE_TASKS —— 那种副本一定会跟后端漂移，然后界面上
-       * 就会多出一堆「其实 role 本来就承诺过」的能力胶囊。
-       */
-      function defaultTasksOfRole(role) {
-        const r = String(role || '')
-        const catalog = (slotsMeta && Array.isArray(slotsMeta.taskCatalog)) ? slotsMeta.taskCatalog : []
-        const out = []
-        for (const g of catalog) {
-          for (const t of (g.tasks || [])) {
-            if (t && Array.isArray(t.default_roles) && t.default_roles.indexOf(r) >= 0) out.push(t.id)
+          }
+        } catch (e) {
+          if (!gate.current.disposed && gate.current.hubRepoSeq === seq) {
+            setHub({
+              open: true, repo, loading: false, files: [],
+              error: errText(e),
+              offlineFallback: false, remoteError: '',
+              pleChoice: 'auto', includeMtp: true, mtpPath: '', includeVision: false, visionPath: '',
+            })
           }
         }
-        return out
       }
-      /**
-       * 调用表「用途」列里的任务胶囊。
-       *
-       * 只列 **role 默认之外** 的任务：角色本身已经写在这一列的第一行，
-       * 再把 chat/rewrite/summarize… 全部重复一遍只是噪音。
-       * 没有额外能力时给一个「可做的事」小按钮——入口常在，用户才知道能改。
-       */
-      function renderRoleTasks(x) {
-        const own = Array.isArray(x && x.tasks) ? x.tasks : []
-        const roleDefault = defaultTasksOfRole(x && x.role)
-        const extra = own.filter((id) => roleDefault.indexOf(id) < 0)
-        const editBtn = h(Btn, {
-          label: extra.length ? '改' : '加能力', kind: 'ghost', small: true,
-          'data-testid': 'dnp-role-edit-' + x.id,
-          disabled: busy,
-          title: '调整这个模型能做的事（不影响调用名，也不改动 role）',
-          onClick: () => setTaskDraft({ id: x.id, tasks: own.slice() }),
-        })
-        if (!extra.length) return editBtn
-        return h('span', { className: 'dnp-role-extra', 'data-testid': 'dnp-role-extra-' + x.id },
-          extra.map((id) => h('span', { key: id, className: 'dnp-role-pill', 'data-task': id }, taskLabelOf(id))),
-          editBtn)
-      }
-      /**
-       * 任务勾选面板（点某一行的「可做的事」后展开）。
-       *
-       * 交互与「常驻」一致：不做乐观更新，保存成功后由 refreshMultiSlots() 拉回新快照。
-       * 传空数组 = 回到按 role 默认推导，这是撤销误勾的唯一自然操作。
-       */
-      function renderTaskEditor() {
-        if (!taskDraft || !taskDraft.id) return null
-        const catalog = (slotsMeta && Array.isArray(slotsMeta.taskCatalog)) ? slotsMeta.taskCatalog : []
-        const chosen = Array.isArray(taskDraft.tasks) ? taskDraft.tasks : []
-        const toggle = (id) => {
-          const next = chosen.indexOf(id) >= 0 ? chosen.filter((v) => v !== id) : chosen.concat([id])
-          setTaskDraft({ id: taskDraft.id, tasks: next })
-        }
-        return h('div', { className: 'dnp-task-editor', 'data-testid': 'dnp-task-editor' },
-          h('div', { className: 'dnp-task-editor-head' },
-            h('span', { className: 'nui-row-title' }, '「' + taskDraft.id + '」能做的事'),
-            h('span', { className: 'nui-caption', 'data-testid': 'dnp-task-editor-count' }, '已选 ' + chosen.length + ' 项')),
-          h('p', { className: 'nui-row-note' },
-            '勾多了不会让模型变强，只是如实告诉其他插件/程序「可以试试这些任务」；最终能不能做好仍取决于模型本身。',
-            h('br'),
-            '调用名（model 字段）不受影响；一个都不勾 = 按用途默认推导。'),
-          catalog.length
-            ? catalog.map((g) => h('div', { className: 'dnp-task-group', key: g.id, 'data-testid': 'dnp-task-group-' + g.id },
-              h('div', { className: 'dnp-task-group-head' },
-                h('span', { className: 'dnp-task-group-title' }, g.label),
-                g.hint ? h('span', { className: 'nui-caption' }, g.hint) : null),
-              h('div', { className: 'dnp-task-chips' },
-                (g.tasks || []).map((t) => {
-                  const on = chosen.indexOf(t.id) >= 0
-                  /**
-                   * 1.9.76 修：勾选框改成**自绘方块**，不再依赖原生 <input type=checkbox>。
-                   *
-                   * 为什么：原生框的观感由浏览器的 color-scheme 决定，而宿主的属性可能
-                   * 与 UA 控件配色**不同步**（截图里暗色模式下那个方块整块发白、勾几乎看不见）。
-                   * 面板铁律第五条也写着「图标一律内联 SVG + currentColor」。
-                   *
-                   * 交互不变：真正的 input 还在（type=checkbox + aria-label），只是透明覆盖在
-                   * 方块上——键盘、读屏、测试点按全都照旧可用。
-                   */
-                  return h('label', {
-                    key: t.id, className: 'dnp-task-chip', 'data-on': on ? '1' : '0',
-                    'data-testid': 'dnp-task-chip-' + t.id,
-                    title: (t.hint || '') + (t.endpoint ? '（走 ' + t.endpoint + '）' : ''),
-                  },
-                    h('span', { className: 'dnp-task-box', 'aria-hidden': 'true' },
-                      h(Icon, { name: on ? 'check' : 'square' })),
-                    h('input', {
-                      type: 'checkbox', checked: on, disabled: busy,
-                      'data-testid': 'dnp-task-input-' + t.id, 'aria-label': t.label,
-                      onChange: () => toggle(t.id),
-                    }),
-                    h('span', null, t.label))
-                }))))
-            : h('p', { className: 'nui-row-note' }, '（后端没有下发任务目录：老版本插件，先升级）'),
-          h('div', { className: 'dnp-actions' },
-            h(Btn, {
-              label: '保存', kind: 'primary', 'data-testid': 'dnp-task-save',
-              disabled: busy || conflict,
-              onClick: () => post('slot/tasks', { id: taskDraft.id, tasks: chosen }, '保存任务分类', () => {
-                setTaskDraft(null)
-                refreshMultiSlots()
-              }),
-            }),
-            h(Btn, {
-              label: '按用途默认', kind: 'secondary', 'data-testid': 'dnp-task-reset',
-              disabled: busy || conflict,
-              title: '清空显式勾选，回到「按 role 推导」',
-              onClick: () => post('slot/tasks', { id: taskDraft.id, tasks: [] }, '恢复任务默认', () => {
-                setTaskDraft(null)
-                refreshMultiSlots()
-              }),
-            }),
-            h(Btn, {
-              label: '取消', kind: 'ghost', 'data-testid': 'dnp-task-cancel',
-              disabled: busy, onClick: () => setTaskDraft(null),
-            })))
-      }
-
-      function renderCallTable() {
-        const sc = state || {}
-        const cfg = sc.config || {}
-        const list = multiSlots || []
-        // 1.9.32：不再有「先选端点」这层，用途在下拉里扁平选
-        const ggufChoices = choicesFor(sc, 'llamacpp')
-        /**
-         * 1.9.78：strata 的模型是**自由填写的路径**，不要拿「mods 里只有一个模型」去预填：
-         * 预填出来的文件名会被当成 strata 模型提交，下一关必然被 scan 拒绝。
-         */
-        const effModel = isStrataFramework(cfg && cfg.backendPref)
-          ? String(mmDraft.model || '')
-          : (mmDraft.model || (ggufChoices.length === 1 ? modelKey(ggufChoices[0]) : ''))
-        const rt = runtimeOf(sc)
-        const front = rt.front || ''
-        const activeCount = list.filter((x) => x.onCurrentBackend && x.enabled).length
-        /**
-         * 1.9.29：统计「当前框架下被停用的槽位」。
-         *
-         * 旧版本 `inference.mjs` 的 candidate() 每次「启动推理」都会把
-         * 同框架的其他 LLM 槽位强制 enabled=false（单模型时代遗留）。
-         * 用户配了 4 个模型，一点启动只剩 1 个能跑，另外 3 个静默躺在配置里。
-         *
-         * bug 已修，但**存量数据不会自己好**。这里统计出来，给用户一个
-         * 明确的「一键启用」入口，而不是让他在代码里猜。
-         */
-        const disabledOnBackend = list.filter((x) => x.onCurrentBackend && !x.enabled)
-        const curBackend = String(cfg.backendPref || '')
-
-        /**
-         * 1.9.22：框架能力边界。
-         *
-         * **判定来自后端**（`/slots` 的 capabilities / currentMultiModel），这里不硬编码：
-         * `flm --help` 里有没有目录模式、OGA 是不是一模型包一目录，都属于运行时事实，
-         * 前端抄一份必然跟后端漂移。拿不到时保守按「单模型」处理。
-         */
-        const caps = Array.isArray(slotsMeta.capabilities) ? slotsMeta.capabilities : []
-        const capOf = (id) => caps.find((x) => x.id === id) || null
-        const curMulti = slotsMeta.currentMultiModel !== false && (capOf(curBackend) ? capOf(curBackend).multiModel : true)
-        const curSlotsUsed = Number(slotsMeta.currentSlotsUsed) || 0
-        /** 当前框架已满 = 单模型框架且已有 1 个槽位 */
-        const curFull = !curMulti && curSlotsUsed >= 1
-        const fullReason = slotsMeta.currentFullReason || (capOf(curBackend) ? capOf(curBackend).reason : '') ||
-          (curMulti ? '' : '该框架一次只能加载一个模型。')
-
-        /**
-         * 1.9.24：添加区的框架**跟随启动设置**，不再单独选。
-         *
-         * 用户反馈：「模型调用表下的框架选择可以删掉了，因为本身就已经和
-         * 启动设置同步 CUDA 了」——顶部「推理框架」和这里指的是同一个东西，
-         * 两处并列既冗余又可能选出不一致的组合。
-         *
-         * 所以 mmDraft.backend 直接取当前启动框架（curBackend），
-         * 提交时用的就是它。用户要换框架就去顶部换。
-         */
-        /**
-         * 1.9.78 修：**一律跟随当前已保存的框架**（curBackend），不再取 mmDraft.backend。
-         *
-         * 原因：添加成功后 `setMmDraft({ backend: draftBackend })` 会把当时的框架写进草稿，
-         * 之后用户切到别的框架（比如 Strata），这里仍返回旧框架 —— 表单显示旧框架、
-         * 「添加」把模型投到旧框架上，且我上面那段「strata 用输入框」的判断也跟着错。
-         * 表单本来就没有框架选择器（1.9.24 起跟随启动设置），所以直接取 curBackend 才自洽。
-         */
-        const draftBackend = curBackend
-        /** 该框架是否支持多模型（决定按钮可用性） */
-        const addBackendMulti = (() => {
-          const cap = capOf(draftBackend)
-          return cap ? cap.multiModel : String(draftBackend || '').startsWith('llamacpp')
-        })()
-        /**
-         * 1.9.78 修：单模型框架「还没有槽位」时必须能加第一个。
-         *
-         * 旧判据只看 `!addBackendMulti`，于是 strata / flm 的「添加模型」按钮**永远**禁用；
-         * 用户在面板上根本没有入口把 Strata 模型放进调用表（只能靠切换框架时的候选模型）。
-         * 正确语义是「已满才不能加」：`curFull` 已经是「单模型且已有 1 个槽位」。
-         */
-        const addBlocked = !addBackendMulti && curFull
-        const addDisabledReason = addBlocked
-          ? (fullReason || (capOf(draftBackend) || {}).reason || '该框架一次只能加载一个模型，请先删掉现有槽位或换框架。')
-          : ''
-
-        /**
-         * 表格行状态。用真实 runtime 数据，不估算：
-         *   ready → 「已加载」（router 承载的额外标注共享），running 但没 ready → 加载中
-         */
-        const stateText = (x) => {
-          if (!x.onCurrentBackend) return '不同框架'
-          /**
-           * 1.9.25：区分「已停用」的两种原因。
-           *
-           * 用户图 1 的现象：加了 chat 槽位，它显示「已停用」，但用户不知道为什么。
-           * 真因是 `config.mjs` 的去重规则——同一个 backend + 同一个模型文件
-           * 只保留第一个，后面的强制 enabled=false（防止两个进程抢同一个模型）。
-           *
-           * 只写「已停用」会让用户以为是自己没启用。把原因写出来。
-           */
-          if (!x.enabled) return x.dupOf ? '同模型已停用' : '已停用'
-          /**
-           * 1.9.79 修：`/slots` 一直在下发 `lastError`（1.9.30 的 patch），
-           * 但面板从来没读过它 —— 加载失败的模型在调用表里永远显示绿的「已加载」，
-           * 用户点到才发现 500。把最近一次失败如实标出来（成功请求会把它清空）。
-           */
-          if (x.lastError && Number(x.lastError.status) >= 500) {
-            return '请求失败 ' + (x.lastError.status || '')
-          }
-          /**
-           * 1.9.104：按**真实加载状态**说话。
-           *
-           * 旧实现 `if (x.running) return '加载中'`：router 进程活着时同组所有槽位
-           * running 都是 true，于是根本没加载的模型也显示「加载中」——一直转、永远转不完。
-           * 现在分别给出：模型加载中 / 未加载（下次请求时加载）/ 运行中。
-           */
-          if (x.starting) return '加载中'
-          if (slotLoadState(x) === 'loading') return '模型加载中'
-          if (x.ready) return x.via === 'router' ? '已加载 · 共享' : '已加载'
-          if (slotLoadState(x) === 'unloaded') return '未加载'
-          if (x.running) return '引擎运行中'
-          return '未加载'
-        }
-
-        /**
-         * 1.9.30：调用名是否只是「模型文件名兜底」。
-         *
-         * 用户实景：主槽位 `main-llamacpp-cuda` 的 alias 被写成了模型文件名主干
-         * `Ling-3.0-tiny-abliterated-APEX-I-Compact`，于是调用表里显示的是一长串
-         * 模型名（用户此前抱怨「调用名异常」）。而 `hasAlias` 仍然是 true——
-         * alias 非空嘛——所以旧的「未设别名」标签不会出现：既没有线索，也没有
-         * 一键改好的入口。
-         *
-         * 判定：把「调用名」（优先 alias；后端老版本 /slots 没给这个字段时退回
-         * callAs）与「模型文件名去扩展名」比较，忽略大小写与路径。相等说明这个
-         * 名字不是用途名，只是文件名兜底。注意**不能**用 hasAlias 判断：那只看
-         * 「有没有别名」，看不出「别名就是模型名」。
-         */
-        const modelBaseOf = (x) => {
-          const base = String((x && x.model) || '').split(/[\\/]/).pop() || ''
-          return base.replace(/\.gguf$/i, '').toLowerCase()
-        }
-        const callNameOf = (x) => String((x && (x.alias || x.callAs)) || '').toLowerCase()
-        const sameAsModel = (x) => {
-          const base = modelBaseOf(x)
-          return !!base && callNameOf(x) === base
-        }
-        /**
-         * 一键改名写入的用途名。
-         *
-         * 后端 `renameSlot` 把这个值直接当 INI 段名和 HTTP model 字段，
-         * 字符集收在 /^[A-Za-z0-9._:-]{1,64}$/。role 本来都在这个集合里
-         * （chat / translate / vision / memory / organize / stt），但 config 是
-         * 用户手改得动的文件，这里再兜一层：不合格就退回 chat，绝不让前端
-         * 拼出一个后端必然 400 的名字。
-         */
-        const QUICK_ALIAS_RE = /^[A-Za-z0-9._:-]{1,64}$/
-        const quickAliasOf = (x) => {
-          const role = String((x && x.role) || '').trim()
-          return QUICK_ALIAS_RE.test(role) ? role : 'chat'
-        }
-        /**
-         * 要不要给「一键改名为用途名」的入口。
-         *
-         * 两个条件同时成立才给：
-         *   1. 调用名确实只是模型名兜底（sameAsModel）；
-         *   2. 改成 role 名**真的会发生变化**——如果调用名本来就等于 role
-         *      （例如模型文件名恰好叫 chat.gguf），再点一下是空操作，纯噪音。
-         */
-        const canQuickAlias = (x) => sameAsModel(x) && callNameOf(x) !== quickAliasOf(x).toLowerCase()
-
-        return h(Card, {
-          title: '模型调用表',
-          testid: 'dnp-calltable-card',
-          side: h('span', { className: 'nui-caption', 'data-testid': 'dnp-calltable-count' },
-            curFull
-              ? '单模型框架'
-              : activeCount > 1 ? activeCount + ' 个模型在分流' : activeCount === 1 ? '单模型' : '尚未配置'),
-          children: h(React.Fragment, null,
-            h('p', { className: 'nui-row-desc' },
-        '所有模型共用一个 OpenAI 兼容端点，按请求里的 ',
-        h('code', { className: 'nui-mono' }, 'model'),
-        ' 字段分流。配 1 行就是单模型，配多行就是多模型——不需要切换框架。'),
-
-      // ── 顶部入口条：端点 / 框架 / 并行上限 ──
-      h('div', { className: 'dnp-inlet' },
-        h('div', { className: 'dnp-inlet-cell' },
-          h('span', { className: 'dnp-inlet-label' }, '统一入口'),
-          h('span', { className: 'dnp-inlet-value', 'data-testid': 'dnp-inlet-front' },
-            front || '（推理未启动）')),
-        h('div', { className: 'dnp-inlet-cell' },
-          h('span', { className: 'dnp-inlet-label' }, '当前框架'),
-          h('span', { className: 'dnp-inlet-value' },
-            (modeOf(curBackend) || {}).short || curBackend || '—')),
-        h('div', { className: 'dnp-inlet-cell' },
-          h('span', { className: 'dnp-inlet-label' },
-            curMulti ? '同时驻留上限' : '并发能力'),
-          h('span', { className: 'dnp-inlet-value', 'data-testid': 'dnp-inlet-concurrency' },
-            curMulti
-              /**
-               * 1.9.73 修 P2：`cfg.routerMaxModels == null` 才走「跟随槽位数」。
-               * 旧写法用 `||`，于是用户把上限显式配成 0（llama.cpp 里 0 = 不限）
-               * 或把余量配成 0 时，面板会显示成兜底值，跟真正生效的数字对不上。
-               * 后端 publicConfig 现在会把「没配」投影成 null，两者能区分开。
-               */
-              ? (cfg.routerMaxModels == null
-                ? Math.max(2, list.length) + ' 个模型（跟随槽位数）'
-                : String(cfg.routerMaxModels) + ' 个模型')
-              : '1 个（该框架不支持多模型）'))),
-
-      // ── 1.9.22：单模型框架的能力边界提示 ──
-      /**
-       * flm / AMD OGA 是二进制能力边界（flm serve <tag> 一次一个；
-       * OGA 一个模型包一个目录），不是本插件没实现。这里如实说明，
-       * 而不是只把按钮灰掉让用户猜。
-       */
-      !curMulti
-        ? h(Note, {
-          tone: 'info',
-          title: '当前框架一次只能加载一个模型',
-          testid: 'dnp-single-model-note',
-          children: h('p', null, fullReason,
-            h('br'),
-            '想同时挂多个模型（对话 + 翻译 + 检索…），请到顶部把推理框架切到 ',
-            h('b', null, 'llama.cpp（Vulkan / ROCm / CUDA）'),
-            '——它自带 router 调度器，一个进程就能管多个模型。'),
-        })
-        : null,
-
-      // ── 调用表 ──
-      list.length
-        ? h('div', { className: 'dnp-calltable', 'data-testid': 'dnp-calltable' },
-          /**
-           * 1.9.55：表头最后一列不放空 span。
-           *
-           * 原来这里是 `h('span', null, '')`——它参与 grid 但宽 0。
-           * 现在最后一列是**固定 72px**，空 span 也不影响布局；
-           * 但留一个 aria-hidden 的占位更明确：告诉后来的人「这列是操作区，表头无文字」。
-           */
-          h('div', { className: 'dnp-calltable-head' },
-            h('span', { className: 'dnp-calltable-dot', 'aria-hidden': 'true' }, ''),
-            h('span', null, '调用名'),
-            h('span', null, '用途'),
-            h('span', null, '模型'),
-            h('span', null, '状态'),
-            h('span', null, '上下文 / 空闲CD'),
-            h('span', { 'aria-hidden': 'true' }, '')),
-          (showOffBackend ? list : list.filter((x) => x.onCurrentBackend)).map((x) => h('div', {
-            key: x.id,
-            className: 'dnp-calltable-row',
-            'data-testid': 'dnp-callrow-' + x.id,
-            ...(x.onCurrentBackend ? {} : { 'data-off-backend': '1' }),
-          },
-            h(Dot, { tone: slotTone(x), live: slotTone(x) === 'ok' }),
-            /**
-             * 1.9.30：「调用名 + 同名提示」必须同处一个网格单元。
-             *
-             * 调用表行是 grid（7 列固定），直接把提示当兄弟节点插进 children，
-             * 会把「用途 / 模型 / 状态…」整体右移一列——表头和不带提示的行就对不上。
-             * 所以包一层 .dnp-callid-cell：多出来的提示在单元格内换行，
-             * 列数不变、也不会横向滚动。
-             */
-            h('div', { className: 'dnp-callid-cell' },
-              h('code', {
-                className: 'dnp-callid',
-                'data-testid': 'dnp-callid-' + x.id,
-                title: sameAsModel(x)
-                  ? '这是模型名，不是用途名。调用时 model 填它也能用，但建议改成用途名，插件配置更好读。'
-                  : x.hasAlias
-                    ? '调用时 model 字段填这个'
-                    : '这是模型名（该行没有设别名）。调用时 model 填它，或点右侧「改名」设成用途名。',
-              }, x.callAs),
-              sameAsModel(x)
-                ? h(Tag, {
-                  tone: 'warn',
-                  'data-testid': 'dnp-callid-samename-' + x.id,
-                  title: '调用名和模型文件名一模一样，看不出用途。'
-                    + (canQuickAlias(x) ? '点右侧「设为 ' + quickAliasOf(x) + '」可一键改掉。' : ''),
-                }, '与模型同名，建议改成 ' + quickAliasOf(x))
-                : null),
-            h('span', { className: 'dnp-calltable-role' },
-              roleLabelOf(x.role),
-              /**
-               * 1.9.23：主槽位 + 没有 alias 时，把「为什么这行显示模型名」讲清楚。
-               *
-               * 用户截图反馈：「对话明明是 chat 为什么变成了模型名」——
-               * 因为「用于启动」建的主槽位从来没有 alias，而 role 名
-               * 并不会被 /v1/models 广告出来（`modelIdsOf` 只认 alias/文件名），
-               * 所以这里**不能**为了好看硬显示「对话」：那是个调用会 404 的假名字。
-               * 如实显示模型名 + 一句说明，比撒谎有用。
-               */
-              x.isMain && !x.hasAlias ? h(Tag, { tone: 'warn' }, '未设别名') : null,
-/**
- * 1.9.76：**可做的事**（比 role 名更准的能力声明）。
- *
- * 用户原话：「Index-Translate-omni-2B 直接包含了文本翻译、图片翻译、
- * 语音转写甚至语音翻译」——一个 role 装不下这些。这里把 role 默认之外
- * 多出来的任务列出来（避免每行都写一长串），并给一个「改」入口。
- */
-renderRoleTasks(x)),
-            h('span', { className: 'dnp-calltable-model', title: String(x.model || '') },
-              (String(x.model || '').split(/[\\/]/).pop() || x.name || x.id),
-              /**
-               * 1.9.25：被去重停用的行，直接说清「跟谁重复」。
-               * 用户图 1：加了 chat 槽位却显示「已停用」，而它选的模型和
-               * 主槽位是同一个文件——去重规则把它停了。不说明就等于让用户猜。
-               */
-              x.dupOf
-                ? h('span', { className: 'nui-caption', 'data-testid': 'dnp-callrow-dup-' + x.id },
-                  '（与 ' + x.dupOf + ' 同一模型）')
-                : null),
-            h('span', { className: 'dnp-calltable-state' }, stateText(x)),
-            h('span', { className: 'dnp-calltable-state dnp-calltable-ctx' },
-              h('span', { 'data-testid': 'dnp-callrow-ctx-' + x.id },
-                x.contextWindow ? Math.round(x.contextWindow / 1024) + 'K' : '—'),
-              /** 1.9.127：空闲 CD 时间（分钟）设置入口；当前值由 /slots 的 idleSec 换算 */
-              h('button', {
-                type: 'button', className: 'dnp-idle-chip',
-                'data-testid': 'dnp-callrow-idle-' + x.id,
-                disabled: disabled,
-                title: '点击设置空闲 CD（冷却）时间，单位分钟；显存/空闲回收都要等它走完',
-                onClick: () => setIdleEdit({
-                  id: x.id, callAs: x.callAs || x.alias || x.name || x.id,
-                  minutes: String(idleMinutesOf(x.idleSec)),
-                }),
-              }, idleChipLabelOf(x.idleSec))),
-            h('span', { className: 'dnp-actions' },
-              /**
-               * 1.9.26：**主槽位也必须能移除**。
-               *
-               * 上一版（1.9.23）我为了「别让用户删掉唯一能服务的模型」，
-               * 对主槽位直接 `return null`——不给任何操作按钮。结果用户
-               * 的 `main-llamacpp-cuda` 既删不掉也改不了名（因为它有 alias，
-               * 「改名」按钮的显示条件是 `isMain && !hasAlias`），彻底卡死。
-               *
-               * 用户原话：「调用表中依旧还有一个调用名是 Ling-3.0-tiny-… 的模型，
-               * 无法移除」。保护用户不该靠**拿走他的操作能力**来实现——
-               * 正确做法是给操作 + 二次确认 + 说清后果。
-               *
-               * 所以现在：
-               *   - 无 alias 的主槽位：给「改名」（把模型名改成用途名）
-               *   - 所有槽位：给「移除」，主槽位额外提示「删掉后需要重新选启动模型」
-               */
-              x.isMain && !x.hasAlias
-                ? h(Btn, {
-                  label: '改名', kind: 'secondary', small: true,
-                  'data-testid': 'dnp-callrow-rename-' + x.id,
-                  disabled: disabled,
-                  onClick: () => setRenameDraft({ id: x.id, value: x.role || 'chat' }),
-                })
-                : null,
-              /**
-               * 1.9.30：一键把「和模型同名的调用名」改成用途名。
-               *
-               * 只在 sameAsModel(x) 时出现——也就是「这个调用名确实只是文件名兜底」。
-               * 有正常别名的行不显示，否则每行都挂一个「设为 chat」只是噪音。
-               *
-               * 为什么不复用上面的「改名」输入框：那个要求用户自己敲字，而这里
-               * 用户根本没意识到「调用名可以不是模型名」。label 直接写出目标名
-               * （「设为 chat」），点一下就走 renameSlot，比让他猜快。
-               *
-               * 注意：**手动改名那套（dnp-rename-row / -input / -save）保持原样**，
-               * 这条只是多一个快捷入口，不替代它。
-               */
-              canQuickAlias(x)
-                ? h(Btn, {
-                  label: '设为 ' + quickAliasOf(x), kind: 'secondary', small: true,
-                  'data-testid': 'dnp-quick-alias-' + x.id,
-                  disabled: disabled,
-                  title: '把这个槽位的调用名改成用途名「' + quickAliasOf(x) + '」，之后/model 字段填它即可。',
-                  onClick: () => post('slot/rename', {
-                    id: x.id, alias: quickAliasOf(x), confirm: true,
-                  }, '改调用名', () => refreshMultiSlots()),
-                })
-                : null,
-              confirming === 'rm:' + x.id
-                ? h('span', { className: 'dnp-confirm' },
-                  x.isMain ? '确认移除主槽位？' : '确认移除？',
-                  h(Btn, {
-                    label: '确认', kind: 'danger', small: true,
-                    'data-testid': 'dnp-callrow-remove-confirm-' + x.id,
-                    disabled: disabled,
-                    onClick: () => {
-                      setConfirming('')
-                      post('slot/remove', { id: x.id, confirm: true }, '移除模型', () => refreshMultiSlots())
-                    },
-                  }),
-                  h(Btn, {
-                    label: '取消', kind: 'ghost', small: true,
-                    disabled: busy, onClick: () => setConfirming(''),
-                  }))
-                : h(Btn, {
-                  label: '移除', kind: 'ghost', small: true,
-                  'data-testid': 'dnp-callrow-remove-' + x.id,
-                  disabled: disabled,
-                  title: x.isMain ? '移除主槽位后需要重新选一个启动模型' : '从调用表移除这个模型',
-                  onClick: () => setConfirming('rm:' + x.id),
-                })))))
-        : h('p', { className: 'nui-row-note', 'data-testid': 'dnp-calltable-empty' },
-          '还没有配置任何模型。下面选好「用途 + 框架 + 模型」加一个；只加一个就是单模型推理。'),
-
-      /**
-       * 1.9.58：其他框架的槽位折叠条。
-       *
-       * 换框架会把整套槽位迁移到新框架，原框架那些槽位**不删**（切回去还在）。
-       * 但它们全铺进主表会让表变成 8 行、每行都眼熟 —— 用户上次就是被这种
-       * 重复行误导，删掉了当前框架唯一可用的槽位，导致「调用表消失」。
-       *
-       * 所以主表只显示当前框架；其他框架的收进这一行，点开才展开。
-       * 文案要说明「还在，切回去就能用」，避免用户以为是残留垃圾。
-       */
-      (() => {
-        const off = list.filter((x) => !x.onCurrentBackend)
-        if (!off.length) return null
-        const byBackend = new Map()
-        for (const x of off) {
-          const b = String(x.backend || '')
-          byBackend.set(b, (byBackend.get(b) || 0) + 1)
-        }
-        const label = [...byBackend.entries()]
-          .map(([b, n]) => ((modeOf(b) || {}).short || b) + ' ' + n + ' 个')
-          .join('、')
-        return h('div', { className: 'dnp-offbackend-bar', 'data-testid': 'dnp-offbackend-bar' },
-          h('span', { className: 'dnp-offbackend-text' },
-            '其他框架的槽位：', label, '（切换回该框架即可使用）'),
-          h(Btn, {
-            label: showOffBackend ? '收起' : '展开',
-            kind: 'ghost', small: true,
-            'data-testid': 'dnp-offbackend-toggle',
-            onClick: () => setShowOffBackend((v) => !v),
-          }))
-      })(),
-
-      /**
-       * 1.9.23：改名行。
-       *
-       * 上下文：主槽位（「用于启动」建的）没有 alias，调用名只能显示模型名。
-       * 直接显示成「对话」是错的（role 名不可路由，调用会 404），所以给个入口
-       * 让用户主动设一个短名——设完 /v1/models 就广告这个名字。
-       */
-      renameDraft && renameDraft.id
-        ? h('div', { className: 'dnp-rename-row', 'data-testid': 'dnp-rename-row' },
-          h('div', { className: 'dnp-mm-field' },
-            h('label', { className: 'nui-row-title', htmlFor: 'dnp-rename-input' },
-              '把「' + renameDraft.id + '」的调用名改成'),
-            h('input', {
-              id: 'dnp-rename-input', className: 'nui-input', 'data-testid': 'dnp-rename-input',
-              autoFocus: true,
-              placeholder: '例如 chat / translate / memory',
-              value: renameDraft.value,
-              onChange: (e) => setRenameDraft({ ...renameDraft, value: e.target.value }),
-            }),
-            h('p', { className: 'nui-row-note' },
-              '只能用字母、数字、点、下划线、冒号、连字符。改完调用时 model 字段填这个名字。')),
-          h('div', { className: 'dnp-actions' },
-            h(Btn, {
-              label: '保存', kind: 'primary', 'data-testid': 'dnp-rename-save',
-              disabled: disabled || !String(renameDraft.value || '').trim(),
-              onClick: () => post('slot/rename', {
-                id: renameDraft.id, alias: String(renameDraft.value || '').trim(), confirm: true,
-              }, '改调用名', () => { setRenameDraft(null); refreshMultiSlots() }),
-            }),
-            h(Btn, {
-              label: '取消', kind: 'ghost', 'data-testid': 'dnp-rename-cancel',
-              disabled: busy, onClick: () => setRenameDraft(null),
-            })))
-        : null,
-
-      /** 1.9.76：任务勾选面板（点调用表里的「可做的事 / 改」后展开） */
-      renderTaskEditor(),
-
-      /**
-       * 1.9.32：删掉「按端点分三档」的 tabs。
-       *
-       * 原来这里有三颗按钮（工具对话类 / 整理检索 / 语音转写），
-       * 每颗下面还写一个完整路径，先选端点才出现用途下拉。
-       *
-       * 用户明确要求取消这层分类，理由是对的：OpenAI 兼容客户端
-       * 只认 `base_url` + `model`，端点路径是客户端按规范自己调的，
-       * 配模型时不该让用户先想「这个模型属于哪个端点」。
-       *
-       * 现在只留一行统一入口说明，用途在一个扁平下拉里选。
-       */
-      h('div', { className: 'dnp-mm-base', 'data-testid': 'dnp-mm-base-url' },
-        h('span', { className: 'nui-row-title' }, '统一入口'),
-        h('code', { className: 'nui-mono' }, API_BASE_PATH),
-        h('span', { className: 'nui-caption' }, '兼容 OpenAI，按用途自动选端点')),
-
-      h('div', { className: 'dnp-mm-add' },
-        h('div', { className: 'dnp-mm-field' },
-          h('label', { className: 'nui-row-title', htmlFor: 'dnp-mm-role-select' }, '用途'),
-          h('select', {
-            id: 'dnp-mm-role-select', className: 'nui-input', 'data-testid': 'dnp-mm-role-select',
-            value: mmDraft.role,
-            onChange: (e) => setMmDraft({ ...mmDraft, role: e.target.value }),
-          },
-          /**
-           * 1.9.76：用途下拉改成**分组**渲染。
-           *
-           * 用户要求：「优化模型调用分类，在不改动主要调用名的情况下，
-           * 让其他插件或者程序调用 NPU 模型时更智能」。
-           *
-           * 做法分两层，互不冲突：
-           *   - **role 一个都没改**（chat/translate/vision/organize/memory/stt）：
-           *     它们同时是默认调用名，改了会让已配好的插件全部 404；
-           *   - 下拉里按「对话与整理 / 视觉 / 语音 / 检索」分组，让用户一眼看出
-           *     这个槽位属于哪一类；分组数据来自后端 /slots 的 taskCatalog。
-           * 后端没下发目录时（老后端），退回原来的扁平列表——不会空白。
-           */
-          (() => {
-            const catalog = (slotsMeta && Array.isArray(slotsMeta.taskCatalog)) ? slotsMeta.taskCatalog : []
-            if (!catalog.length) return ROLES.map((r) => h('option', { key: r.id, value: r.id }, r.label))
-            const roleGroup = {
-              chat: 'text', translate: 'text', organize: 'text',
-              vision: 'vision', layout: 'vision',
-              stt: 'audio', memory: 'retrieval',
-            }
-            return catalog.map((g) => h('optgroup', { key: g.id, label: g.label },
-              ROLES.filter((r) => (roleGroup[r.id] || 'text') === g.id)
-                .map((r) => h('option', { key: r.id, value: r.id }, r.label + '（' + (g.tasks || []).length + ' 项任务）'))))
-          })())),
-        h('div', { className: 'dnp-mm-field' },
-          h('label', { className: 'nui-row-title', htmlFor: 'dnp-mm-model-select' }, '模型'),
-          /**
-           * 1.9.78：Strata 的模型**不一定在 mods 目录**（它自己的下载目录在
-           * %LOCALAPPDATA%\Strata\Strata-data），所以这里不能只给一个下拉。
-           * 换成可自由填写的输入框：既接受 mods 里的文件名，也接受绝对路径。
-           * 后端 addSlot 对 strata 走 resolveStrataModelPath()，两种都认。
-           */
-          isStrataFramework(draftBackend)
-            ? h('input', {
-              id: 'dnp-mm-model-select', className: 'nui-input', 'data-testid': 'dnp-mm-model-select',
-              placeholder: 'mods 里的文件名，或 Strata 模型文件的绝对路径',
-              value: effModel,
-              onChange: (e) => setMmDraft({ ...mmDraft, model: e.target.value }),
-            })
-            : h('select', {
-              id: 'dnp-mm-model-select', className: 'nui-input', 'data-testid': 'dnp-mm-model-select',
-              value: effModel,
-              onChange: (e) => setMmDraft({ ...mmDraft, model: e.target.value }),
-            },
-              h('option', { value: '' }, ggufChoices.length ? '请选择模型' : '（没有可用的 GGUF 模型）'),
-              ggufChoices.map((m, i) => h('option', { key: modelKey(m) + i, value: modelKey(m) }, modelName(m))))),
-        h('div', { className: 'dnp-mm-field' },
-          h('label', { className: 'nui-row-title', htmlFor: 'dnp-mm-alias-input' }, '调用名（可选）'),
-          h('input', {
-            id: 'dnp-mm-alias-input', className: 'nui-input', 'data-testid': 'dnp-mm-alias-input',
-            placeholder: '留空则按用途自动生成',
-            value: mmDraft.alias, onChange: (e) => setMmDraft({ ...mmDraft, alias: e.target.value }),
-          }))),
-
-      /**
-       * 1.9.24：框架不再让用户在这里选——它**跟随启动设置**。
-       *
-       * 原来这里有个「框架」下拉，但顶部「推理框架」已经选了同一个东西，
-       * 用户在两处看到同一个概念、可能选出不一致的组合。用户反馈：
-       * 「框架选择可以删掉了，因为本身就已经和启动设置同步 CUDA 了」。
-       *
-       * 现在只显示当前框架（只读），提交时 backend 直接取它。
-       */
-      h('p', { className: 'nui-row-note', 'data-testid': 'dnp-add-backend-note' },
-        '框架跟随启动设置：',
-        h('b', null, (modeOf(draftBackend) || {}).short || draftBackend || '—'),
-        '（要换框架请到概览的「运行框架与硬件」）'),
-
-      // 1.9.22：添加框架不支持多模型时，按钮禁用并把原因直接写在旁边
-      addDisabledReason
-        ? h('p', { className: 'nui-row-note', 'data-testid': 'dnp-add-blocked-reason' }, addDisabledReason)
-        : null,
-
-      h('div', { className: 'dnp-actions' },
-        h(Btn, {
-          label: '添加模型', kind: 'primary', icon: 'plus', 'data-testid': 'dnp-mm-add-btn',
-          disabled: disabled || !effModel || !draftBackend || addBlocked,
-          onClick: () => post('slot/add', {
-            role: mmDraft.role, backend: draftBackend, model: effModel,
-            alias: mmDraft.alias, confirm: true,
-          }, '添加模型', () => {
-            /**
-             * 1.9.24：重置时保留 backend（跟随启动设置），不要写死 llamacpp-vulkan——
-             * 那样用户下次点添加会默认投到错误的框架上。
-             */
-            // backend 留空 = 「跟随启动设置」（draftBackend 直接取 curBackend，不读这个字段）
-            setMmDraft({ endpoint: 'chat', role: 'chat', backend: '', model: '', alias: '' })
-            refreshMultiSlots()
-          }),
-        }),
-        /**
-         * 1.9.29：存量修复入口。
-         *
-         * 只在「当前框架支持多模型」且「确实有槽位被停用」时出现——
-         * 否则就是个永远用不上、还占位置的按钮。
-         *
-         * 背景：旧版本每次点「启动推理」都会把同框架其他槽位强制停用，
-         * 用户配了 4 个模型却只跑起来 1 个。bug 已修，但已经被停用的
-         * 那 3 个不会自己变回来，需要用户主动点一下。
-         */
-        curMulti && disabledOnBackend.length
-          ? h(Btn, {
-            label: '启用全部 ' + disabledOnBackend.length + ' 个',
-            kind: 'secondary',
-            'data-testid': 'dnp-enable-all-slots',
-            disabled: disabled,
-            title: '这些模型曾被自动停用（单模型框架每次启动只保留一个）。点这里一次性恢复。',
-            onClick: () => post('slot/enable-all', {}, '启用全部模型', () => refreshMultiSlots()),
+      async function hubDownload(file) {
+        if (!hub.repo || !file || gate.current.hubDlBusy) return
+        gate.current.hubDlBusy = true
+        const repo = hub.repo
+        const activeMirror = String(hub.mirror || hubMirror || '')
+        const activeRevision = String(hub.revision || '')
+        const fileName = file.path || file.name || file.label
+        setHub({ open: false, repo: '', loading: false, files: [] })
+        setNotice('已开始下载模型：' + (file.label || fileName))
+        if (gate.current.hubDlCtl) { try { gate.current.hubDlCtl.abort() } catch {} }
+        const ctl = new AbortController()
+        gate.current.hubDlCtl = ctl
+        try {
+          const headers = { 'content-type': 'application/json' }
+          if (gate.current.csrf) headers['x-dsh-npu-csrf'] = gate.current.csrf
+          if (gate.current.rev) headers['x-dsh-npu-base-rev'] = gate.current.rev
+          const body = { repo, file: fileName, async: true }
+          if (activeMirror) body.mirror = activeMirror
+          if (activeRevision) body.revision = activeRevision
+          if (Array.isArray(file.paths) && file.paths.length > 1) body.files = file.paths
+          const { res, data } = await requestJson('model/download', {
+            method: 'POST',
+            headers,
+            body: JSON.stringify(body),
+            signal: ctl.signal,
           })
-          : null),
+          if (gate.current.disposed) return
+          if (data && data.rev != null && data.rev !== '') gate.current.rev = String(data.rev)
+          if (!res.ok || (data && data.ok === false)) {
+            setError(errText((data && data.error) || ('下载失败 HTTP ' + res.status)))
+          } else if (data && data.started) {
+            setNotice('已在后台开始下载：' + (file.label || fileName))
+          } else {
+            setNotice('下载模型已完成')
+          }
+          refresh(true)
+        } catch (e) {
+          if (e && e.name === 'AbortError') return
+          if (!gate.current.disposed) {
+            setError(errText(e))
+            refresh(true)
+          }
+        } finally {
+          gate.current.hubDlBusy = false
+          if (gate.current.hubDlCtl === ctl) gate.current.hubDlCtl = null
+        }
+      }
+      async function cancelDownload(pause) {
+        if (gate.current.hubDlBusy) return
+        gate.current.hubDlBusy = true
+        const ctl = new AbortController()
+        gate.current.hubDlCtl = ctl
+        try {
+          const headers = { 'content-type': 'application/json' }
+          if (gate.current.csrf) headers['x-dsh-npu-csrf'] = gate.current.csrf
+          if (gate.current.rev) headers['x-dsh-npu-base-rev'] = gate.current.rev
+          const { res, data } = await requestJson('model/download/cancel', {
+            method: 'POST',
+            headers,
+            body: JSON.stringify({ pause: !!pause }),
+            signal: ctl.signal,
+          })
+          if (gate.current.disposed) return
+          if (data && data.rev != null && data.rev !== '') gate.current.rev = String(data.rev)
+          if (!res.ok || (data && data.ok === false)) {
+            setError(errText((data && data.error) || ('操作失败 HTTP ' + res.status)))
+          } else {
+            setNotice((pause ? '暂停下载' : '取消下载') + '已完成')
+          }
+          refresh(true)
+        } catch (e) {
+          if (e && e.name === 'AbortError') return
+          if (!gate.current.disposed) setError(errText(e))
+        } finally {
+          gate.current.hubDlBusy = false
+          if (gate.current.hubDlCtl === ctl) gate.current.hubDlCtl = null
+        }
+      }
+      async function resumeDownload(dl) {
+        if (!dl || gate.current.hubDlBusy) return
+        const files = Array.isArray(dl.files) && dl.files.length ? dl.files : []
+        const firstFile = files[0] || dl.filePath || dl.file || ''
+        if (!firstFile && !dl.url) {
+          setError('缺少下载文件信息，无法自动续传，请重新选择模型下载')
+          return
+        }
+        gate.current.hubDlBusy = true
+        if (gate.current.hubDlCtl) { try { gate.current.hubDlCtl.abort() } catch {} }
+        const ctl = new AbortController()
+        gate.current.hubDlCtl = ctl
+        try {
+          const headers = { 'content-type': 'application/json' }
+          if (gate.current.csrf) headers['x-dsh-npu-csrf'] = gate.current.csrf
+          if (gate.current.rev) headers['x-dsh-npu-base-rev'] = gate.current.rev
+          const body = { async: true }
+          if (dl.repo) body.repo = dl.repo
+          if (dl.url && !dl.repo) body.url = dl.url
+          if (firstFile) body.file = firstFile
+          if (files.length > 1) body.files = files
+          const { res, data } = await requestJson('model/download', {
+            method: 'POST',
+            headers,
+            body: JSON.stringify(body),
+            signal: ctl.signal,
+          })
+          if (gate.current.disposed) return
+          if (data && data.rev != null && data.rev !== '') gate.current.rev = String(data.rev)
+          if (!res.ok || (data && data.ok === false)) {
+            setError(errText((data && data.error) || ('继续下载失败 HTTP ' + res.status)))
+          } else {
+            setNotice('已继续下载：' + (dl.file || firstFile))
+          }
+          refresh(true)
+        } catch (e) {
+          if (e && e.name === 'AbortError') return
+          if (!gate.current.disposed) setError(errText(e))
+        } finally {
+          gate.current.hubDlBusy = false
+          if (gate.current.hubDlCtl === ctl) gate.current.hubDlCtl = null
+        }
+      }
+      function hubClose() {
+        gate.current.hubRepoSeq = (gate.current.hubRepoSeq || 0) + 1
+        setHub({ open: false, repo: '', loading: false, files: [] })
+      }
+      function hubBack() { hubClose() }
 
-      // ── 插件接入指引：直接告诉用户「该把哪个名字填到插件哪里」 ──
-      list.length
-        ? h('details', { className: 'dnp-plugin-hint dnp-plugin-fold', 'data-testid': 'dnp-plugin-hint' },
-          h('summary', { className: 'dnp-plugin-hint-row', style: { fontWeight: 600 } }, '插件怎么接 · 其他插件如何调用这些模型'),
-          /**
-           * 1.9.32：**统一成 base_url + model 两件事**（用户要求）。
-           *
-           * 原来每行还写一个完整端点路径（POST /v1/chat/completions 之类），
-           * 用户会被引导去关心「这个模型该打哪个 path」——这是多余的负担，
-           * 而且很容易填错（最典型就是把 embedding 模型填到 chat 端点）。
-           *
-           * OpenAI 兼容插件只吃两个参数：`base_url`（到 /v1 为止）和 `model`。
-           * 具体打哪个端点由插件按自己的 API 规范决定，不需要用户操心。
-           *
-           * 所以这里只展示这两个值，把路径提示降级成一行小字说明。
-           */
-          h('div', { className: 'dnp-plugin-hint-row', 'data-testid': 'dnp-plugin-base' },
-            h('span', null, '地址：'),
-            /**
-             * 1.9.34：**rt.front 本身就是完整 URL，不要再拼前缀后缀。**
-             *
-             * 后端 get frontURL() 返回的就是 http://host:port/v1 ——
-             * 协议、主机、端口、/v1 全都带上了。
-             *
-             * 1.9.32 我误以为它只是 host:port，写成
-             *   'http://' + front + API_BASE_PATH
-             * 结果拼出：
-             *   http://http://192.168.1.3:47300/v1/v1
-             * 用户截图直接打脸。
-             *
-             * 反向证据其实一直在同一个文件里：L3185 那段代码
-             * .replace(/^https?:\/\//, '').replace(/\/v1$/, '')
-             * ——主动剥掉协议和 /v1，说明它需要的是裸 host。
-             * 我当时没看懂这个反证。
-             */
-            h('code', null, front || '（启动后显示）')),
-          list.slice(0, 6).map((x) => h('div', { key: 'hint-' + x.id, className: 'dnp-plugin-hint-row' },
-            h('span', null, roleLabelOf(x.role) + '：'),
-            h('code', null, 'model=' + x.callAs))),
-          h('div', { className: 'dnp-plugin-hint-row' },
-            h('span', { style: { opacity: .7 } },
-              // 1.9.27：措辞跟随新的用途命名，别再写「翻译/整理/识图」那套旧叫法
-              '记忆插件按用途取用检索模型；工具对话 / 文本翻译 / 多模态识别 / 文本整理 / 向量检索 / 语音转写 各挂一个即可，全部共用上面那个端点。')))
-        : null)
-      })
+      function confirmBootAction() {
+        if (!bootDlg) return
+        if (bootDlg.step === 'disable') {
+          post('boot/disable', {}, '关闭开机自启动', () => { setBootDlg(null); refreshBootStatus() })
+        } else if (bootDlg.step === 'arm') {
+          post('boot/arm', {}, '准备开启自启动', (d) => setBootDlg({ step: 'confirm', token: d && d.token }))
+        } else {
+          post('boot/enable', { token: bootDlg.token }, '开启开机自启动', () => { setBootDlg(null); refreshBootStatus() })
+        }
       }
 
-      function renderModels(modelPane = 'configured') {
-        const models = modelsOf(s)
-        const groups = groupModels(models)
-        /**
-         * 1.9.123：模型库跟着当前推理框架切换显示。
-         * 以前所有适用分组一起铺开，切到 Strata 后仍看到 llama.cpp 的 GGUF 模型库；
-         * 现在只显示当前框架对应的分组（无当前框架时保留旧的"全部适用分组"）。
-         */
-        const currentId = String(draft.selected || inference.selected || c.backendPref || slotsMeta.currentBackend || '')
-        const currentFamily = frameworkFamilyOf(currentId)
-        // 1.9.0：无 NPU 时 flm / amd-hybrid 两个分组整块不渲染；GGUF 分组照常。
-        // 计数也跟着只算"显示出来的"，否则用户会看到「2 个模型」却只列出 1 个。
-        const groupDefs = [
-          { key: 'flm', countLabel: 'FLM', title: 'FLM · NPU 模型', hint: 'FastFlowLM 自带的 NPU 模型，通过 FLM 管理。', empty: '还没有 FLM 模型：装好 FastFlowLM 后它会自带模型。' },
-          { key: 'llamacpp', countLabel: 'GGUF', title: 'GGUF · llama.cpp 模型', hint: '放在 Mods/GGUF 目录的 .gguf 文件，四档 llama.cpp 后端共用。', empty: '还没有 GGUF 模型：用下方「下载 GGUF 模型」或把 .gguf 放进 Mods/GGUF 目录。' },
-          { key: 'strata', countLabel: 'Strata', title: 'Strata 模型', hint: '放在 Mods/Strata/models/<模型族>（含 .strata 文件）；由插件扫描并加入调用表。', empty: '还没有 Strata 模型：用 Strata 下载模型，或把模型目录放到 Mods/Strata/models。' },
-          { key: 'amd-hybrid', countLabel: 'OGA', title: 'ONNX · AMD OGA 模型包', hint: '同一个 hybrid ONNX 包由 NPU + iGPU 协同，路径在「设置 → AMD OGA」。', empty: '还没有 ONNX 模型包：在「设置 → AMD OGA」填写 hybrid 模型目录。' },
-        ].filter((def) => frameApplicable(def.key) && (!currentFamily || currentFamily === def.key))
-        const shownCount = groupDefs.reduce((n, def) => n + groups[def.key].length, 0)
-        const countText = [
-          shownCount + ' 个模型',
-          ...groupDefs.map((def) => def.countLabel + ' ' + groups[def.key].length),
-        ].join(' · ')
-        const showHub = !currentFamily || currentFamily === 'llamacpp'
-        const emptyDesc = currentFamily === 'strata'
-          ? '把 Strata 模型放到 Mods/Strata/models 目录，或用 Strata 下载模型。'
-          : currentFamily === 'flm'
-            ? '把 FLM 模型放到 Mods/FLM 目录，或让 FastFlowLM 自带模型。'
-            : currentFamily === 'amd-hybrid'
-              ? '在「设置 → AMD OGA」填写 hybrid ONNX 模型包目录。'
-              : '把 .gguf 放进 Mods/GGUF 目录，或用下方「下载 GGUF 模型」；FLM 模型随 FastFlowLM 安装。'
-        return h('div', { className: 'nui-cols', 'data-layout': 'models', 'data-models-pane': modelPane },
-          /**
-           * 1.9.17：多模型同时推理（放在模型页最上面，因为这是"模型怎么被用"的总入口）。
-           *
-           * 用户要的场景：记忆插件读一个检索模型做向量检索/整理；也可能同时挂
-           * 翻译 + 文本整理 + 识图 + 语音。**所有模型共用同一个 OpenAI 兼容端点**，
-           * 客户端按 `model` 字段分流——这里就是把"分流表"可视化并允许增删。
-           *
-           * 关键设计：不新造 API。每个槽位给一个 `callAs` 名字，插件调用时
-           * `POST /v1/chat/completions {"model": "<callAs>", ...}` 就会路由到对应模型。
-           */
-          h('div', { className: 'nui-sect' }, renderCallTable()),
-          h('div', { className: 'nui-sect' },
-            h(Card, {
-              title: '模型库',
-              side: h('span', { className: 'nui-caption', 'data-testid': 'dnp-model-count' }, countText),
-              testid: 'dnp-models-card',
-              children: h(React.Fragment, null,
-                npuHidden && currentFamily !== 'strata'
-                  ? h('p', { className: 'nui-row-note', 'data-testid': 'dnp-models-npu-hidden' },
-                    '未检测到 NPU：已隐藏 FLM 与 AMD OGA 两个模型分组。')
-                  : null,
-                /**
-                 * 1.9.79：整理模型目录（用户要求「模型目录也整理一下」）。
-                 *
-                 * 目录约定本来就是「一个文件夹 = 一个模型」，会变脏的只有两类：
-                 * 孤儿投影目录（主模型删了只剩几百 MB 的 mmproj，列表里根本不显示）
-                 * 和空目录。这里给一个显式入口，先二次确认，再交给后端移到 trash。
-                 */
-                h('div', { className: 'dnp-actions', 'data-testid': 'dnp-mods-tidy-row' },
-                  confirming === 'tidyMods'
-                    ? h('span', { className: 'dnp-confirm' }, '确认整理？孤儿投影目录与空目录会移到 trash（可恢复，不删数据）。',
-                      h(Btn, {
-                        label: '确认整理', kind: 'danger', small: true, 'data-testid': 'dnp-mods-tidy-confirm',
-                        disabled: busy || conflict,
-                        onClick: () => { setConfirming(''); post('mods/tidy', {}, '整理模型目录', () => { refresh(); refreshMultiSlots() }) },
-                      }),
-                      h(Btn, { label: '取消', kind: 'ghost', small: true, disabled: busy, onClick: () => setConfirming('') }))
-                    : h(Btn, {
-                      label: '整理模型目录', kind: 'ghost', small: true, 'data-testid': 'dnp-mods-tidy',
-                      disabled: busy || conflict,
-                      title: '把「只有 mmproj 没有主模型」的目录和空目录移到 trash（不删除数据，可恢复）',
-                      onClick: () => setConfirming('tidyMods'),
-                    })),
-                groupDefs.map((def) => h('div', { key: def.key, className: 'dnp-sect-gap', 'data-testid': 'dnp-model-group-' + def.key },
-                  h('div', { className: 'nui-sect-head' },
-                    h('div', { className: 'nui-sect-title' }, def.title, h(Tag, { tone: 'neutral' }, groups[def.key].length + ' 个')),
-                    h('div', { className: 'nui-sect-side' }, def.hint)),
-                  groups[def.key].length
-                    ? h('div', { className: 'nui-rows' }, groups[def.key].map((m, i) => {
-                      const value = modelKey(m)
-                      const rowId = def.key + '-' + i
-                      /** 1.9.97：用任意槽位数据构造参数弹窗（自动加入后也复用） */
-                      const buildArgsEdit = (sl) => ({
-                        id: sl.id,
-                        name: modelName(m),
-                        preset: { ...((sl.preset && typeof sl.preset === 'object') ? sl.preset : {}) },
-                        savedPreset: { ...((sl.preset && typeof sl.preset === 'object') ? sl.preset : {}) },
-                        value: (Array.isArray(sl.extraArgs) ? sl.extraArgs : []).join(' '),
-                        saved: Array.isArray(sl.extraArgs) ? sl.extraArgs : [],
-                        mode: 'basic',
-                        /** 1.9.125：参数弹窗按框架族展示可用参数（Strata 走 Strata 参数表） */
-                        family: isStrataFramework(m.backend) ? 'strata' : 'llamacpp',
-                        limits: (m && m.limits) || null,
-                        cpu: (((s.backends || {}).hardware || {}).cpu) || null,
-                        current: currentParamsOf(sl),
-                      })
-                      /**
-                       * 1.9.99：槽位列表按模型族共享（用户要求）。
-                       * llamacpp 各框架（cuda/vulkan/rocm）共用一份 GGUF 槽位列表，所以新槽位存族名
-                       * `llamacpp`，不绑具体框架；运行时由 project() 换成当前框架。
-                       * FLM / OGA / Strata 各自独立列表，保持原样。
-                       */
-                      const isStrataModel = isStrataFramework(m.backend)
-                      const isGgufModel = String(m.backend || '').startsWith('llamacpp')
-                      const familyOfBackend = (x) => {
-                        const v = String(x || '')
-                        if (isStrataFramework(v)) return 'strata'
-                        if (v.startsWith('llamacpp')) return 'gguf'
-                        if (v === 'flm') return 'flm'
-                        if (v === 'oga' || v === 'amd-hybrid') return 'onnx'
-                        return v
-                      }
-                      const strataTarget = isStrataFramework(draft.selected)
-                        ? String(draft.selected)
-                        : (STRATA_VARIANTS.find((id) => frameApplicable(id)) || 'strata-cuda')
-                      const targetBackend = isStrataModel ? strataTarget : (isGgufModel ? 'llamacpp' : String(m.backend || ''))
-                      const sameModel = (sl) => modelKey({ backend: m.backend, path: m.path, file: m.file }) === modelKey({ backend: sl.backend, path: sl.model, file: sl.model })
-                        || modelLeaf(sl.model).toLowerCase() === modelLeaf(m.path || m.file).toLowerCase()
-                        || (isStrataModel && String(sl.model || '').toLowerCase() === String(m.path || m.file || '').toLowerCase())
-                      const sameFamilySlot = (sl) => familyOfBackend(sl.backend) === familyOfBackend(targetBackend)
-                      const slotOf = (c.slots || []).find((sl) => sl && sameFamilySlot(sl) && sameModel(sl))
-                      const hasSlot = !!slotOf
-                      /** 1.9.97：没进调用表的模型，点「启动参数」时自动加入 chat 槽位（共享列表里只加一份） */
-                      const addToTable = () => post('slot/add', { backend: targetBackend, model: m.path || value, role: 'chat' }, '加入模型调用表', (data) => {
-                        const sl = data && data.slot
-                        if (sl) setArgsEdit(buildArgsEdit(sl))
-                      })
-                      return h(Row, {
-                        key: value + i,
-                        testid: 'dnp-model-row-' + rowId,
-                        title: h(React.Fragment, null, modelName(m), h(Tag, { tone: m.installed === false ? 'warn' : 'neutral' }, isStrataModel ? 'Strata' : backendTitle(m.backend)),
-                          m.installed === false ? h(Tag, { tone: 'warn' }, '未安装') : null),
-                        desc: h(React.Fragment, null, modelMeta(m), h('span', { 'aria-hidden': 'true' }, ' · '), h('span', null, modelSource(m))),
-                        note: m.path || m.file || '',
-                        ctl: confirming === 'args-add:' + rowId
-                          ? h('span', { className: 'dnp-confirm' }, isStrataModel
-                            ? '会把当前 Strata 框架的 chat 槽位换成它，然后打开启动参数。'
-                            : '会把当前框架的 chat 槽位换成它（旧的 llama.cpp 槽位一并清掉），然后打开参数。',
-                            h(Btn, {
-                              label: '确认并打开', kind: 'primary', small: true, 'data-testid': 'dnp-args-add-confirm-' + rowId,
-                              disabled: busy || conflict,
-                              onClick: () => { setConfirming(''); addToTable() },
-                            }),
-                            h(Btn, { label: '取消', kind: 'ghost', small: true, disabled: busy, onClick: () => setConfirming('') }))
-                          : confirming === 'delete:' + rowId
-                          ? h('span', { className: 'dnp-confirm' }, '确认删除？',
-                            h(Btn, {
-                              label: '确认删除', kind: 'danger', small: true, 'data-testid': 'dnp-delete-confirm-' + rowId,
-                              disabled: busy || conflict,
-                              onClick: () => {
-                                setConfirming('')
-                                const body = { backend: m.backend, name: value }
-                                if (isStrataModel) body.path = m.path || value
-                                post('model/delete', body, '删除模型', () => { if (isStrataModel) { refresh(); refreshMultiSlots() } })
-                              },
-                            }),
-                            h(Btn, { label: '取消', kind: 'ghost', small: true, disabled: busy, onClick: () => setConfirming('') }))
-                          : h(React.Fragment, null,
-                            /**
-                             * 1.9.49：把「用于启动」换成「启动参数」（用户要求）。
-                             *
-                             * 用户原话：「这个按钮没用了，改成修改模型启动参数吧，
-                             * 现在正好没地方自定义模型的启动参数」。
-                             *
-                             * 为什么删得掉「用于启动」：模型选择已经能通过
-                             * 「模型调用表」完成（1.9.22 就把模型选择收敛到那张表了），
-                             * 这个按钮只是老入口的残留，点它只是改写草稿 + 跳到启动页。
-                             *
-                             * 新按钮要解决的是一个**真空白**：全局「启动参数文件」
-                             * 只能按框架配（flm / llamacpp），所有模型共享一套；
-                             * 而按模型调参（embedding 开 --ubatch-size、视觉压 -ngl…）
-                             * 在面板里没有任何入口。
-                             *
-                             * 只在**已配置为槽位**的模型上可用：参数挂在槽位上，
-                             * 没进调用表的模型没有槽位可挂。此时按钮置灰并说明，
-                             * 而不是让它点了没反应。
-                             */
-                            (() => {
-                              // 1.9.99：按模型族匹配（llamacpp-cuda/vulkan/rocm 是同一份共享列表）
-                              const saved = slotOf && Array.isArray(slotOf.extraArgs) ? slotOf.extraArgs : []
-                              const savedPreset = (slotOf && slotOf.preset && typeof slotOf.preset === 'object') ? slotOf.preset : {}
-                              const nParam = Object.keys(savedPreset).length
-                              return h(Btn, {
-                                label: '启动参数', kind: 'secondary', small: true,
-                                'data-testid': 'dnp-model-args-' + rowId,
-                                disabled: busy || conflict || m.installed === false,
-                                title: !hasSlot
-                                  ? '还没加入调用表：点击会先加进 chat 槽位（弹确认），再打开参数'
-                                  : (nParam || saved.length)
-                                    ? '已设置 ' + nParam + ' 项参数' + (saved.length ? ' + ' + saved.length + ' 项命令行' : '')
-                                    : '为该模型单独配置参数（只影响这一个模型）',
-                                onClick: () => {
-                                  if (hasSlot) { setArgsEdit(buildArgsEdit(slotOf)); return }
-                                  // 1.9.98：没槽位（或有泛化旧槽位）→ 先确认，再替换到当前框架的 chat 槽位
-                                  setConfirming('args-add:' + rowId)
-                                },
-                              })
-                            })(),
-                            m.backend !== 'amd-hybrid'
-                              ? h(Btn, {
-                                label: '删除', kind: 'ghost', small: true, 'data-testid': 'dnp-delete-model-' + rowId,
-                                disabled: busy || conflict || m.installed === false,
-                                onClick: () => setConfirming('delete:' + rowId),
-                              })
-                              : null),
-                      })
-                    }))
-                    : h('div', { className: 'nui-empty', 'data-testid': 'dnp-model-group-empty-' + def.key }, def.empty))),
-                shownCount ? null : h('div', { className: 'nui-empty is-box', 'data-testid': 'dnp-models-empty' },
-                  h('b', null, '还没有任何本地模型'),
-                  emptyDesc)),
-            })),
-          showHub ? h('div', { className: 'nui-sect' },
-            h(Card, {
-              title: '下载 GGUF 模型',
-              side: h('span', { className: 'nui-caption' }, hub.loading === 'search' ? '搜索中…' : 'hf-mirror.com 镜像 · 弹窗选择'),
-              testid: 'dnp-download-card',
-              children: h(React.Fragment, null,
-                h('p', { className: 'nui-row-desc' }, '输入关键词按回车，在弹窗里选仓库与量化文件 → 下载；完成后模型清单会自动刷新，可直接加入槽位启动。FLM/OGA 模型不在这里下载。'),
-                h(Field, {
-                  id: 'dnp-hub-q', label: '搜索模型（回车后弹窗选择）', wide: true,
-                  value: hub.q, disabled: !!conflict || !state, testid: 'dnp-hub-q',
-                  placeholder: '例如 qwen2.5 7b gguf、deepseek r1 q4，回车打开选择弹窗',
-                  onChange: (v) => setHub((h) => ({ ...h, q: v, error: '' })),
-                  // 1.9.89：用户要求去掉搜索按钮 —— 输入后回车即搜索
-                  onKeyDown: (e) => {
-                    if (e && e.key === 'Enter' && !hub.loading) hubSearch()
-                  },
-                }),
-                hub.error && !hub.open ? h('div', { className: 'nui-caption', 'data-testid': 'dnp-hub-error' }, hub.error) : null,
-                (() => {
-                  /**
-                   * 1.9.87：**下载进度条**（用户要求）。
-                   *
-                   * 原来的进度只是一行文字，而且面板重新打开就丢了——因为下载中的
-                   * pending 状态是组件内的临时状态。现在数据来自服务端 `state.download`
-                   * （带 repo / files / index / got / total），刷新或重进面板都还能看到。
-                   */
-                  if (!dl || !dl.state) return null
-                  const total = Number(dl.total) || 0
-                  const got = Number(dl.got) || 0
-                  const pct = total > 0 ? Math.min(100, Math.round((got / total) * 100)) : (dl.state === 'done' ? 100 : 0)
-                  const files = Array.isArray(dl.files) ? dl.files : []
-                  const idx = files.length > 1 && Number.isFinite(Number(dl.index)) ? Number(dl.index) + 1 : 0
-                  // 第七轮 R7-UI-03：取消/暂停作用于后端当前下载，不依赖 repo（直链下载没有 repo）。
-                  const canControl = dl.state === 'running' || dl.state === 'paused'
-                  const head = dl.state === 'running' ? '正在下载'
-                    : dl.state === 'paused' ? '已暂停'
-                      : dl.state === 'cancelled' ? '已取消'
-                        : dl.state === 'done' ? '下载完成' : '下载失败'
-                  const detail = [
-                    dl.repo ? String(dl.repo) : '',
-                    dl.file ? String(dl.file).split(/[\\/]/).pop() : '',
-                    idx ? `第 ${idx}/${files.length} 片` : '',
-                    dl.state === 'running' ? `${hubSizeText(got)} / ${total ? hubSizeText(total) : '?'}` : '',
-                    dl.state === 'paused' ? `已下载 ${hubSizeText(got)}` : '',
-                    dl.state === 'running' && hubSpeedText(dl.speed) ? hubSpeedText(dl.speed) : '',
-                    dl.state === 'running' && Number(dl.threads) > 1 ? dl.threads + ' 线程' : '',
-                    dl.state === 'running' && pct ? pct + '%' : '',
-                    dl.state === 'cancelled' ? '已清除未完成文件' : '',
-                    dl.state === 'done' ? '已加入模型清单（可在「模型调用表」里启用）' : '',
-                    dl.state === 'error' ? String(dl.error || '') : '',
-                  ].filter(Boolean).join(' · ')
-                  const showPause = canControl && dl.state === 'running'
-                  const showResume = canControl && dl.state === 'paused'
-                  const showCancel = canControl && (dl.state === 'running' || dl.state === 'paused')
-                  return h('div', { 'data-testid': 'dnp-hub-progress', style: { marginTop: '10px' } },
-                    h('div', { className: 'nui-caption' }, head + (detail ? ' · ' + detail : '')),
-                    h('div', {
-                      style: {
-                        height: '6px', borderRadius: '3px', marginTop: '4px',
-                        background: 'var(--dsw-alias-bg-layer-3, rgba(128,128,128,.25))',
-                      },
-                    }, h('div', {
-                      style: {
-                        height: '100%', borderRadius: '3px',
-                        width: (dl.state === 'done' ? 100 : pct) + '%',
-                        background: dl.state === 'error' || dl.state === 'cancelled' ? 'var(--dsw-alias-state-error-primary, #d9534f)' : 'var(--dsw-alias-state-business-primary, #4a9eff)',
-                      },
-                    })),
-                    (showPause || showResume || showCancel) ? h('div', { className: 'dnp-actions', style: { marginTop: '6px' } },
-                      showPause ? h(Btn, {
-                        label: '暂停', kind: 'ghost', small: true, 'data-testid': 'dnp-hub-pause',
-                        onClick: () => hubDlAction(true),
-                      }) : null,
-                      showResume ? h(Btn, {
-                        label: '继续', kind: 'secondary', small: true, 'data-testid': 'dnp-hub-resume',
-                        onClick: hubResume,
-                      }) : null,
-                      showCancel ? h(Btn, {
-                        label: '取消下载', kind: 'danger', small: true, 'data-testid': 'dnp-hub-cancel',
-                        onClick: () => hubDlAction(false),
-                      }) : null) : null)                })(),
-                h('details', { className: 'nui-details' },
-                  h('summary', null, '高级：直接填下载地址（HTTPS，可校验 SHA-256）'),
-                  h(Field, {
-                    id: 'dnp-download-url', label: '模型下载地址', wide: true, mono: true,
-                    value: download.url, disabled: disabled, testid: 'dnp-download-url',
-                    placeholder: 'https://example.com/model-Q4_K_M.gguf',
-                    onChange: (v) => setDownload((d) => ({ ...d, url: v })),
-                  }),
-                  h(Field, {
-                    id: 'dnp-download-file', label: '保存文件名（可选）', wide: true, mono: true,
-                    value: download.file, disabled: disabled, testid: 'dnp-download-file',
-                    placeholder: 'Qwen2.5-1.5B-Instruct-Q4_K_M.gguf',
-                    onChange: (v) => setDownload((d) => ({ ...d, file: v })),
-                  }),
-                  h(Field, {
-                    id: 'dnp-download-sha', label: 'SHA-256（建议填写）', wide: true, mono: true,
-                    value: download.sha256, disabled: disabled, testid: 'dnp-download-sha',
-                    placeholder: '64 位十六进制',
-                    onChange: (v) => setDownload((d) => ({ ...d, sha256: v })),
-                  }),
-                  h('div', { className: 'dnp-actions' },
-                    h(Btn, {
-                      label: pending === '下载模型' ? '下载中…' : '下载模型', kind: 'primary', icon: 'download', 'data-testid': 'dnp-download-btn',
-                      disabled: !!disabled || !download.url.trim(),
-                      onClick: () => {
-                        const url = download.url.trim()
-                        if (!/^https:\/\//i.test(url)) { setError('请填写 HTTPS 模型下载地址。'); return }
-                        const sha = download.sha256.trim()
-                        if (sha && !/^[a-f0-9]{64}$/i.test(sha)) { setError('SHA-256 应为 64 位十六进制字符。'); return }
-                        const body = { url }
-                        if (download.file.trim()) body.file = download.file.trim()
-                        if (sha) body.sha256 = sha
-                        post('model/download', body, '下载模型', null, { pollDuring: true })
-                      },
-                    })))),
-            })) : null,
-          h('div', { className: 'nui-sect' },
-            h(Card, {
-              title: '推理运行时',
-              // 1.9.0：安装改成"直接装官方 Release 最新版"。这句必须写在卡头上，
-              // 否则用户不知道点「安装最新版」会联网，也不会理解离线时为什么装了个旧版本。
-              side: h('span', { className: 'nui-caption' }, '安装会直接取官方 Release 的最新版；离线时回退到插件内置版本'),
-              testid: 'dnp-runtimes-card',
-              children: h('div', { className: 'nui-rows' }, runtimeFamilyRows()),
-            })),
-      )
-      }
-
-      function renderSettings(settingsPane = 'connect') {
-        if (!settings) return h(Card, { title: '设置', children: h('p', { className: 'nui-row-desc' }, '正在读取配置…') }, null)
-        const updates = updatesOf(s)
-        const args = startupArgsOf(s)
-        /** Strata 的更新入口现在与 llama.cpp 同处「运行时更新」卡片；进度仍取自 state.strataUpdate。 */
-        const strataView = (() => {
-          const info = (backends && backends.strata) || {}
-          const installed = info.available === true
-          const st = (s.strataUpdate && typeof s.strataUpdate === 'object') ? s.strataUpdate : null
-          const running = !!st && st.state === 'running'
-          const failed = !!st && st.state === 'error'
-          const done = !!st && st.state === 'done' && (() => {
-            const at = Number(st.finishedAt) || 0
-            return !at || Date.now() - at < 10 * 60 * 1000
-          })()
-          const disp = strataUpdateDisplay(st)
-          const percent = disp.percent
-          const stage = disp.stage
-          // 更新可用性来自后端对 GitHub Release 最新版的检查；未检查/未知一律不算有更新。
-          const strataUpdate = (updates && updates.strata && typeof updates.strata === 'object') ? updates.strata : null
-          const updateChecked = !!(strataUpdate && strataUpdate.checked === true)
-          const updateAvailable = !!(strataUpdate && strataUpdate.available === true)
-          const latest = (strataUpdate && strataUpdate.latest) ? String(strataUpdate.latest) : ''
-          const updateError = (strataUpdate && strataUpdate.error) ? String(strataUpdate.error) : ''
-          return { info, installed, st, running, failed, done, percent, stage, updateChecked, updateAvailable, latest, updateError }
-        })()
-        return h('div', { className: 'nui-cols', 'data-layout': 'settings', 'data-settings-pane': settingsPane },
-          h('div', { className: 'nui-sect' },
-            h(Card, {
-              title: '服务与接入',
-              side: settingsDirty ? h(Tag, { tone: 'warn' }, '有未保存修改') : h('span', { className: 'nui-caption' }, '保存后立即生效，无需重启'),
-              testid: 'dnp-settings-service',
-              children: h(React.Fragment, null,
-                h('div', { className: 'nui-rows' },
-                  h(Field, {
-                    id: 'dnp-port', label: '服务端口', value: settings.frontPort, inputMode: 'numeric',
-                    disabled: disabled, hint: '0 表示自动分配；固定端口范围 1–65535。', testid: 'dnp-port-input',
-                    onChange: (v) => editSetting('frontPort', v.replace(/[^\d]/g, '')),
-                  }),
-                  h(SwitchRow, {
-                    id: 'dnp-lan-access', label: '允许局域网访问', desc: exposureText(s),
-                    checked: settings.lanAccess, disabled: disabled, testid: 'dnp-lanAccess',
-                    onChange: (v) => editSetting('lanAccess', v),
-                  }),
-                  h(SwitchRow, {
-                    id: 'dnp-lan-noauth', label: '局域网免 Token（仅推理）',
-                    desc: '仅对同网段的模型推理请求免 Token（/v1/*，如 GET /v1/models、POST /v1/chat/completions；在浏览器里直接打开 /v1 只做探活）。配置、引擎、下载等控制面仍要求 Token 或本机来源。',
-                    checked: settings.lanNoAuth, disabled: disabled || !settings.lanAccess, testid: 'dnp-lanNoAuth',
-                    onChange: (v) => editSetting('lanNoAuth', v),
-                  }),
-                  h(Field, {
-                    id: 'dnp-token', label: sec.hasToken ? '更换 API Token（已设置：' + (sec.tokenHint || '••••') + '）' : 'API Token',
-                    type: 'password', value: settings.apiToken, disabled: disabled || settings.clearToken,
-                    wide: true, testid: 'dnp-token-input',
-                    autoComplete: 'new-password',
-                    placeholder: sec.hasToken ? '••••••••（留空保持现有）' : '未设置（建议 ≥32 字节随机串）',
-                    hint: '留空保留现有 Token；不会把遮罩值写回配置；≥16 字符。',
-                    onChange: (v) => editSetting('apiToken', v),
-                  }),
-                  h(SwitchRow, {
-                    id: 'dnp-clear-token', label: '明确清除已有 Token',
-                    desc: '打开后保存会清空 apiToken（局域网免 Token 时也会影响控制面鉴权）。',
-                    checked: settings.clearToken, disabled: disabled, testid: 'dnp-clearToken',
-                    onChange: (v) => editSetting('clearToken', v),
-                  })),
-                h('div', { className: 'dnp-sect-gap' }, renderAddressRow('dnp-settings-api-url')),
-                sec.tokenWeak ? h(Note, { tone: 'warn', title: 'Token 偏短', children: '现有 Token 小于 16 字符，建议换成 ≥32 字节随机串。' }) : null,
-                sec.exposure.lanOpen && sec.exposure.lanNoAuth
-                  ? h(Note, {
-                    tone: 'warn', title: '局域网免 Token 已开启：同网段设备可直接调用模型',
-                    testid: 'dnp-lan-risk',
-                    children: '控制面（配置 / 引擎 / 下载）仍要求 Token 或本机来源。如果这台机器在不可信网络里，请关闭「局域网推理免 Token」或改回 127.0.0.1。',
-                  })
-                  : null,
-                h('div', { className: 'dnp-actions' },
-                  h(Btn, {
-                    label: pending === '保存设置' ? '保存中…' : '保存设置', kind: 'primary', 'data-testid': 'dnp-settings-save',
-                    disabled: disabled, loading: pending === '保存设置', onClick: saveSettings,
-                  }),
-                  h(Btn, { label: '还原为已保存值', kind: 'ghost', small: true, disabled: busy, onClick: () => { setSettings(settingsFrom(c)); gate.current.settingsDirty = false; setSettingsDirty(false) } }))),
-            })),
-          h('div', { className: 'nui-sect' },
-            h(Card, {
-              title: '运行环境',
-              side: h('span', { className: 'nui-caption' }, sec.configFile || '配置文件路径未返回'),
-              testid: 'dnp-settings-env',
-              children: h(React.Fragment, null,
-                h('div', { className: 'nui-rows' },
-                  h(Field, { id: 'dnp-display-name', label: '显示名称', value: settings.displayName, disabled, wide: true, onChange: (v) => editSetting('displayName', v) }),
-                  h(Field, { id: 'dnp-data-root', label: '数据目录', value: settings.dataRoot, mono: true, wide: true, disabled, hint: '模型在 Mods/（按格式分 GGUF、FLM、ONNX、Strata），运行时在 runtimes/；必须是用本机绝对路径。', onChange: (v) => editSetting('dataRoot', v) }),
-                  /**
-                   * 1.9.79：**框架更新下载镜像**。后端从 1.9.6 起就支持 updateMirror（默认 gh-proxy
-                   * 国内镜像，失败依次回退 hk.gh-proxy → GitHub 对象存储直链 → github.com 原址），
-                   * 但面板一直没有这个输入框 —— 下载失败时的错误文案却写着「可在面板「下载镜像」里填一个
-                   * https 前缀」，用户照着找根本找不到。这里补上入口。
-                   */
-                  h(Field, {
-                    id: 'dnp-update-mirror', label: '运行时更新镜像（可留空）', value: settings.updateMirror, mono: true, wide: true, disabled,
-                    hint: '留空 = 默认国内镜像 https://gh-proxy.com/（失败自动回退 https://hk.gh-proxy.com/）；填 off = 直连 GitHub；也可填其它 https:// 镜像前缀。用于 llama.cpp / FLM / Strata 的更新检查、安装与更新下载，不影响模型下载。',
-                    onChange: (v) => editSetting('updateMirror', v),
-                  }),
-                  RUNTIME_IDS.filter((id) => frameApplicable(id)).map((id) => {
-                    /**
-                     * 1.9.79：Strata 的路径**自动探测**（来自 state.backends.strata.python），不再手填。
-                     * 它的装/更新都在「推理运行时」卡片里；这里只读展示，避免用户填了也不生效。
-                     */
-                    const strataProbe = id === 'strata' ? (((s.backends || {}).strata) || {}) : null
-                    return h(Field, {
-                      key: id, id: 'dnp-runtime-path-' + id, label: (id === 'strata' ? 'Strata Terminal' : ((modeOf(id) || {}).label || id)) + ' 可执行文件',
-                      value: id === 'strata'
-                        ? String(strataProbe.python || (strataProbe.available ? '' : '（未探测到：先在「推理运行时」里安装）'))
-                        : settings.runtimePaths[id],
-                      // 第三轮 UI-06：Strata 路径由后端自动探测（settingsPatch 也不提交 strata 键），
-                      // 必须始终只读；旧代码 `disabled,` 简写取的是外层 busy/conflict 的 disabled 变量，
-                      // 空闲时输入框可编辑、保存却被静默丢弃并回弹。
-                      mono: true, wide: true, disabled: id === 'strata' ? true : disabled,
-                      hint: id === 'flm'
-                        ? '指定 flm.exe；留空由插件自动探测。'
-                        : (id === 'strata'
-                          ? (strataProbe.available
-                            ? '自动探测结果（Strata ' + (strataProbe.version || '') + '）；装/更新用「推理运行时」卡片，这里只读。'
-                            : '未探测到 Strata：用「推理运行时」卡片里的「安装最新版」。')
-                          : '指定该后端的 llama-server.exe；不要混用不同运行时。'),
-                      onChange: id === 'strata' ? undefined : (v) => editSetting(id, v, 'runtimePaths'),
-                    })
-                  }),
-                  /**
-                   * 1.9.79：Strata 的「安装路径 / 启动超时 / 数据目录」三个手填项**已删除**（用户要求）。
-                   *
-                   * 现在它和 llama.cpp 一样由插件管理：装到 `<dataRoot>/runtimes/Strata`、
-                   * 数据用 `<dataRoot>/Mods/Strata`、路径自动探测。留着手填框只会让用户以为
-                   * 「填了才生效」，而实际代码根本不读它们。配置键仍保留（兼容旧配置，不影响运行）。
-                   */
-                  // 1.9.15：没有 NPU 时「迁移 FLM 模型目录」也没意义，一起隐藏
-                  frameVisible('flm')
-                    ? (confirming === 'migrateFlm'
-                      ? h('span', { className: 'dnp-confirm' }, '确认迁移 FLM 模型目录？会移动现有模型文件。',
-                        h(Btn, { label: '确认迁移', kind: 'danger', small: true, 'data-testid': 'dnp-flm-migrate-confirm', disabled: busy || conflict, onClick: () => { setConfirming(''); post('flm/migrate', {}, '迁移 FLM 模型目录') } }),
-                        h(Btn, { label: '取消', kind: 'ghost', small: true, disabled: busy, onClick: () => setConfirming('') }))
-                      : h(Btn, { label: '迁移 FLM 模型目录', kind: 'ghost', small: true, 'data-testid': 'dnp-flm-migrate', disabled: busy || conflict, onClick: () => setConfirming('migrateFlm') }))
-                    : null,
-                  h(Btn, { label: '保存设置', kind: 'secondary', small: true, disabled: disabled, onClick: saveSettings })),
-                sec.configDrift.length
-                  ? h(Note, { tone: 'warn', title: '配置与 profile 默认值不一致', children: '字段：' + sec.configDrift.join('、') + '（自动修正告警见自检）' })
-                  : null),
-            })),
-          npuHidden ? null : h('div', { className: 'nui-sect' },
-            h(Card, {
-              title: 'AMD OGA · NPU 预填充 + iGPU 解码',
-              side: h(Tag, { tone: oga.ready === true ? 'ok' : 'warn' }, oga.ready === true ? '环境就绪' : '尚未就绪'),
-              testid: 'dnp-settings-oga',
-              children: h(React.Fragment, null,
-                h('p', { className: 'nui-row-desc' }, '需要匹配硬件与 SDK 的正式 OGA 环境；「一键部署」只自动化 Python 3.12 / venv / AMD OGA wheel / 回填配置，AMD Ryzen AI SDK 与 hybrid 模型包仍需人工准备，也不会把两个独立模型伪装成混合推理。'),
-                h('div', { className: 'nui-rows' },
-                  h(Field, { id: 'dnp-oga-python', label: 'OGA Python 可执行文件', value: settings.oga.pythonExe, mono: true, wide: true, disabled, hint: '已安装 AMD OGA 依赖的 Python 环境。', onChange: (v) => editSetting('pythonExe', v, 'oga') }),
-                  h(Field, { id: 'dnp-oga-sdk', label: 'AMD SDK 根目录', value: settings.oga.sdkRoot, mono: true, wide: true, disabled, onChange: (v) => editSetting('sdkRoot', v, 'oga') }),
-                  h(Field, { id: 'dnp-oga-model', label: 'hybrid ONNX 模型包目录', value: settings.oga.modelDir, mono: true, wide: true, disabled, hint: '同一个模型包必须同时支持 NPU 预填充与 iGPU 解码。', onChange: (v) => editSetting('modelDir', v, 'oga') })),
-                oga.reason ? h('p', { className: 'nui-row-note' }, '探测结果：' + oga.reason) : null,
-                oga.versionNote ? h('p', { className: 'nui-row-note' }, oga.versionNote) : null,
-                h('p', { className: 'nui-row-note', 'data-testid': 'dnp-settings-oga-setup-state' },
-                  '一键部署：' + setupStatusText(setup.status) + (setupSteps.length ? '（' + setupDone + '/' + setupSteps.length + ' 步）' : '') +
-                  (setup.status === 'idle' ? '。去「启动」页选择「AMD 混合 · ONNX Runtime GenAI」，在提示卡里点「一键部署 OGA 环境」。' : '。')),
-                h('div', { className: 'dnp-actions' },
-                  h(Btn, { label: '保存设置', kind: 'secondary', small: true, disabled: disabled, onClick: saveSettings }),
-                  h(Btn, { label: '去启动页一键部署', kind: 'ghost', small: true, disabled: busy, onClick: () => goto('start') }))),
-            })),
-          /**
-           * 1.9.82：懒加载 / 显存策略（用户要求：保留响应速度的前提下压低显存）。
-           *
-           * 四个旋钮各自解决一类问题，互不重叠：
-           *   - 显存余量阈值：GPU 快满时按 LRU 收一个空闲槽位（不等 idleSec）；
-           *   - 自适应空闲：加载越慢的模型回收越保守；
-           *   - 抢占常驻：只有显存告急才动用户的「常驻」；
-           *   - Strata 空闲卸载：引擎级卸权重，服务保活，比整进程回收快。
-           */
-          h('div', { className: 'nui-sect' },
-            h(Card, {
-              title: '懒加载与显存',
-              side: h(Tag, { tone: 'neutral' }, settings.lazyLoad.enabled ? '按需 + 压力回收' : '仅按空闲回收'),
-              testid: 'dnp-settings-lazy',
-              children: h(React.Fragment, null,
-                h('p', { className: 'nui-row-desc' }, '显存优先于空闲计时：GPU 剩余显存低于阈值时按 LRU 回收一个空闲槽位；加载慢的模型回收更保守；Strata 闲置后只卸权重、服务保活。'),
-                h('div', { className: 'nui-rows' },
-                  h(SwitchRow, {
-                    id: 'dnp-lazy-enabled', label: '按需加载', testid: 'dnp-lazy-enabled',
-                    desc: '关掉后完全按每个槽位的「空闲 N 秒」回收，不做显存压力回收。',
-                    checked: settings.lazyLoad.enabled, disabled,
-                    onChange: (v) => editSetting('enabled', v, 'lazyLoad'),
-                  }),
-                  h(Field, {
-                    id: 'dnp-lazy-minfree', label: '显存余量阈值（MB）', type: 'number', testid: 'dnp-lazy-minfree',
-                    value: settings.lazyLoad.minFreeVramMB, disabled,
-                    hint: 'GPU 剩余显存低于它时，回收最久未用的空闲槽位；0 = 关闭压力回收。',
-                    onChange: (v) => editSetting('minFreeVramMB', v, 'lazyLoad'),
-                  }),
-                  h(SwitchRow, {
-                    id: 'dnp-lazy-adaptive', label: '按加载耗时自适应', testid: 'dnp-lazy-adaptive',
-                    desc: '加载越慢的模型，空闲回收越保守（上限 900 秒），避免刚用完就被卸、下次要等很久。',
-                    checked: settings.lazyLoad.adaptiveIdle, disabled,
-                    onChange: (v) => editSetting('adaptiveIdle', v, 'lazyLoad'),
-                  }),
-                  h(SwitchRow, {
-                    id: 'dnp-lazy-moe-auto', label: 'MoE 专家自动分层', testid: 'dnp-lazy-moe-auto',
-                    desc: 'llama.cpp 的 MoE 模型：显存够就全放 GPU；不够就把前 N 层专家留 CPU（--n-cpu-moe）。你手填了 n-cpu-moe / cpu-moe / -ot 时不干预。',
-                    checked: settings.lazyLoad.moeAuto, disabled,
-                    onChange: (v) => editSetting('moeAuto', v, 'lazyLoad'),
-                  }),
-                  h(SwitchRow, {
-                    id: 'dnp-lazy-preempt', label: '显存告急时允许回收常驻模型', testid: 'dnp-lazy-preempt',
-                    desc: '默认不动「常驻」；打开后显存低于阈值一半时，常驻也按 LRU 一起回收。',
-                    checked: settings.lazyLoad.preemptKeepLoaded, disabled,
-                    onChange: (v) => editSetting('preemptKeepLoaded', v, 'lazyLoad'),
-                  }),
-                  h(Field, {
-                    id: 'dnp-lazy-strata-idle', label: 'Strata 空闲卸载（秒）', type: 'number', testid: 'dnp-lazy-strata-idle',
-                    value: settings.lazyLoad.strataIdleUnloadSec, disabled,
-                    hint: '闲置后只卸模型权重、引擎保活，下次请求重新加载；0 = 关闭（仍按其它规则回收整个引擎）。',
-                    onChange: (v) => editSetting('strataIdleUnloadSec', v, 'lazyLoad'),
-                  }),
-                  h(Field, {
-                    id: 'dnp-lazy-strata-vram', label: 'Strata 加载显存门槛（MB）', type: 'number', testid: 'dnp-lazy-strata-vram',
-                    value: settings.lazyLoad.strataMinFreeVramMB, disabled,
-                    hint: '剩余显存不足时不加载（503），避免把别的模型挤爆；0 = 不检查。',
-                    onChange: (v) => editSetting('strataMinFreeVramMB', v, 'lazyLoad'),
-                  })),
-                h('div', { className: 'dnp-actions' },
-                  h(Btn, { label: '保存设置', kind: 'secondary', small: true, disabled: disabled, onClick: saveSettings }))),
-            })),
-          h('div', { className: 'nui-sect' },
-            h(Card, {
-              title: 'GPU 设备绑定 · 多显卡',
-              side: h(Tag, { tone: 'neutral' }, deviceInventory.length ? '已探测 ' + deviceInventory.length + ' 个后端' : '尚未探测'),
-              testid: 'dnp-settings-device',
-              children: h(React.Fragment, null,
-                h('p', { className: 'nui-row-desc' }, '同一张卡在不同后端下的设备号可能不同（Vulkan0 ≠ CUDA0），所以按后端分别指定。留空 = 交给驱动自动挑；绑定一改，已加载的引擎会被回收，下次启动按新设备拉起。'),
-                h('div', { className: 'nui-rows' },
-                  DEVICE_BINDING_BACKENDS.filter((id) => frameVisible(id)).map((id) => {
-                    const inv = deviceInventory.find((x) => x && x.backend === id) || null
-                    /**
-                     * 1.9.79：Strata 的 `--gpu <n>` 要的是**物理卡序号**（不是后端内设备号），
-                     * 所以它的候选取自 health 里的物理 GPU 列表，而不是某个后端的 devices。
-                     *
-                     * 1.9.80：两种来源统一成 `{ raw, value, label }`，文案全部由
-                     * `gpuDisplayLabel()` 生成——之前两条路径各写各的名字，同一张卡在同一张
-                     * 卡片里出现 `AMD RX 9070 XT 16G` 与 `0 AMD Radeon RX 9070 XT 16G` 两种写法。
-                     */
-                    const isStrataBind = id === 'strata'
-                    const physicalGpus = ((health.items || []).find((x) => x && x.id === 'gpu') || {}).gpus || []
-                    const candidates = isStrataBind
-                      ? (() => {
-                        const cards = physicalGpus.filter((g) => g && !g.virtual)
-                        // ECC 只属于支持它的 NVIDIA 卡；AMD 卡再怎么回退也不会带上（见 gpuEccTag）
-                        const names = cards.map((g) => {
-                          const ecc = gpuEccTag(g)
-                          return gpuDisplayLabel(g) + (ecc ? ' · ' + ecc : '')
-                        })
-                        /**
-                         * 1.9.80：序号只进 value，不进文案——用户明确要求下拉里别再出现「0 / 1」。
-                         * 只有**同名同容量的重复卡**（双 4090 这类）才在文案尾部缀「（卡 N）」：
-                         * 否则两个选项长得一模一样，用户根本没法选。本机两种不同型号的卡不受影响。
-                         */
-                        const dup = new Set(names.filter((l, i) => names.indexOf(l) !== i))
-                        return cards.map((g, i) => {
-                          const label = dup.has(names[i]) ? names[i] + '（卡 ' + g.index + '）' : names[i]
-                          return { raw: label, value: String(g.index), label }
-                        })
-                      })()
-                      : (inv && Array.isArray(inv.devices) ? inv.devices : []).map((raw) => {
-                        const parsed = parseDeviceId(raw)
-                        const short = deviceShortName(raw)
-                        // 1.9.5：支持 ECC 的卡缀上 ON/OFF，容量少 1G 时不再莫名其妙。
-                        // 1.9.80：只认真正属于这张卡的 ECC，跨厂商不再回退（见 eccTagOf）。
-                        const ecc = eccTagOf(id, raw, physicalGpus)
-                        return { raw, value: parsed.id, label: ecc ? short + ' · ' + ecc : short }
-                      })
-                    /**
-                     * 1.9.108：枚举到 **≥2 张** 该后端的卡时，补一个「双卡均衡」选项。
-                     *
-                     * 用户场景：Tesla T10 换成带 Vulkan 的驱动后，Vulkan 后端能同时看到
-                     * AMD + NVIDIA 两张卡。那时「绑哪张」不该只有二选一 —— llama.cpp 的
-                     * Vulkan 后端支持多设备 + 按显存比例切层（默认 --split-mode layer），
-                     * 两张卡一起用能把更多专家/层留在显存里。
-                     *
-                     * 只在同一后端枚举到多张卡时出现（CUDA 只看到 NVIDIA、ROCm 只看到 AMD，
-                     * 各自单卡时不会冒出来）。Strata 例外：它用物理卡序号且自己选卡，不参与。
-                     */
-                    if (!isStrataBind && candidates.length >= 2) {
-                      const allValue = candidates.map((c) => c.value).join(',')
-                      candidates.push({
-                        raw: allValue,
-                        value: allValue,
-                        label: '双卡均衡（' + candidates.map((c) => c.label).join(' + ') + '）',
-                      })
-                    }
-                    const has = candidates.length > 0
-                    const current = settings.deviceBinding[id] || ''
-                    // 文案里已经没有序号了，回显只能按 value 比（strata 的 value = 物理卡序号）
-                    // 1.9.108：多设备值（Vulkan0,Vulkan1）逐段比对，任何一段在候选里就算认识
-                    const known = !current
-                      || candidates.some((c) => c.value === current || c.raw === current)
-                      || (current.includes(',') && current.split(',').every((p) => candidates.some((c) => c.value === p.trim())))
-                    const notInstalled = /未安装/.test((inv && inv.error) || '')
-                    // 1.9.1：没装该后端时，说清「装哪个才能绑到哪张卡」。
-                    // 用户问「已装 Vulkan，为什么绑定里没有 Tesla T4」——因为 NVIDIA 卡要靠 CUDA 后端报出来。
-                    // 注意保留「未安装」三个字：既有测试与用户习惯都靠它一眼判断状态。
-                    const vendorHint = (() => {
-                      const want = id === 'llamacpp-cuda' ? 'nvidia' : id === 'llamacpp-rocm' ? 'amd' : ''
-                      if (!want || !notInstalled) return ''
-                      const cards = []
-                      for (const x of (health.items || [])) {
-                        if (!x || x.id !== 'gpu') continue
-                        for (const g of (Array.isArray(x.gpus) ? x.gpus : [])) {
-                          if (g && !g.virtual && g.vendor === want) cards.push(g)
-                        }
-                      }
-                      if (!cards.length) return ''
-                      return '该后端运行时未安装；' + cards.map((g) => g.name).join(' / ') + ' 要装上 ' + backendTitle(id) + ' 后端才能在这里选'
-                    })()
-                    const emptyText = has
-                      ? ''
-                      : (vendorHint || (inv && inv.error) || '该后端未安装或没有可用 GPU 设备')
-                    // 1.9.2：这个后端装了、但没枚举到某张卡 → 如实说明，别让用户以为插件漏列。
-                    // 1.9.3：后端会给出具体原因与修法（如 Tesla 处于 TCC 模式 → 切 WDDM），
-                    //        有 reason 就用它，没有才退回通用说明。
-                    const missingNote = (() => {
-                      if (!has) return ''
-                      if (!inv || !Array.isArray(inv.missing) || !inv.missing.length) return ''
-                      const detailed = inv.missing.filter((m) => m && typeof m.reason === 'string' && m.reason)
-                      if (detailed.length) return detailed.map((m) => m.reason).join(' ')
-                      const names = inv.missing.map((m) => m && m.name).filter(Boolean).join(' / ')
-                      return names + ' 没有出现在此后端的设备列表里：这个后端在系统层看不到它（多为驱动未提供此后端支持），不是插件漏列'
-                    })()
-                    return h('div', { className: 'nui-row', key: id, 'data-testid': 'dnp-device-row-' + id },
-                      h('div', { className: 'nui-row-main' },
-                        h('label', { className: 'nui-row-title', htmlFor: 'dnp-device-' + id }, backendTitle(id) + ' 用哪张卡'),
-                        h('div', { className: 'nui-row-desc' }, has ? candidates.map((c) => c.label).join(' / ') : emptyText),
-                        missingNote
-                          ? h('div', { className: 'nui-row-desc', 'data-testid': 'dnp-device-missing-' + id }, missingNote)
-                          : null),
-                      h('div', { className: 'nui-row-ctl' },
-                        // 未安装时给一个「去装」入口，而不是只让下拉框灰着
-                        notInstalled
-                          ? h(Btn, {
-                            label: '安装最新版', kind: 'ghost', small: true, disabled: busy || conflict,
-                            'data-testid': 'dnp-device-install-' + id,
-                            // 1.9.73 修 P1-7：安装是长任务，必须放行轮询，否则进度条永远是空的
-                            onClick: () => post('runtime/download', { id }, '安装 ' + backendTitle(id), null, { pollDuring: true }),
-                          })
-                          : null,
-                        h('span', { className: 'nui-select-wrap dnp-device-select-wrap' },
-                          h('select', {
-                            id: 'dnp-device-' + id, className: 'nui-select', disabled: disabled || !has,
-                            'data-testid': 'dnp-device-select-' + id, value: current,
-                            onChange: (e) => editSetting(id, e.target.value, 'deviceBinding'),
-                          },
-                            h('option', { value: '' }, '自动'),
-                            // 1.9.2：选项只显示「哪张卡」，设备号留在 value 里参与绑定。
-                            // 这一行标题已经是「GGUF · Vulkan 用哪张卡」，再缀 Vulkan0 是废话。
-                            // 1.9.80：label/value 都来自 candidates，文案与 Strata 行完全同源。
-                            candidates.map((c) => h('option', { key: c.raw, value: c.value }, c.label)),
-                            current && !known ? h('option', { value: current }, current + '（当前未探测到，可能还没装该后端）') : null))))
-                  })),
-                h('p', { className: 'nui-row-note' }, '启动后自检会核验「实际落卡」：日志里报的不是你选的设备会在自检里标红；跑在 CPU 上也会标红。'),
-                h('div', { className: 'dnp-actions' },
-                  h(Btn, { label: '保存设置', kind: 'secondary', small: true, disabled: disabled, onClick: saveSettings }))),
-            })),
-          h('div', { className: 'nui-sect' },
-            h(Card, {
-              title: '运行时更新',
-              side: h(React.Fragment, null,
-                h('span', { className: 'nui-caption' }, updates.checkedAt ? '上次检查 ' + clockText(updates.checkedAt) : '尚未检查'),
-                h(Btn, {
-                  label: updates.checking || pending === '检查更新' ? '检查中…' : '检查更新', kind: 'ghost', small: true, icon: 'refresh',
-                  'data-testid': 'dnp-check-updates', disabled: busy || conflict,
-                  onClick: () => post('updates/check', {}, '检查更新', (data) => {
-                    const next = { ...(data || {}) }
-                    delete next.ok
-                    absorb({ updates: next }, true)
-                  }),
-                })),
-              testid: 'dnp-updates-card',
-              children: h(React.Fragment, null,
-                h('p', { className: 'nui-row-note', 'data-testid': 'dnp-updates-scope-note' }, '本卡片统一管理 llama.cpp 与 Strata 的运行时更新。'),
-                updates.items.length
-                  ? h('div', { className: 'nui-rows' }, updates.items.map((item) => {
-                    const assets = item.assets && typeof item.assets === 'object' ? Object.keys(item.assets) : []
-                    const variants = Array.isArray(item.variants) ? item.variants.filter((v) => v && v.id) : []
-                    const outdated = variants.filter((v) => v.available)
-                    const variantShort = (id) => String(id || '').replace(/^llamacpp-/, '').toUpperCase()
-                    const currentText = variants.length
-                      ? (variants.filter((v) => v.installed).map((v) => variantShort(v.id) + ' ' + (v.current || '未知')).join(' / ') || '未安装')
-                      : (item.current || '未知')
-                    const confirmBtn = (variantId, label, testId) => h(Btn, {
-                      key: variantId || item.id, label, kind: 'danger', small: true, 'data-testid': testId, disabled: busy || conflict,
-                      onClick: () => {
-                        setConfirming('')
-                        post('update', { id: item.id, ...(variantId ? { variant: variantId } : {}) }, '安装运行时更新')
-                      },
-                    })
-                    return h(Row, {
-                      key: item.id,
-                      testid: 'dnp-update-' + item.id,
-                      title: h(React.Fragment, null, item.label || item.id,
-                        item.available ? h(Tag, { tone: 'warn' }, '可更新') : h(Tag, { tone: 'ok' }, '最新')),
-                      desc: '当前 ' + currentText + ' → 最新 ' + (item.latest || '未知')
-                        + (outdated.length ? '（可更新：' + outdated.map((v) => variantShort(v.id)).join(' / ') + '）' : ''),
-                      note: outdated.length
-                        ? '可更新后端：' + outdated.map((v) => backendTitle(v.id)).join(' / ')
-                        : (assets.length ? '可更新后端：' + assets.map((k) => backendTitle(k)).join(' / ') : (item.page || '')),
-                      ctl: confirming === 'update:' + item.id
-                        ? h('span', { className: 'dnp-confirm' }, '确认安装更新？',
-                          ...(outdated.length > 1
-                            ? outdated.map((v) => confirmBtn(v.id, '确认更新 ' + variantShort(v.id), 'dnp-update-confirm-' + item.id + '-' + v.id))
-                            : [confirmBtn(outdated.length === 1 ? outdated[0].id : '', '确认安装', 'dnp-update-confirm-' + item.id)]),
-                          h(Btn, { label: '取消', kind: 'ghost', small: true, disabled: busy, onClick: () => setConfirming('') }))
-                        : item.available
-                          ? h(Btn, { label: '安装更新', kind: 'secondary', small: true, 'data-testid': 'dnp-update-install-' + item.id, disabled: busy || conflict, onClick: () => setConfirming('update:' + item.id) })
-                          : h(Tag, { tone: 'neutral' }, '已是最新'),
-                    })
-                  }))
-                  : h('p', { className: 'nui-row-desc' }, '尚未拉取到更新信息；点右上「检查更新」。'),
-
-                strataView.installed
-                  ? h(Row, {
-                    key: 'strata-update',
-                    testid: 'dnp-update-strata',
-                    title: h(React.Fragment, null, 'Strata',
-                      h(Tag, { tone: 'ok' }, '已安装'),
-                      strataView.info.version ? h(Tag, { tone: 'neutral', 'data-testid': 'dnp-update-strata-version' }, strataView.info.version) : null,
-                      strataView.updateAvailable ? h(Tag, { tone: 'warn', 'data-testid': 'dnp-update-strata-available' }, '可更新') : null,
-                      strataView.running ? h(Tag, { tone: 'info' }, '更新中' + (strataView.percent != null ? ' ' + strataView.percent + '%' : '')) : null,
-                      strataView.done ? h(Tag, { tone: 'ok' }, strataView.st.version ? '已更新到 ' + strataView.st.version : '更新完成') : null,
-                      strataView.failed ? h(Tag, { tone: 'warn' }, '更新失败') : null),
-                    desc: (() => {
-                      const cur = strataView.info.version || '版本未知'
-                      if (strataView.updateAvailable && strataView.latest) return '当前 ' + cur + ' → 最新 ' + strataView.latest + ' · 更新会用新版本接管下一次启动'
-                      if (strataView.running || strataView.done || strataView.failed) return '当前 ' + cur + ' · 更新会用新版本接管下一次启动'
-                      if (strataView.updateError) return '当前 ' + cur + ' · 无法检查最新版本'
-                      if (strataView.updateChecked && strataView.info.version) return '当前 ' + cur + ' · 已是最新版本'
-                      return '当前 ' + cur + ' · 尚未检查更新'
-                    })(),
-                    note: strataView.running
-                      ? ('更新中：' + (strataView.stage || '处理中…'))
-                      : strataView.failed
-                        ? ('更新失败：' + String(strataView.st.error || strataView.st.reason || '未知原因'))
-                        : strataView.done
-                          ? ('更新完成' + (strataView.st.version ? '：Strata ' + strataView.st.version : ''))
-                          : strataView.updateError
-                            ? ('检查最新版本失败：' + strataView.updateError)
-                            : '和 llama.cpp 一样在这里检查更新；Strata 的更新是独立任务，不会停止正在运行的 llama.cpp。',
-                    ctl: h(React.Fragment, null,
-                      strataView.running
-                        ? h('div', {
-                          className: 'nui-progress' + (strataView.percent != null ? '' : ' is-indet'),
-                          role: 'status', 'data-testid': 'dnp-runtime-progress-strata',
-                          'aria-label': '正在更新 Strata：' + (strataView.stage || '处理中'),
-                        }, strataView.percent != null ? h('i', { style: { width: strataView.percent + '%' } }) : null)
-                        : null,
-                      (strataView.running || pending === '更新 Strata')
-                        ? h(Btn, {
-                          label: '更新中…', kind: 'secondary', small: true,
-                          'data-testid': 'dnp-runtime-update-strata', disabled: busy || conflict || strataView.running,
-                          title: '正在更新 Strata 本体（与当前 llama.cpp 推理互不影响）',
-                          onClick: () => post('strata/update', {}, '更新 Strata', (data) => {
-                            if (data && data.state) absorb({ strataUpdate: data.state }, true)
-                          }, { pollDuring: true }),
-                        })
-                        : (strataView.updateAvailable && !strataView.done)
-                          ? h(Btn, {
-                            label: '安装更新', kind: 'secondary', small: true,
-                            'data-testid': 'dnp-runtime-update-strata', disabled: busy || conflict,
-                            title: '检查并更新 Strata 本体（与当前 llama.cpp 推理互不影响）',
-                            onClick: () => post('strata/update', {}, '更新 Strata', (data) => {
-                              if (data && data.state) absorb({ strataUpdate: data.state }, true)
-                            }, { pollDuring: true }),
-                          })
-                          : (strataView.updateChecked && !strataView.updateError && strataView.info.version)
-                            ? h(Tag, { tone: 'neutral', 'data-testid': 'dnp-update-strata-latest' }, '已是最新')
-                            : null)})
-                  : null,
-                // 1.9.11：这里原来直接 updates.errors.join('；')，而 errors 是
-                // `[{id, error}, ...]` 结构——对象被字符串化成「[object Object]」，
-                // 用户看到的就是一句毫无信息量的「检查更新出错 / [object Object]」。
-                // 改成逐条渲染：取 error 正文（errText 兜住字符串/Error/对象），
-                // 并用 label 标明是哪个框架出的错。
-                updates.errors.length
-                  ? h(Note, {
-                    tone: 'warn', title: '检查更新出错', testid: 'dnp-updates-errors',
-                    children: updates.errors.map((e2, i) => {
-                      const id = e2 && typeof e2 === 'object' ? e2.id : ''
-                      const raw = e2 && typeof e2 === 'object' ? e2.error : e2
-                      const who = id ? (updatesLabel(id) + '：') : ''
-                      return h('p', { key: i }, who + errText(raw))
-                    }),
-                  })
-                  : null,
-                /**
-                 * 1.9.71：安装进度。
-                 *
-                 * 原来只有一条不确定动画，而且后端把安装做成了**同步阻塞 POST**，
-                 * 于是「安装中」那几分钟里 state 的 progress 根本拿不到（前端 pending 期间
-                 * 不轮询）——用户必须退出面板再进来才看得到进度。现在后端改成后台任务，
-                 * 这里就能靠 3 秒轮询持续渲染。
-                 *
-                 * 有 total 走确定进度（千分比实测来自下载器的 got/total），没有就走不确定动画；
-                 * 文案复用 downloadProgressText（同一套「不写死体积、不编百分比」的约定）。
-                 */
-                /* 1.9.71：安装进度/结果就地显示，不再要求用户退出面板重进（三种态各一段）。 */
-                (() => {
-                  const up = updates.progress
-                  if (!up) return null
-                  if (up.state === 'running') {
-                    return h('div', { className: 'dnp-update-progress', 'data-testid': 'dnp-update-progress' },
-                      h('div', {
-                        className: 'nui-progress' + (Number(up.total) > 0 ? '' : ' is-indet'),
-                        role: 'status',
-                        'aria-label': '正在安装运行时更新',
-                      }, h('i', Number(up.total) > 0
-                        ? { style: { width: Math.min(100, Math.round((Number(up.got) || 0) / Number(up.total) * 100)) + '%' } }
-                        : null)),
-                      h('p', { className: 'nui-row-note', 'data-testid': 'dnp-update-progress-text' }, downloadProgressText(up)))
-                  }
-                  if (up.state === 'error') {
-                    return h(Note, {
-                      tone: 'warn', title: '运行时更新未完成', testid: 'dnp-update-progress',
-                      children: errText(up.error || '未知错误'),
-                    })
-                  }
-                  // done：给一句明确回执 + 可关闭（用既有 confirming 槽位做「知道了」，不新增 hook）
-                  if (up.state === 'done' && confirming !== 'updateDone') {
-                    /**
-                     * 1.9.109：**完成回执不能写死「已是最新」**。
-                     *
-                     * 用户截图：装完 b13097 之后，列表正确地显示「可更新 b13097 → b13098」
-                     * （官方在同一分钟又发了一版），而这张绿卡还写着「下方已刷新为『已是最新』」——
-                     * 提示与列表自相矛盾，用户会以为更新没生效。
-                     *
-                     * 现在按刷新后的真实状态说话：还有可更新项就点名说清楚（当前 → 最新），
-                     * 没有才说「已是最新」。
-                     */
-                    const still = (updates.items || []).filter((x) => x && x.available)
-                    const head = still.length
-                      ? '已安装完成，但检查发现官方又发布了新版本：'
-                        + still.map((x) => (x.label || x.id) + ' ' + (x.current || '?') + ' → ' + (x.latest || '?')).join('、')
-                        + '。可再点「安装更新」继续升级；'
-                      : '已安装到最新版本，下方已刷新为「已是最新」。'
-                    return h(Note, {
-                      tone: 'ok', title: '运行时更新完成', testid: 'dnp-update-done',
-                      actions: h(Btn, {
-                        label: '知道了', kind: 'ghost', small: true, 'data-testid': 'dnp-update-done-close',
-                        onClick: () => setConfirming('updateDone'),
-                      }),
-                      children: head + '正在运行旧引擎时，点「按当前选择重启」后生效。',
-                    })
-                  }
-                  return null
-                })(),
-                // 1.9.0：「安装运行时」现在也会直接装最新版，这里只剩"把已装的升到最新"这一件事。
-                // 不写清这句，用户会以为两个入口功能重复、不知道该点哪个。
-                h('p', { className: 'nui-row-note', 'data-testid': 'dnp-updates-latest-note' },
-                  '「安装最新版运行时」现在也会直接取官方 Release 的最新版；这里只用于把「已装」的版本升到最新。'),
-                h('p', { className: 'nui-row-note' }, '「检查更新」会联网访问镜像地址；离线环境请保持关闭。')),
-            })),
-          h('div', { className: 'nui-sect' },
-            h(Card, {
-              title: '启动参数与诊断',
-              side: h('span', { className: 'nui-caption' }, args.file || '启动参数文件未返回'),
-              testid: 'dnp-settings-diag',
-              children: h(React.Fragment, null,
-                h('div', { className: 'nui-rows' },
-                  // 1.9.15：启动参数按框架门控过滤。
-                  // 用户截图里，无 NPU 的机器上仍显示「FastFlowLM (AMD NPU)」这一行，
-                  // 和「引擎与硬件/推理模式」已经隐藏 FLM 自相矛盾——同一套门控必须贯穿。
-                  args.entries.filter((entry) => frameVisible(entry.key)).map((entry) => {
-                    const def = args.defaults.find((d) => d && d.key === entry.key)
-                    return h(Row, {
-                      key: entry.key,
-                      testid: 'dnp-startup-args-' + entry.key,
-                      title: h(React.Fragment, null, entry.label || entry.key,
-                        entry.isDefault ? h(Tag, { tone: 'neutral' }, '默认') : h(Tag, { tone: 'info' }, '自定义')),
-                      desc: h('span', { className: 'nui-mono' }, Array.isArray(entry.args) ? entry.args.join(' ') : ''),
-                      note: def && Array.isArray(def.args) ? '默认值：' + def.args.join(' ') : '',
-                    })
-                  }),
-                  args.strata.map((entry, i) => {
-                    const id = String(entry.id || '')
-                    return h(Row, {
-                      key: 'strata-param-' + (id || i),
-                      testid: 'dnp-startup-args-strata-' + (id || i),
-                      title: h(React.Fragment, null, 'Strata',
-                        h(Tag, { tone: 'info' }, '槽位生成'),
-                        id ? h(Tag, { tone: 'neutral' }, id) : null),
-                      desc: h('span', { className: 'nui-mono' }, Array.isArray(entry.args) ? entry.args.join(' ') : ''),
-                      note: '由「模型」页该模型的启动参数与全局设置生成；切换 Strata 后端时 --backend / --gpu 会按目标厂商重新对齐；--ple、--vision、端口等启动时自动补齐，不写入 startup-args.json，也不受「重载/恢复默认启动参数」影响。',
-                    })
-                  }),
-                  (!args.entries.length && !args.strata.length) ? h('div', { className: 'nui-empty' }, h('b', null, '还没有启动参数记录'), '点「重载启动参数文件」让后端生成默认模板。') : null),
-                args.errors.length ? h(Note, { tone: 'warn', title: '启动参数文件有错误', children: args.errors.join('；') }) : null,
-                h('div', { className: 'dnp-actions' },
-                  h(Btn, { label: '重载启动参数', kind: 'secondary', small: true, 'data-testid': 'dnp-args-reload', disabled: busy || conflict, onClick: () => post('startup-args/reload', {}, '重载启动参数', (data) => { absorb({ startupArgs: stripOk(data) }, true) }) }),
-                  h(Btn, { label: '打开参数文件', kind: 'ghost', small: true, 'data-testid': 'dnp-args-open', disabled: busy, onClick: () => post('startup-args/open', {}, '打开参数文件') }),
-                  confirming === 'resetArgs'
-                    ? h('span', { className: 'dnp-confirm' }, '确认恢复默认？会丢掉自定义参数。',
-                      h(Btn, { label: '确认恢复', kind: 'danger', small: true, 'data-testid': 'dnp-args-reset-confirm', disabled: busy || conflict, onClick: () => { setConfirming(''); post('startup-args/reset', {}, '恢复默认启动参数', (data) => absorb({ startupArgs: stripOk(data) }, true)) } }),
-                      h(Btn, { label: '取消', kind: 'ghost', small: true, disabled: busy, onClick: () => setConfirming('') }))
-                    : h(Btn, { label: '恢复默认启动参数', kind: 'ghost', small: true, 'data-testid': 'dnp-args-reset', disabled: busy || conflict, onClick: () => setConfirming('resetArgs') })),
-                h('div', { className: 'dnp-actions' },
-                  h(Btn, { label: diagnostics ? '重新读取诊断' : '读取诊断与日志', kind: 'secondary', small: true, 'data-testid': 'dnp-settings-diag-btn', disabled: busy, onClick: loadDetails })),
-                diagnostics ? h('pre', { className: 'dnp-pre', 'data-testid': 'dnp-settings-diag-pre' }, JSON.stringify(diagnostics, null, 2)) : null,
-                logs ? h('pre', { className: 'dnp-pre', 'data-testid': 'dnp-settings-logs-pre' }, Array.isArray(logs.lines) ? logs.lines.map((line) => typeof line === 'string' ? line : JSON.stringify(line)).join('\n') : JSON.stringify(logs, null, 2)) : null),
-            })),
-      )
-      }
-
-      function stripOk(data) {
-        const out = { ...(data || {}) }
-        delete out.ok
-        return out
-      }
-      function exposureText(state) {
-        const c2 = (state && state.config) || {}
-        const addrs = Array.isArray(c2.lanAddresses) && c2.lanAddresses.length ? '本机地址 ' + c2.lanAddresses.join(' / ') : ''
-        if (c2.lanAccess === true) return '开启后同网段设备可访问代理端口。' + (addrs ? addrs + '。' : '')
-        return '关闭时只监听本机（127.0.0.1）。' + (addrs ? addrs : '')
-      }
-
-      const slotReadyCount = slots.filter((x) => x && x.ready).length
-      /** 顶栏药丸只给短状态：长文案（如「推理已就绪」）由运行卡右上角 Tag 负责，避免同一句话出现两次。 */
-      const shortStateText = view.key === 'running' ? '运行中'
-        : view.key === 'warm' ? '引擎已启动'
-          : view.key === 'starting' ? '启动中'
-            : view.key === 'stopping' ? '停止中'
-              : view.key === 'switching' ? '切换中'
-                : view.key === 'error' ? '异常'
-                  : '未运行'
-      const portText = rt.front
-        ? rt.front.replace(/^https?:\/\//, '').replace(/\/v1$/, '')
-        : String(c.actualPort || c.runtimePort || '—')
+      const startBlockReason = !state ? '正在读取状态' : ''
+      const stopBlockReason = ''
+      const [wfDraft, setWfDraft] = useState({ prompt: '', kind: 'video', aspect: '16:9', shotCount: 4, bgmPath: '', bgmVolume: '0.18', refAudio: '' })
+      const [selectedWfId, setSelectedWfId] = useState('')
+      const tabIconOf = (id2) => ({ start: 'gauge', studio: 'wand', models: 'layers', settings: 'sliders', diag: 'pulse' }[id2] || 'spark')
       const navBadge = (id2) => {
-        if (id2 === 'models') return slots.length ? String(slots.length) : ''
-        if (id2 === 'settings') return settingsDirty ? '未保存' : ''
-        if (id2 === 'diag') return health.bad.length ? String(health.bad.length) : ''
+        if (id2 === 'models') {
+          const dl = (s && s.download && !s.download.runtime)
+            ? s.download
+            : ((backends && backends.download && !backends.download.runtime) ? backends.download : null)
+          if (dl && dl.state === 'paused') return '暂停'
+          if (dl && dl.state === 'running') {
+            const pct = Number(dl.total) > 0 ? Math.min(100, Math.round((Number(dl.got || 0) / Number(dl.total)) * 100)) : null
+            return pct != null ? (pct + '%') : '下载中'
+          }
+          if (slots.length) return String(slots.length)
+        }
+        if (id2 === 'diag' && health.bad.length) return String(health.bad.length)
         return ''
       }
-      /**
-       * 1.9.115：底部命令栏。只接真实动作（不造演示用的假命令）。
-       * 写法沿用控制台惯例：一条命令 → 调一次既有后台事务，回执走 notice/error。
-       */
-      function runCmd(raw) {
-        const line = String(raw || '').trim()
-        if (!line) return
-        const [c2, ...rest] = line.split(/\s+/)
-        const arg = rest.join(' ')
-        if (c2 === 'help') {
-          setNotice('命令：help / status / start / stop / load / refresh / goto <start|models|settings|diag>')
-          return
+
+      useEffect(() => {
+        if (typeof window === 'undefined' || typeof window.addEventListener !== 'function') return
+        const onKey = (e) => {
+          if ((e.ctrlKey || e.metaKey) && String(e.key || '').toLowerCase() === 's') {
+            if (tab === 'settings' && settingsDirty && !busy && !conflict) {
+              e.preventDefault()
+              saveSettings()
+            }
+            return
+          }
+          if (e.key === 'Escape') {
+            if (hub.open) { hubClose(); return }
+            if (installPicker) { setInstallPicker(null); return }
+            if (pendingSwitch) { cancelSwitch(); return }
+            if (bootDlg) { setBootDlg(null); return }
+            const wizPhysGpus = extractPhysGpus(health, backends)
+            const isTrueFirstRun = !!(state && !c.computeBase && !c.backendPref && !(Array.isArray(c.slots) && c.slots.length) && wizPhysGpus.length && !baseWizardDismissed)
+            if (isTrueFirstRun || (modals && (modals.addSlot || modals.args || modals.tasks || modals.idle || modals.rename || modals.slotBackend || modals.baseWizard))) {
+              if ((modals && modals.baseWizard) || isTrueFirstRun) setBaseWizardDismissed(true)
+              setModals({ addSlot: null, args: null, tasks: null, idle: null, rename: null, slotBackend: null, baseWizard: false })
+              return
+            }
+            if (confirming) { setConfirming(''); return }
+          }
         }
-        if (c2 === 'status') {
-          setNotice('框架 ' + ((modeOf(c.backendPref) || {}).label || '未选择')
-            + ' · 槽位 ' + slotReadyCount + '/' + slots.length + ' 在服务'
-            + ' · 端口 ' + portText)
-          return
+        window.addEventListener('keydown', onKey)
+        return () => { if (typeof window.removeEventListener === 'function') window.removeEventListener('keydown', onKey) }
+      }, [tab, settingsDirty, busy, conflict, settings, modals, hub.open, installPicker, pendingSwitch, bootDlg, confirming, state, c.computeBase, c.backendPref, c.slots, health, backends, baseWizardDismissed])
+      const tabKey = (e, idx) => {
+        let target = null
+        if (e.key === 'ArrowRight') target = TABS[(idx + 1) % TABS.length]
+        else if (e.key === 'ArrowLeft') target = TABS[(idx - 1 + TABS.length) % TABS.length]
+        else if (e.key === 'Home') target = TABS[0]
+        else if (e.key === 'End') target = TABS[TABS.length - 1]
+        if (!target) return
+        e.preventDefault()
+        setTab(target.id)
+        if (typeof document !== 'undefined') {
+          const el = document.getElementById('dnp-tab-' + target.id)
+          if (el && typeof el.focus === 'function') el.focus()
         }
-        if (c2 === 'start' || c2 === 'load') { startSelected('command'); return }
-        if (c2 === 'stop') { stopRuntime('command'); return }
-        if (c2 === 'refresh') { refresh(true); return }
-        if (c2 === 'goto') {
-          if (TABS.some((x) => x.id === arg)) setTab(arg)
-          else setError('未知模块：' + (arg || '(空)') + '（可用：' + TABS.map((x) => x.id).join(' / ') + '）')
-          return
-        }
-        setError('未知命令：' + c2 + '（输入 help 查看可用命令）')
       }
-      const modelPaneItems = [
-        { id: 'configured', label: '已配置', count: slots.length || '' },
-        { id: 'library', label: '模型库' },
-        { id: 'runtimes', label: '运行时' },
-      ]
-      const settingsPaneItems = [
-        { id: 'connect', label: '服务接入' },
-        { id: 'performance', label: '性能与设备' },
-        { id: 'runtime', label: '运行环境' },
-        { id: 'maintenance', label: '更新与诊断' },
-      ]
-      function renderSubnav(scope, label, items, active, setActive) {
-        return h('div', { className: 'dnp-subnav-row' },
-          h('div', { className: 'dnp-subnav', role: 'group', 'aria-label': label },
-            items.map((it) => h('button', {
-              key: it.id, type: 'button', className: 'dnp-subnav-btn',
-              'aria-pressed': active === it.id,
-              'data-testid': 'dnp-' + scope + '-pane-' + it.id,
-              onClick: () => setActive(it.id),
-            }, it.label, it.count ? h('span', { className: 'dnp-subnav-count' }, String(it.count)) : null))))
+
+      const sharedCtx = {
+        state, view, c, rt, s, slots, slotReadyCount, busy, conflict, pending, error,
+        setError, setNotice,
+        startBlockReason, stopBlockReason, visibleModes, currentBackend,
+        startSelected, stopRuntime, refresh, refreshMultiSlots, requestSwitch,
+        post, postQuiet, absorb, setModals, modals, multiSlots, taskCatalog,
+        runtimeCategory, setRuntimeCategory,
+        goto: (id) => { if (id) setTab(id) },
+        apiBase, copyAddress, copyDiagReport, confirming, setConfirming, inference,
+        modelPane, setModelPane, allModels, hubQuery, setHubQuery, hubFilter, setHubFilter, hubMirror, hubResults,
+        localModelQuery, setLocalModelQuery, localModelFilter, setLocalModelFilter,
+        logQuery, setLogQuery, logOnlyWarnErr, setLogOnlyWarnErr,
+        hubSearching, searchHub, openHubRepo, updates, installRuntime,
+        openInstallPicker, backends, strataUpdate: s.strataUpdate || null, autoTune: s.autoTune || null, tts: s.tts || null,
+        settingsPane, setSettingsPane, settings, setSettings, editSetting, settingsDirty,
+        saveSettings, resetSettings, bootStatus, setBootDlg,
+        health, loadDetails, diagnostics, logs,
+        choicesForBackend, pendingSwitch, confirmSwitch, cancelSwitch,
+        installPicker, setInstallPicker, confirmInstallPicker, runtimeVariantList,
+        hub, setHub, openHubRepo, hubDownload, resumeDownload, cancelDownload, hubBack, hubClose, bootDlg, confirmBootAction,
+        wfDraft, setWfDraft, selectedWfId, setSelectedWfId,
+        baseWizardDismissed, setBaseWizardDismissed,
       }
-      const tabLabelOf = (id2) => (TABS.find((x) => x.id === id2) || {}).label || id2
+
       return h('div', { className: 'nui-page dnp-v2', 'data-testid': 'dnp-page', 'aria-busy': pending ? 'true' : undefined },
-        h('div', { className: 'dnp-shell' },
-          h('header', { className: 'dnp-appbar' },
-            h('div', { className: 'dnp-brand' },
-              h('span', { className: 'dnp-brand-icon', 'aria-hidden': 'true' }, h(ChipIcon)),
-              h('div', null,
-                h('h1', { className: 'dnp-appbar-title' }, c.displayName || '燧心 · 本地推理'),
-                h('span', { className: 'dnp-appbar-version' }, 'dsh-npu v' + VERSION))),
-            h('div', { className: 'dnp-appbar-actions' },
-              h('span', { className: 'dnp-status-pill', 'data-tone': view.tone || 'idle', 'data-testid': 'dnp-top-pill' },
-                h(Dot, { tone: view.tone, live: view.live || view.key === 'starting' || view.key === 'switching' || view.key === 'stopping' }),
-                h('span', { 'data-testid': 'dnp-top-text' }, shortStateText)),
-              h(Btn, {
-                label: '刷新', kind: 'ghost', small: true, icon: 'refresh',
-                'data-testid': 'dnp-refresh-top', disabled: busy, loading: !!pending, onClick: () => refresh(true),
-              }),
-              h(Btn, {
-                label: '日志', kind: 'ghost', small: true, icon: 'folder',
-                'data-testid': 'dnp-open-logs', disabled: busy,
-                onClick: () => post('logs/open', {}, '打开日志'),
-              }))),
-          h('nav', {
-            className: 'dnp-tabs', role: 'tablist', 'aria-label': '本地推理面板页签',
-            onKeyDown: (e) => tabKey(e, TABS.findIndex((t2) => t2.id === tab)),
-          },
-          TABS.map((t2) => h('button', {
-            key: t2.id, type: 'button', role: 'tab', id: 'dnp-tab-' + t2.id, className: 'dnp-tab',
-            'aria-selected': tab === t2.id, 'aria-controls': 'dnp-panel-' + t2.id,
-            'aria-label': t2.label + (t2.sub ? '：' + t2.sub : ''),
-            title: t2.sub || undefined,
-            tabIndex: tab === t2.id ? 0 : -1, 'data-testid': 'dnp-tab-' + t2.id,
-            onClick: () => setTab(t2.id),
-          },
-          h('span', { className: 'dnp-tab-label' }, t2.label),
-          navBadge(t2.id) ? h('span', {
-            className: 'dnp-tab-badge',
-            'data-warn': t2.id === 'settings' || t2.id === 'diag' ? '1' : undefined,
-            'data-testid': 'dnp-tab-badge-' + t2.id,
-          }, navBadge(t2.id)) : null))),
-          readError ? h(Note, { tone: 'err', title: '读不到最新状态', testid: 'dnp-read-error', children: readError + '；当前显示的是上次快照。' }) : null,
-          !state && !readError ? h(Note, { tone: 'warn', title: '正在读取状态', testid: 'dnp-loading', children: '正在读取状态（DSH 启动后第一次需要几秒枚举硬件与模型，之后会即时打开）。' }) : null,
-          error ? h(Note, { tone: 'err', title: '操作未完成', testid: 'dnp-error', children: error }) : null,
-          conflict ? h(Note, { tone: 'err', title: '配置冲突（409）', testid: 'dnp-conflict', children: '配置已在其他窗口修改：请先点「刷新」，检查草稿后再保存。写操作会保持禁用直到刷新成功。' }) : null,
-          pending ? h('div', { role: 'status', 'aria-live': 'polite', 'data-testid': 'dnp-status-live' },
-            h(Note, {
-              tone: slow ? 'warn' : 'ok',
-              title: pending === '下载模型' ? (slow ? '正在下载' : '处理中') : (slow ? '仍在等待响应' : '处理中'),
-              children: h('div', { className: 'dnp-busy-line' }, h('span', { className: 'dnp-spinner', 'aria-hidden': 'true' }), h('span', null, pendingText)),
-              testid: 'dnp-notice',
-            })) : null,
-          h('div', { className: 'nui-views', 'data-testid': 'dnp-views' }, TABS.map((t2) => h('div', {
-            key: t2.id, id: 'dnp-panel-' + t2.id, role: 'tabpanel', className: 'nui-view',
-            'aria-labelledby': 'dnp-tab-' + t2.id, hidden: tab !== t2.id, 'data-testid': 'dnp-panel-' + t2.id,
-          }, t2.id === 'start'
-            ? renderHomeV2()
-            : t2.id === 'models'
-              ? h(React.Fragment, null,
-                renderSubnav('models', '模型页分区', modelPaneItems, modelPane, setModelPane),
-                renderModels(modelPane))
-              : t2.id === 'settings'
-                ? h(React.Fragment, null,
-                  renderSubnav('settings', '设置分区', settingsPaneItems, settingsPane, setSettingsPane),
-                  settingsDirty ? h('span', { className: 'dnp-settings-dirty' }, '有未保存的修改') : null,
-                  renderSettings(settingsPane))
-                : renderDiag()))))
-        ,
-        notice ? h('div', { className: 'dnp-toast', role: 'status', 'aria-live': 'polite', 'data-testid': 'dnp-toast' },
-          h('div', { className: 'dnp-toast-main' },
-            h('div', { className: 'dnp-toast-title' }, '完成'),
-            h('div', { className: 'dnp-toast-body' }, notice)),
-          h('button', {
-            type: 'button', className: 'dnp-toast-close', 'aria-label': '关闭提示',
-            'data-testid': 'dnp-toast-close', onClick: () => setNotice(''),
-          }, '×')) : null,
-        renderSwitchConfirm(),
-        renderHubPicker(),
-        renderInstallPicker(),
-        renderArgsDialog(),
-        renderIdleDialog()
-      )
+        h('div', { className: 'hc-shell' },
+          // PRTS 工业遥测状态条
+          h('div', { className: 'hc-sys-strip', 'aria-hidden': 'true' },
+            h('div', { className: 'hc-sys-strip-l' },
+              h('span', { className: 'hc-sys-tag nui-mono' }, 'PRTS // DSH-NPU'),
+              h('span', { className: 'hc-sys-hazard' }),
+              h('span', { className: 'hc-sys-meta nui-mono' }, 'HEARTHCORE-04 · v' + VERSION)),
+            h('div', { className: 'hc-sys-strip-r nui-mono' },
+              h('span', { className: 'hc-sys-state' + (view.live ? ' is-live' : view.tone === 'err' ? ' is-err' : '') },
+                view.live ? 'SYS.NOMINAL' : (view.tone === 'err' ? 'SYS.FAULT' : 'SYS.STANDBY')))),
+
+          // 顶部一体式指挥栏
+          h('header', { className: 'hc-topbar' },
+            h('div', { className: 'hc-brand' },
+              h('div', { className: 'hc-brand-badge' + (view.live ? ' is-live' : ''), 'aria-hidden': 'true' }, h(ChipIcon)),
+              h('div', { className: 'hc-brand-meta' },
+                h('div', { className: 'hc-brand-row' },
+                  h('h1', { className: 'hc-brand-title' }, c.displayName || '燧心 · 本地推理'),
+                  h('span', { className: 'hc-ver-chip' }, 'v' + VERSION)),
+                h('span', { className: 'hc-brand-sub' }, 'dsh-npu // PRTS 本地 AI 推理指挥舱'))),
+            h('div', { className: 'hc-topbar-right' },
+              apiBase ? h('div', { className: 'hc-addr-chip', 'data-testid': 'dnp-api-url' },
+                h(StatusDot, { tone: view.live ? 'ok' : 'idle', live: view.live }),
+                h('code', null, apiBase),
+                h(Btn, {
+                  icon: copied ? 'check' : 'copy', iconOnly: true, kind: copied ? 'ok' : 'ghost', small: true,
+                  title: copied ? '已复制' : '复制 OpenAI Base URL',
+                  'data-testid': 'dnp-copy-api',
+                  onClick: () => copyAddress(apiBase),
+                })) : null,
+              h(Pill, { tone: view.tone || 'idle', dot: true, 'data-testid': 'dnp-top-pill' },
+                h('span', { 'data-testid': 'dnp-top-text' }, view.text)))),
+
+          // 编号分段工业页签栏
+          h('div', { className: 'hc-nav-bar' },
+            h('nav', {
+              className: 'hc-tabs', role: 'tablist', 'aria-label': '本地推理面板页签',
+              onKeyDown: (e) => tabKey(e, TABS.findIndex((t2) => t2.id === tab)),
+            },
+            TABS.map((t2, idx) => h('button', {
+              key: t2.id, type: 'button', role: 'tab', id: 'dnp-tab-' + t2.id, className: 'hc-tab',
+              'aria-selected': tab === t2.id, 'aria-controls': 'dnp-panel-' + t2.id,
+              tabIndex: tab === t2.id ? 0 : -1, 'data-testid': 'dnp-tab-' + t2.id,
+              onClick: () => setTab(t2.id),
+            },
+            h('span', { className: 'hc-tab-num nui-mono', 'aria-hidden': 'true' }, String(idx + 1).padStart(2, '0')),
+            h('span', { className: 'hc-tab-ico', 'aria-hidden': 'true' }, h(Icon, { name: tabIconOf(t2.id), size: 14 })),
+            h('span', null, t2.label),
+            navBadge(t2.id) ? h('span', { className: 'hc-tab-badge', 'data-warn': t2.id === 'diag' ? '1' : undefined, 'data-testid': 'dnp-tab-badge-' + t2.id }, navBadge(t2.id)) : null)))),
+
+          // 全局提示横幅
+          reconnecting && !readError ? h(Banner, { tone: 'warn', title: '连接暂时中断', testid: 'dnp-reconnecting' }, '正在自动重连本地推理服务…') : null,
+          readError ? h(Banner, { tone: 'err', title: '读不到最新状态', testid: 'dnp-read-error' }, readError) : null,
+          error ? h(Banner, { tone: 'err', title: '操作未完成', testid: 'dnp-error' }, error) : null,
+          conflict ? h(Banner, { tone: 'err', title: '配置冲突（409）', testid: 'dnp-conflict', actions: h(Btn, { label: '立即刷新', kind: 'secondary', small: true, onClick: () => refresh(true) }) }, '配置已在其他窗口修改：请先刷新后再保存。') : null,
+          pending ? h(Banner, { tone: slow ? 'warn' : 'info', title: pending + '中…', testid: 'dnp-notice' }, slow ? '首次加载大模型通常需要 60–90 秒，请勿重复点击。' : '正在与本地推理引擎通信…') : null,
+
+          // 4 个主视图
+          h('div', { id: 'dnp-panel-start', role: 'tabpanel', className: 'hc-view', hidden: tab !== 'start', 'data-testid': 'dnp-panel-start' }, tab === 'start' ? renderOverviewView(sharedCtx) : null),
+          h('div', { id: 'dnp-panel-studio', role: 'tabpanel', className: 'hc-view', hidden: tab !== 'studio', 'data-testid': 'dnp-panel-studio' }, tab === 'studio' ? renderStudioView(sharedCtx) : null),
+          h('div', { id: 'dnp-panel-models', role: 'tabpanel', className: 'hc-view', hidden: tab !== 'models', 'data-testid': 'dnp-panel-models' }, tab === 'models' ? renderModelsView(sharedCtx) : null),
+          h('div', { id: 'dnp-panel-settings', role: 'tabpanel', className: 'hc-view', hidden: tab !== 'settings', 'data-testid': 'dnp-panel-settings' }, tab === 'settings' ? renderSettingsView(sharedCtx) : null),
+          h('div', { id: 'dnp-panel-diag', role: 'tabpanel', className: 'hc-view', hidden: tab !== 'diag', 'data-testid': 'dnp-panel-diag' }, tab === 'diag' ? renderDiagView(sharedCtx) : null)),
+
+        h(Toast, { text: notice, onClose: () => setNotice('') }),
+        renderV4Modals(sharedCtx))
     }
 
     /* -------------------------------------------------------- mounting --- */
@@ -10560,27 +9356,56 @@ renderRoleTasks(x)),
       }
       style.textContent = css
     }
+    function makeErrorBoundary(Comp) {
+      if (!React || typeof React.Component !== 'function') return Comp
+      return class PanelErrorBoundary extends React.Component {
+        constructor(props) { super(props); this.state = { err: null } }
+        static getDerivedStateFromError(err) { return { err } }
+        componentDidCatch(err) { try { console.error('[dsh-npu]', err) } catch {} }
+        render() {
+          if (this.state && this.state.err) {
+            return h('div', { className: 'nui-page', style: { padding: 24 } },
+              h('div', { className: 'hc-banner is-err', role: 'alert' },
+                h('div', { className: 'hc-banner-body' },
+                  h('div', { className: 'hc-banner-title' }, '面板渲染异常'),
+                  h('div', { className: 'hc-banner-text' }, String((this.state.err && this.state.err.message) || this.state.err)),
+                  h('div', { style: { marginTop: 10 } },
+                    h('button', { type: 'button', className: 'hc-btn is-secondary is-sm', onClick: () => this.setState({ err: null }) }, '重新加载')))))
+          }
+          return h(Comp, this.props)
+        }
+      }
+    }
+    const SafePanelBody = makeErrorBoundary(PanelBody)
     function apply(ctx) {
       ensureStyle()
       const registerAll = () => {
-        const stopPanel = ctx.slots.register({ name: 'main', key: PANEL_ID, inject: () => ({ ctx }) }, PanelBody)
+        const stopPanel = ctx.slots.register({ name: 'main', key: PANEL_ID, inject: () => ({ ctx }) }, SafePanelBody)
         let stopEntry
         try {
-          // 1.9.19：图标换成负载圆环（收起态只有 16/18px 图标，负载必须在这里表达）。
-          // label 是纯文本（侧边栏同时拿它做 aria-label 和 tooltip），
-          // 展开态会显示在图标右边，所以只放静态名，不塞动态百分比——
-          // 动态数字塞进 aria-label 会让读屏器每 2 秒播报一次。
           stopEntry = ctx.slots.register({ name: 'sidebar.panellist', id: PANEL_ID, order: 43, label: () => 'NPU' }, NpuSidebarGlyph)
-        } catch (e) {
-          stopPanel()
-          throw e
-        }
+        } catch (e) { stopPanel(); throw e }
         return () => { try { stopEntry() } finally { stopPanel() } }
       }
-      ctx.effect(() => typeof ctx.slots.inject === 'function'
-        ? ctx.slots.inject('main', () => ctx.slots.inject('sidebar.panellist', registerAll))
-        : registerAll(), 'dsh-npu: 推理管理面板')
+      const registerTrailing = () => {
+        try {
+          const stop = ctx.slots.register({ name: 'sidebar.panellist.trailing', id: PANEL_ID, order: 43 }, NpuSidebarTrailing)
+          return () => { try { stop() } catch {} }
+        } catch { return () => {} }
+      }
+      ctx.effect(() => {
+        const stopMain = typeof ctx.slots.inject === 'function'
+          ? ctx.slots.inject('main', () => ctx.slots.inject('sidebar.panellist', registerAll))
+          : registerAll()
+        const stopTrail = typeof ctx.slots.inject === 'function'
+          ? ctx.slots.inject('sidebar.panellist.trailing', registerTrailing)
+          : registerTrailing()
+        return () => {
+          try { stopTrail() } finally { stopMain() }
+        }
+      }, 'dsh-npu: 推理管理面板')
     }
     return { apply, inject: ['slots', 'layout'], name: 'dsh-npu', version: VERSION, theme: 'auto' }
+
   },
 })

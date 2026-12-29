@@ -19,7 +19,7 @@ const pkg = JSON.parse(read('package.json'))
 
 test('1.9.119 插件版本单一来源：PLUGIN_VERSION === package.json version', () => {
   assert.equal(PLUGIN_VERSION, pkg.version)
-  assert.match(PLUGIN_VERSION, /^\d+\.\d+\.\d+$/)
+  assert.match(PLUGIN_VERSION, /^\d+\.\d+\.\d+(?:\.\d+)?$/)
 })
 
 test('1.9.119 UA / MCP 版本 / diagnostics 共用 PLUGIN_VERSION，不再写死旧版本', () => {

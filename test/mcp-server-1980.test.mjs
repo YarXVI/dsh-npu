@@ -83,9 +83,10 @@ test('真机：stdio 握手 + tools/list 拿到三个工具', async () => {
   let nextId = 1
   const call = (method, params) => new Promise((resolve, reject) => {
     const id = nextId++
-    pending.set(id, resolve)
+    const t = setTimeout(() => { if (pending.has(id)) { pending.delete(id); reject(new Error('timeout ' + method)) } }, 20000)
+    if (typeof t.unref === 'function') t.unref()
+    pending.set(id, (msg) => { clearTimeout(t); resolve(msg) })
     child.stdin.write(JSON.stringify({ jsonrpc: '2.0', id, method, params }) + '\n')
-    setTimeout(() => { if (pending.has(id)) { pending.delete(id); reject(new Error('timeout ' + method)) } }, 20000)
   })
   try {
     const init = await call('initialize', { protocolVersion: '2025-06-18', capabilities: {}, clientInfo: { name: 'test', version: '0' } })
@@ -93,7 +94,7 @@ test('真机：stdio 握手 + tools/list 拿到三个工具', async () => {
     child.stdin.write(JSON.stringify({ jsonrpc: '2.0', method: 'notifications/initialized' }) + '\n')
     const list = await call('tools/list', {})
     const names = (list.result.tools || []).map((t) => t.name)
-    assert.deepEqual(names.sort(), ['npu_roles', 'npu_run', 'npu_vision'])
+    assert.deepEqual(names.sort(), ['npu_image', 'npu_roles', 'npu_run', 'npu_transcribe', 'npu_tts', 'npu_vision', 'npu_workflow'])
     // 每个工具都必须带 inputSchema，否则客户端无法构造参数
     for (const t of list.result.tools) assert.ok(t.inputSchema && t.inputSchema.type === 'object', t.name + ' 缺 inputSchema')
   } finally {

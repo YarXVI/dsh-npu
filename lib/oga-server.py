@@ -273,6 +273,7 @@ class Handler(BaseHTTPRequestHandler):
         super().setup()
         self.connection.settimeout(READ_TIMEOUT)
         self.started = False
+        self.is_sse = False
 
     def log_message(self, _format, *_args):
         pass
@@ -290,9 +291,9 @@ class Handler(BaseHTTPRequestHandler):
 
     def error_response(self, error):
         value = {"error": {"message": str(error), "type": error.code, "code": error.code}}
-        if self.started:
+        if self.is_sse:
             self.event(value)
-        else:
+        elif not self.started:
             self.json_response(error.status, value)
 
     def event(self, value):
@@ -303,9 +304,10 @@ class Handler(BaseHTTPRequestHandler):
     def do_GET(self):
         try:
             runtime = self.server.runtime
-            if self.path == "/health":
+            req_path = self.path.split("?", 1)[0]
+            if req_path == "/health":
                 self.json_response(200 if runtime.ready else 503, runtime.status())
-            elif self.path == "/v1/models":
+            elif req_path == "/v1/models":
                 if not runtime.ready:
                     raise ApiError("模型尚未加载", 503, "model_not_ready")
                 self.json_response(200, {"object": "list", "backend": "amd-hybrid", "mode": "oga-hybrid", "data": [{
@@ -324,7 +326,7 @@ class Handler(BaseHTTPRequestHandler):
         if self.headers.get("Transfer-Encoding"):
             raise ApiError("不支持 Transfer-Encoding 请求体", 400)
         lengths = self.headers.get_all("Content-Length", [])
-        if len(lengths) != 1 or not lengths[0].isdigit():
+        if len(lengths) != 1 or not (lengths[0].isascii() and lengths[0].isdigit()):
             raise ApiError("必须提供唯一有效的 Content-Length", 411)
         length = int(lengths[0])
         if length > MAX_BODY:
@@ -340,10 +342,13 @@ class Handler(BaseHTTPRequestHandler):
             raise ApiError("请求体不是有效的 JSON") from error
 
     def disconnected(self):
-        readable, _, _ = select.select([self.connection], [], [], 0)
-        if not readable:
-            return False
-        return self.connection.recv(1, socket.MSG_PEEK) == b""
+        try:
+            readable, _, _ = select.select([self.connection], [], [], 0)
+            if not readable:
+                return False
+            return self.connection.recv(1, socket.MSG_PEEK) == b""
+        except OSError:
+            return True
 
     def do_POST(self):
         runtime = self.server.runtime
@@ -351,7 +356,8 @@ class Handler(BaseHTTPRequestHandler):
         prepared = None
         generator = None
         try:
-            if self.path not in ("/v1/chat/completions", "/v1/completions"):
+            req_path = self.path.split("?", 1)[0]
+            if req_path not in ("/v1/chat/completions", "/v1/completions"):
                 raise ApiError("尚未实现此接口（包括 embeddings）", 501, "unsupported_endpoint")
             body = self.read_body()
             if not runtime.ready:
@@ -360,7 +366,7 @@ class Handler(BaseHTTPRequestHandler):
             if not acquired:
                 raise ApiError("模型正在处理另一请求，请稍后重试", 429, "model_busy")
             deadline = time.monotonic() + GENERATION_TIMEOUT
-            chat = self.path == "/v1/chat/completions"
+            chat = req_path == "/v1/chat/completions"
             prepared = runtime.prepare(body, chat)
             generator = prepared["generator"]
             streaming = body.get("stream", False)
@@ -372,6 +378,7 @@ class Handler(BaseHTTPRequestHandler):
                 raise ApiError("生成超时（native 调用仅能在返回后检查期限）", 504, "generation_timeout")
             if streaming:
                 self.started = True
+                self.is_sse = True
                 self.close_connection = True
                 self.send_response(200)
                 self.send_header("Content-Type", "text/event-stream; charset=utf-8")
