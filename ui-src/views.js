@@ -732,8 +732,16 @@
         {
           id: 'strata', name: 'Strata', testid: 'dnp-update-strata', btnTestId: 'dnp-runtime-update-strata',
           installed: strataHasInstalled,
-          current: (strataUp && strataUp.current) || (backends && backends.strata && backends.strata.version) || '',
+          current: (strataUp && strataUp.engineOutdated)
+            ? ((strataUp.current || (backends && backends.strata && backends.strata.version) || '') + '（引擎 ' + strataUp.engineVersion + ' 待升级到 ' + strataUp.controlBuild + '）')
+            : ((strataUp && strataUp.current) || (backends && backends.strata && backends.strata.version) || ''),
           latest: (strataUp && strataUp.latest) || '',
+          engineOutdated: !!(strataUp && strataUp.engineOutdated),
+          engineVersion: (strataUp && strataUp.engineVersion) || '',
+          controlBuild: (strataUp && strataUp.controlBuild) || '',
+          updateLabel: (strataUp && strataUp.engineOutdated && strataUp.controlBuild)
+            ? ('更新引擎到 ' + strataUp.controlBuild)
+            : '',
           checked: !!(strataUp && strataUp.checked),
           available: !!(strataUp && strataUp.available),
           running: su.running,
@@ -809,10 +817,12 @@
           : (!item.installed
             ? h(Pill, { tone: 'neutral' }, '未安装')
             : (item.available
-              ? h(Btn, { label: item.latest ? ('更新到 ' + item.latest) : '安装更新', kind: 'primary', small: true, icon: 'download', 'data-testid': item.btnTestId, disabled: busy || conflict, onClick: item.onUpdate })
-              : (item.checked
-                ? h(Pill, { tone: 'ok' }, '已是最新')
-                : h(Pill, { tone: item.error ? 'err' : 'neutral' }, item.error ? '检查失败' : '未检查'))))
+              ? h(Btn, { label: item.updateLabel || (item.latest ? ('更新到 ' + item.latest) : '安装更新'), kind: 'primary', small: true, icon: 'download', 'data-testid': item.btnTestId, disabled: busy || conflict, onClick: item.onUpdate })
+              : (item.jobError
+                ? h(Btn, { label: '重试更新', kind: 'primary', small: true, icon: 'refresh', 'data-testid': item.btnTestId, disabled: busy || conflict, onClick: item.onUpdate })
+                : (item.checked
+                  ? h(Pill, { tone: 'ok' }, '已是最新')
+                  : h(Pill, { tone: item.error ? 'err' : 'neutral' }, item.error ? '检查失败' : '未检查')))))
         return h('div', { key: item.id, className: 'dnp-modal-line', 'data-testid': item.testid, style: { flexDirection: 'column', alignItems: 'stretch', gap: 0 } },
           h('div', { style: { display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: 12, width: '100%' } },
             h('div', { style: { flex: 1, minWidth: 0 } },

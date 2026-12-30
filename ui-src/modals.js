@@ -610,12 +610,55 @@
       const isArgsFlm = !!(argsDlg && !isArgsTts && argsDlg.backend === 'flm')
       const isArgsOga = !!(argsDlg && !isArgsTts && argsDlg.backend === 'amd-hybrid')
       const isArgsLlama = !!(argsDlg && !isArgsTts && !isArgsStrata && !isArgsFlm && !isArgsOga)
+      const argsSlotObj = argsDlg ? ((Array.isArray(c.slots) ? c.slots : []).find((sl) => sl && sl.id === argsDlg.id) || null) : null
+      const strataFamily = (() => {
+        if (!isArgsStrata || !argsDlg) return 'generic'
+        const hint = [argsSlotObj && argsSlotObj.model, argsSlotObj && argsSlotObj.serveModel, argsSlotObj && argsSlotObj.name, argsDlg.name, argsDlg.id].filter(Boolean).join(' ')
+        if (/qwen4|qwen-4|q4_lite/i.test(hint)) return 'qwen4'
+        if (/ling[-_.\s]*3\.?2|ling32/i.test(hint)) return 'ling'
+        if (/hy4[-_.\s]*flash|hy4/i.test(hint)) return 'hy4'
+        if (/inkling/i.test(hint)) return 'inkling'
+        if (/nemochonk/i.test(hint)) return 'nemochonk'
+        if (/qwen3\.?8|qwen3\.?6|unsloth/i.test(hint)) return 'qwen3'
+        return 'generic'
+      })()
+      const STRATA_FAMILY_LABELS = { qwen4: 'Qwen4', ling: 'Ling-3.2-Air', hy4: 'Hy4-Flash', inkling: 'Inkling', nemochonk: 'NemoChonk', qwen3: 'Qwen3', generic: '' }
+      const LLAMA_MOE_ONLY_KEYS = new Set(['n-cpu-moe', 'cpu-moe', 'moe-cache-mib', 'moe-cache-fit', 'moe-cache-host-mib', 'moe-cache-cpu-share'])
+      const LLAMA_DRAFT_ONLY_KEYS = new Set(['spec-draft-n-max', 'spec-draft-n-min', 'spec-draft-p-min', 'spec-draft-sampling', 'n-gpu-layers-draft', 'ctx-size-draft', 'cache-type-k-draft', 'cache-type-v-draft'])
+      const isParamApplicable = (item, groupId = '') => {
+        if (!item || !argsDlg) return false
+        if (isArgsStrata) {
+          if (strataFamily !== 'generic') {
+            if (Array.isArray(item.families) && !item.families.includes(strataFamily)) return false
+            if (Array.isArray(item.excludeFamilies) && item.excludeFamilies.includes(strataFamily)) return false
+          }
+          return true
+        }
+        if (isArgsLlama) {
+          const isEmbed = !!(argsSlotObj && argsSlotObj.embed === true)
+          if (isEmbed && (groupId === 'sampling' || groupId === 'adv-sampling' || groupId === 'adv-spec')) return false
+          const ml = argsDlg.modelLimits || {}
+          const confirmedDense = Number(ml.blockCount) > 0 && !(Number(ml.expertCount) > 1)
+          if (confirmedDense && LLAMA_MOE_ONLY_KEYS.has(item.key)) return false
+          if (item.key === 'no-mmproj-offload' && (!argsDlg.availableMmproj || argsDlg.disableMmproj)) return false
+          if (LLAMA_DRAFT_ONLY_KEYS.has(item.key) && (!argsDlg.availableMtp || argsDlg.disableMtp)) return false
+        }
+        return true
+      }
+      const filterParamGroups = (groups) => (Array.isArray(groups) ? groups : [])
+        .map((g) => ({ ...g, items: (g.items || []).filter((it) => isParamApplicable(it, g.id)) }))
+        .filter((g) => g.items.length > 0)
       const setArgParam = (key, val) => setModals((m) => {
         if (!m.args) return m
         const next = { ...(m.args.params || {}) }
         if (val === '' || val == null) delete next[key]
         else next[key] = String(val)
-        return { ...m, args: { ...m.args, params: next } }
+        let nextChanged = m.args.changedKeys
+        if (nextChanged && Object.prototype.hasOwnProperty.call(nextChanged, key)) {
+          nextChanged = { ...nextChanged }
+          delete nextChanged[key]
+        }
+        return { ...m, args: { ...m.args, params: next, changedKeys: nextChanged } }
       })
       const setTtsArg = (key, val) => setModals((m) => {
         if (!m.args) return m
@@ -680,10 +723,39 @@
           closeModal('args'); refresh(true); refreshMultiSlots()
         })
       }
+      const normDiffVal = (v) => (v == null ? '' : String(v).trim())
+      const changedMap = (argsDlg && argsDlg.changedKeys && typeof argsDlg.changedKeys === 'object') ? argsDlg.changedKeys : {}
+      const changedKeysList = Object.keys(changedMap)
+      const labelOfParamKey = (key) => {
+        if (key === '__raw__') return '额外命令行'
+        if (key === '__disableMmproj__') return isArgsStrata ? '视觉模块开关' : 'mmproj 开关'
+        if (key === '__disableMtp__') return 'MTP 模块开关'
+        const allGroups = [...STRATA_PARAM_GROUPS, { items: STRATA_MTP_PARAM_ITEMS }, ...PARAM_GROUPS, ...ADV_PARAM_GROUPS, ...FLM_PARAM_GROUPS, ...OGA_PARAM_GROUPS]
+        for (const g of allGroups) {
+          const hit = (g.items || []).find((it) => it && it.key === key)
+          if (hit && hit.label) return hit.label
+        }
+        return key
+      }
+      const clearHighlightKey = (argsState, key) => {
+        if (!argsState || !argsState.changedKeys || !Object.prototype.hasOwnProperty.call(argsState.changedKeys, key)) {
+          return argsState && argsState.changedKeys
+        }
+        const next = { ...argsState.changedKeys }
+        delete next[key]
+        return next
+      }
       const renderParamItem = (item) => {
         const curRaw = argsDlg && argsDlg.params ? argsDlg.params[item.key] : undefined
         const hasVal = curRaw !== undefined && curRaw !== '' && curRaw !== null
         const valStr = hasVal ? String(curRaw) : ''
+        const diff = changedMap[item.key] || null
+        const memTagBadge = item.memTag
+          ? h('span', { className: 'hc-mem-tag', 'data-testid': 'dnp-param-memtag-' + item.key }, item.memTag)
+          : null
+        const diffBadge = diff
+          ? h('span', { className: 'hc-change-badge', 'data-testid': 'dnp-param-diff-' + item.key }, '已更新 · 原 ' + (diff.before || '默认'))
+          : null
         const clearBtn = hasVal
           ? h('button', { type: 'button', className: 'hc-param-clear', title: '恢复默认', onClick: () => setArgParam(item.key, '') }, '× 默认')
           : null
@@ -706,10 +778,16 @@
             if (modelCtxMax > 0 && !base.includes(modelCtxMax)) base.push(modelCtxMax)
             return base
           })() : []
-          return h('div', { key: item.key, className: 'hc-param-cell is-wide' },
+          return h('div', {
+            key: item.key,
+            className: 'hc-param-cell is-wide' + (diff ? ' is-changed' : ''),
+            'data-param-key': item.key,
+            'data-changed': diff ? 'true' : undefined,
+          },
             h('div', { className: 'hc-param-cell-top' },
-              h('span', { className: 'hc-param-label' }, item.label, ' ', h('span', { style: { fontSize: 10.5, color: 'var(--hc-ink-3)', fontWeight: 400 } }, '(' + item.key + ')')),
+              h('span', { className: 'hc-param-label' }, item.label, ' ', h('span', { style: { fontSize: 10.5, color: 'var(--hc-ink-3)', fontWeight: 400 } }, '(' + item.key + ')'), memTagBadge),
               h('div', { className: 'hc-param-ctl' },
+                diffBadge,
                 item.allowAll ? h('button', {
                   type: 'button', className: 'hc-param-clear',
                   style: isAll ? { color: 'var(--hc-accent)', fontWeight: 700 } : undefined,
@@ -758,10 +836,15 @@
             item.hint ? h('div', { className: 'hc-param-hint' }, item.hint) : null)
         }
         if (item.kind === 'select') {
-          return h('div', { key: item.key, className: 'hc-param-cell' },
+          return h('div', {
+            key: item.key,
+            className: 'hc-param-cell' + (diff ? ' is-changed' : ''),
+            'data-param-key': item.key,
+            'data-changed': diff ? 'true' : undefined,
+          },
             h('div', { className: 'hc-param-cell-top' },
-              h('span', { className: 'hc-param-label' }, item.label),
-              clearBtn),
+              h('span', { className: 'hc-param-label' }, item.label, memTagBadge),
+              h('div', { className: 'hc-param-ctl' }, diffBadge, clearBtn)),
             h('select', {
               className: 'hc-select', style: { maxWidth: '100%' }, value: valStr,
               'data-testid': 'dnp-param-' + item.key,
@@ -769,10 +852,15 @@
             }, (item.options || []).map((opt) => h('option', { key: String(opt), value: String(opt) }, opt === '' ? '默认（无）' : String(opt)))),
             item.hint ? h('div', { className: 'hc-param-hint' }, item.hint) : null)
         }
-        return h('div', { key: item.key, className: 'hc-param-cell' },
+        return h('div', {
+          key: item.key,
+          className: 'hc-param-cell' + (diff ? ' is-changed' : ''),
+          'data-param-key': item.key,
+          'data-changed': diff ? 'true' : undefined,
+        },
           h('div', { className: 'hc-param-cell-top' },
-            h('span', { className: 'hc-param-label' }, item.label),
-            clearBtn),
+            h('span', { className: 'hc-param-label' }, item.label, memTagBadge),
+            h('div', { className: 'hc-param-ctl' }, diffBadge, clearBtn)),
           h('input', {
             type: item.kind === 'text' ? 'text' : 'number', className: 'hc-input is-mono', style: { maxWidth: '100%' },
             value: valStr, placeholder: item.placeholder != null ? ('默认 ' + item.placeholder) : '默认',
@@ -782,17 +870,17 @@
           }),
           item.hint ? h('div', { className: 'hc-param-hint' }, item.hint) : null)
       }
-      const basicGroups = isArgsStrata ? STRATA_PARAM_GROUPS : (isArgsFlm ? FLM_PARAM_GROUPS : (isArgsOga ? OGA_PARAM_GROUPS : PARAM_GROUPS))
-      const advGroups = isArgsLlama ? ADV_PARAM_GROUPS : []
-      const canAutoTune = !!(argsDlg && !isArgsTts && (isArgsStrata || String(argsDlg.backend || '').startsWith('llamacpp')))
+      const basicGroups = filterParamGroups(isArgsStrata ? STRATA_PARAM_GROUPS : (isArgsFlm ? FLM_PARAM_GROUPS : (isArgsOga ? OGA_PARAM_GROUPS : PARAM_GROUPS)))
+      const advGroups = filterParamGroups(isArgsLlama ? ADV_PARAM_GROUPS : [])
+      const canAutoTune = !!(argsDlg && !isArgsTts && !(argsSlotObj && argsSlotObj.embed === true) && !argsDlg.embed && (isArgsStrata || String(argsDlg.backend || '').startsWith('llamacpp')))
       const at = autoTune || { state: 'idle' }
       const atRunning = at.state === 'running'
       const atForThis = !!(argsDlg && at.slotId === argsDlg.id)
       const TUNE_PROFILES = [
-        { id: 'speed', label: '速度最快', hint: isArgsStrata ? '接入 Strata 原生 --tune quick --tune-allow-small，优先压缩 KV 与激进投机，最大化生成速度' : '接入 llama.cpp 原生 --fit on，收紧显存余量并偏重生成速度与高投机深度' },
-        { id: 'balanced', label: '能力均衡', hint: isArgsStrata ? '接入 Strata 原生 --tune quick 校准，在显存安全余量内平衡速度与输出精度' : '接入 llama.cpp 原生 --fit on，在显存安全余量内兼顾生成与预填充速度' },
-        { id: 'quality', label: '质量最优', hint: isArgsStrata ? '接入 Strata 原生 --tune thorough 校准，优先无损 FP16 KV 与保守确定性设置' : '接入 llama.cpp 原生 --fit on，优先无损 F16 KV 缓存与保守投机深度' },
-        { id: 'longctx', label: '长上下文', hint: isArgsStrata ? '接入 Strata 原生 --tune quick + --kv-grow 动态 KV，拉高上下文并偏重预填充吞吐' : '接入 llama.cpp 原生 --fit on + --fit-ctx，拉高上下文并优先高压缩 KV 与预填充速度' },
+        { id: 'speed', label: '速度最快', hint: isArgsStrata ? '接入 Strata 原生 --tune quick --tune-allow-small，优先压缩 KV 与激进投机，最大化生成速度' : '接入原生 llama-fit-params + MoE --moe-cache-fit 规划起点，并做去重实测；收紧显存余量、偏重生成速度' },
+        { id: 'balanced', label: '能力均衡', hint: isArgsStrata ? '接入 Strata 原生 --tune quick 校准，在显存安全余量内平衡速度与输出精度' : '接入原生 llama-fit-params + MoE --moe-cache-fit 规划起点，在显存安全余量内平衡生成与预填充速度' },
+        { id: 'quality', label: '质量最优', hint: isArgsStrata ? '接入 Strata 原生 --tune thorough 校准，优先无损 FP16 KV 与保守确定性设置' : '接入原生 llama-fit-params 规划起点，优先无损 F16 KV 缓存与保守投机深度' },
+        { id: 'longctx', label: '长上下文', hint: isArgsStrata ? '接入 Strata 原生 --tune quick + --kv-grow 动态 KV，拉高上下文并偏重预填充吞吐' : '接入原生 llama-fit-params 规划长上下文起点，优先高压缩 KV 与预填充吞吐' },
         { id: 'custom', label: '当前配置', hint: '锁定已保存的上下文、KV 量化、思考/推理力度、投机等设定，仅对其余未锁定项做原生校准与稳态微调（修改参数后请先点「保存」）' },
       ]
       const curProfile = ['speed', 'balanced', 'quality', 'longctx', 'custom'].includes(String(argsDlg && argsDlg.tuneProfile || ''))
@@ -850,26 +938,59 @@
               ? h('div', { className: 'hc-autotune-row', style: { color: 'var(--hc-ok)', fontSize: 11.5 } },
                 h('span', null, '✓ ' + (at.line || '已完成自动寻优并写入配置')),
                 h(Btn, {
-                  label: '回填到表单', kind: 'ok', small: true,
+                  label: '回填到表单', kind: 'ok', small: true, 'data-testid': 'dnp-args-autotune-fillback',
                   onClick: () => {
                     const latestSlot = (Array.isArray(c.slots) ? c.slots : []).find((sl) => sl && sl.id === argsDlg.id)
-                    if (latestSlot) {
-                      setModals((m) => ({
-                        ...m,
-                        args: {
-                          ...m.args,
-                          disableMmproj: !!latestSlot.disableMmproj,
-                          disableMtp: !!latestSlot.disableMtp,
-                          mmproj: String(latestSlot.mmproj || ''),
-                          mtp: String(latestSlot.mtp || ''),
-                          availableMmproj: String(latestSlot.availableMmproj || latestSlot.mmproj || ''),
-                          availableMtp: String(latestSlot.availableMtp || latestSlot.mtp || ''),
-                          modelLimits: latestSlot.modelLimits && typeof latestSlot.modelLimits === 'object' ? { ...latestSlot.modelLimits } : m.args.modelLimits,
-                          params: { ...(latestSlot.preset || {}) },
-                          raw: Array.isArray(latestSlot.extraArgs) ? latestSlot.extraArgs.join(' ') : '',
-                        },
-                      }))
+                    if (!latestSlot) return
+                    const oldParams = argsDlg.params || {}
+                    const nextParams = { ...(latestSlot.preset || {}) }
+                    const oldRaw = normDiffVal(argsDlg.raw)
+                    const nextRaw = Array.isArray(latestSlot.extraArgs) ? latestSlot.extraArgs.join(' ').trim() : ''
+                    const changed = {}
+                    const keySet = new Set([...Object.keys(oldParams), ...Object.keys(nextParams)])
+                    for (const k of keySet) {
+                      const before = normDiffVal(oldParams[k])
+                      const after = normDiffVal(nextParams[k])
+                      if (before !== after) changed[k] = { before, after, label: labelOfParamKey(k) }
                     }
+                    if (oldRaw !== nextRaw) changed.__raw__ = { before: oldRaw, after: nextRaw, label: labelOfParamKey('__raw__') }
+                    if (!!argsDlg.disableMmproj !== !!latestSlot.disableMmproj) {
+                      changed.__disableMmproj__ = {
+                        before: argsDlg.disableMmproj ? '关闭' : '开启',
+                        after: latestSlot.disableMmproj ? '关闭' : '开启',
+                        label: labelOfParamKey('__disableMmproj__'),
+                      }
+                    }
+                    if (!!argsDlg.disableMtp !== !!latestSlot.disableMtp) {
+                      changed.__disableMtp__ = {
+                        before: argsDlg.disableMtp ? '关闭' : '开启',
+                        after: latestSlot.disableMtp ? '关闭' : '开启',
+                        label: labelOfParamKey('__disableMtp__'),
+                      }
+                    }
+                    const rawKeySet = new Set(['__raw__', ...advGroups.flatMap((g) => (g.items || []).map((it) => it.key))])
+                    const cKeys = Object.keys(changed)
+                    const hasRawChange = cKeys.some((k) => rawKeySet.has(k))
+                    const hasGuiChange = cKeys.some((k) => !rawKeySet.has(k))
+                    const nextMode = (!hasGuiChange && hasRawChange) ? 'raw' : argsDlg.mode
+                    setModals((m) => ({
+                      ...m,
+                      args: {
+                        ...m.args,
+                        mode: nextMode,
+                        disableMmproj: !!latestSlot.disableMmproj,
+                        disableMtp: !!latestSlot.disableMtp,
+                        mmproj: String(latestSlot.mmproj || ''),
+                        mtp: String(latestSlot.mtp || ''),
+                        availableMmproj: String(latestSlot.availableMmproj || latestSlot.mmproj || ''),
+                        availableMtp: String(latestSlot.availableMtp || latestSlot.mtp || ''),
+                        modelLimits: latestSlot.modelLimits && typeof latestSlot.modelLimits === 'object' ? { ...latestSlot.modelLimits } : m.args.modelLimits,
+                        params: nextParams,
+                        raw: nextRaw,
+                        changedKeys: changed,
+                        fillBackInfo: { count: cKeys.length, at: Date.now() },
+                      },
+                    }))
                   },
                 }))
               : null,
@@ -922,18 +1043,34 @@
         let ramSub = ''
         if (isArgsStrata) {
           const kvKind = String(p['kv-quant'] || 'int8').trim().toLowerCase()
+          const kvResident = String(p['kv-mode'] || '').trim().toLowerCase() === 'resident'
+          const userReserveMB = Number(p['vram-reserve-mib']) >= 128 ? Math.floor(Number(p['vram-reserve-mib'])) : 700
+          const ramKeepGib = Number(p['ram-keep-gib']) > 0 ? Number(p['ram-keep-gib']) : 0
+          const pleIo = String(p['ple-io'] || 'direct').trim().toLowerCase()
+          const pleRamMB = (pleIo === 'ram' || pleIo === 'anon') ? 11500 : 0
+          const convCacheMB = (p['conversation-cache-mib'] != null && p['conversation-cache-mib'] !== '' && Number.isFinite(Number(p['conversation-cache-mib'])))
+            ? Math.max(0, Math.round(Number(p['conversation-cache-mib'])))
+            : 2048
           const bytesPerCell = kvKind === 'fp16' ? 2112 : (kvKind === 'q4_0' ? 544 : (kvKind === 'k8v4' ? 816 : 1056))
           kvMB = Math.round((ctxVal * parVal * bytesPerCell) / (1024 * 1024))
           const overheadMB = 950
-          const totalNeedMB = modelMB + kvMB + visionMB + mtpMB + overheadMB
-          const vramCapMB = Math.round(vramDenomMB * 0.94)
-          const fixedGpuMB = Math.round(kvMB + visionMB + mtpMB + overheadMB + Math.min(modelMB, 4600))
+          const gpuKvMB = kvResident ? 0 : kvMB
+          const totalNeedMB = modelMB + gpuKvMB + visionMB + mtpMB + overheadMB
+          const vramCapMB = Math.max(1024, vramDenomMB - userReserveMB)
+          const fixedGpuMB = Math.round(gpuKvMB + visionMB + mtpMB + overheadMB + Math.min(modelMB, 4600))
           estVramMB = Math.min(totalNeedMB, Math.max(fixedGpuMB, vramCapMB))
           if (estVramMB > vramDenomMB) estVramMB = Math.min(totalNeedMB, vramDenomMB + Math.round((fixedGpuMB - vramDenomMB) * 0.5))
           const spillMB = Math.max(0, totalNeedMB - estVramMB)
-          estRamMB = spillMB + 1200
-          vramSub = 'KV ' + fmtMb(kvMB) + '（' + kvKind + '）' + (visionMB ? ' · 视觉 ' + fmtMb(visionMB) : '') + (mtpMB ? ' · MTP ' + fmtMb(mtpMB) : '')
-          ramSub = (spillMB > 0 ? ('冷专家溢出 ' + fmtMb(spillMB) + ' · ') : '') + (sysRamFreeMB > 0 ? ('系统当前剩余 ' + fmtMb(sysRamFreeMB)) : ('内存池上限 ' + fmtMb(ramDenomMB)))
+          estRamMB = spillMB + (kvResident ? kvMB : 0) + pleRamMB + convCacheMB + 1200
+          const effRamCapMB = ramKeepGib > 0 ? Math.max(4096, sysRamTotalMB - Math.round(ramKeepGib * 1024)) : ramDenomMB
+          vramSub = (kvResident ? 'KV 常驻内存' : ('KV ' + fmtMb(kvMB) + '（' + kvKind + '）'))
+            + ' · 预留 ' + userReserveMB + ' MB'
+            + (visionMB ? ' · 视觉 ' + fmtMb(visionMB) : '')
+            + (mtpMB ? ' · MTP ' + fmtMb(mtpMB) : '')
+          ramSub = (pleRamMB ? ('PLE ' + fmtMb(pleRamMB) + ' · ') : '')
+            + (kvResident ? ('KV 常驻 ' + fmtMb(kvMB) + ' · ') : '')
+            + (convCacheMB ? ('对话缓存≤' + fmtMb(convCacheMB) + ' · ') : '')
+            + (ramKeepGib > 0 ? ('保留系统 ' + ramKeepGib + 'G（限 ~' + fmtMb(effRamCapMB) + '）') : (sysRamFreeMB > 0 ? ('系统当前剩余 ' + fmtMb(sysRamFreeMB)) : ('内存池上限 ' + fmtMb(ramDenomMB))))
         } else if (isArgsLlama) {
           const ml = (argsDlg && argsDlg.modelLimits) || {}
           const blocks = Number(ml.blockCount) > 0 ? Number(ml.blockCount) : 32
@@ -989,10 +1126,51 @@
                 h('span', { className: 'hc-progress-fill is-ram', style: ramFillStyle })),
               h('div', { className: 'hc-meter-sub' }, ramSub))))
       })() : null
+      const rawTabKeySet = new Set(['__raw__', ...advGroups.flatMap((g) => (g.items || []).map((it) => it.key))])
+      const guiChangedCount = changedKeysList.filter((k) => !rawTabKeySet.has(k)).length
+      const rawChangedCount = changedKeysList.filter((k) => rawTabKeySet.has(k)).length
+      const fillBackBanner = (argsDlg && argsDlg.fillBackInfo)
+        ? h('div', { className: 'hc-fillback-summary', 'data-testid': 'dnp-args-fillback-summary' },
+          h('div', { className: 'hc-autotune-row' },
+            h('span', { className: 'hc-fillback-title' },
+              argsDlg.fillBackInfo.count > 0
+                ? ('✓ 已回填 ' + argsDlg.fillBackInfo.count + ' 项变更（绿色高亮标注）')
+                : '已核对最新配置，当前表单无新增变更项'),
+            argsDlg.fillBackInfo.count > 0 && changedKeysList.length > 0
+              ? h(Btn, {
+                label: '清除高亮', kind: 'ghost', small: true, 'data-testid': 'dnp-args-clear-highlights',
+                onClick: () => setModals((m) => (m.args ? { ...m, args: { ...m.args, changedKeys: {}, fillBackInfo: null } } : m)),
+              })
+              : h('button', {
+                type: 'button', className: 'hc-param-clear',
+                onClick: () => setModals((m) => (m.args ? { ...m, args: { ...m.args, fillBackInfo: null } } : m)),
+              }, '× 关闭')),
+          changedKeysList.length > 0
+            ? h('div', { className: 'hc-change-chips' },
+              changedKeysList.map((k) => {
+                const d = changedMap[k]
+                const inRaw = rawTabKeySet.has(k)
+                return h('button', {
+                  key: k, type: 'button', className: 'hc-change-chip',
+                  'data-testid': 'dnp-fillback-chip-' + k,
+                  onClick: () => {
+                    if (inRaw && argsDlg.mode !== 'raw') setModals((m) => (m.args ? { ...m, args: { ...m.args, mode: 'raw' } } : m))
+                    else if (!inRaw && argsDlg.mode === 'raw') setModals((m) => (m.args ? { ...m, args: { ...m.args, mode: 'gui' } } : m))
+                    if (typeof document !== 'undefined' && typeof document.querySelector === 'function') {
+                      setTimeout(() => {
+                        const el = document.querySelector('[data-param-key="' + k + '"]')
+                        if (el && typeof el.scrollIntoView === 'function') el.scrollIntoView({ behavior: 'smooth', block: 'center' })
+                      }, 30)
+                    }
+                  },
+                }, (d.label || k) + ': ' + (d.before || '默认') + ' → ' + (d.after || '默认'))
+              }))
+            : null)
+        : null
       const argsModal = h(Modal, {
         open: !!argsDlg,
         title: '模型启动参数',
-        sub: argsDlg ? (argsDlg.name + ' · ' + (isArgsTts ? 'ONNX TTS 引擎' : (isArgsStrata ? 'Strata 引擎' : (isArgsFlm ? 'FastFlowLM NPU 引擎' : (isArgsOga ? 'AMD OGA 混合引擎' : 'llama.cpp 引擎')))) + ' · 留空使用默认值') : '',
+        sub: argsDlg ? (argsDlg.name + ' · ' + (isArgsTts ? 'ONNX TTS 引擎' : (isArgsStrata ? ('Strata 引擎' + (STRATA_FAMILY_LABELS[strataFamily] ? (' · ' + STRATA_FAMILY_LABELS[strataFamily] + '（已隐藏不适用项）') : '')) : (isArgsFlm ? 'FastFlowLM NPU 引擎' : (isArgsOga ? 'AMD OGA 混合引擎' : 'llama.cpp 引擎')))) + ' · 留空使用默认值') : '',
         icon: 'sliders',
         width: isArgsTts ? 520 : 660,
         testid: 'dnp-args-modal',
@@ -1051,10 +1229,15 @@
               h(Btn, { label: '打开目录', kind: 'secondary', small: true, icon: 'folder', disabled: busy, onClick: () => post('tts/open-dir', {}, '打开 TTS 目录') })))
           : h(React.Fragment, null,
           atBar,
+          fillBackBanner,
           footprintBar,
           h('div', { className: 'hc-subtabs' },
-            h('button', { type: 'button', className: 'hc-subtab', 'data-testid': 'dnp-args-tab-gui', 'aria-pressed': argsDlg.mode !== 'raw', onClick: () => setModals((m) => ({ ...m, args: { ...m.args, mode: 'gui' } })) }, '常用参数'),
-            h('button', { type: 'button', className: 'hc-subtab', 'data-testid': 'dnp-args-tab-raw', 'aria-pressed': argsDlg.mode === 'raw', onClick: () => setModals((m) => ({ ...m, args: { ...m.args, mode: 'raw' } })) }, isArgsLlama ? '高级与命令行' : '高级命令行')),
+            h('button', { type: 'button', className: 'hc-subtab', 'data-testid': 'dnp-args-tab-gui', 'aria-pressed': argsDlg.mode !== 'raw', onClick: () => setModals((m) => ({ ...m, args: { ...m.args, mode: 'gui' } })) },
+              '常用参数',
+              guiChangedCount > 0 ? h('span', { className: 'hc-subtab-badge' }, String(guiChangedCount)) : null),
+            h('button', { type: 'button', className: 'hc-subtab', 'data-testid': 'dnp-args-tab-raw', 'aria-pressed': argsDlg.mode === 'raw', onClick: () => setModals((m) => ({ ...m, args: { ...m.args, mode: 'raw' } })) },
+              isArgsLlama ? '高级与命令行' : '高级命令行',
+              rawChangedCount > 0 ? h('span', { className: 'hc-subtab-badge' }, String(rawChangedCount)) : null)),
           argsDlg.mode === 'raw'
             ? h('div', { style: { display: 'flex', flexDirection: 'column', gap: 14 } },
               advGroups.map((g) => h('div', { key: g.id, className: 'hc-param-group' },
@@ -1062,15 +1245,21 @@
                   h('span', { className: 'hc-param-group-title' }, g.title),
                   g.desc ? h('span', { className: 'hc-param-group-desc' }, g.desc) : null),
                 h('div', { className: 'hc-param-grid' }, g.items.map(renderParamItem)))),
-              h('div', { className: 'hc-param-group' },
+              h('div', {
+                className: 'hc-param-group' + (changedMap.__raw__ ? ' is-changed' : ''),
+                'data-param-key': '__raw__',
+                'data-changed': changedMap.__raw__ ? 'true' : undefined,
+              },
                 h('div', { className: 'hc-param-group-head' },
                   h('span', { className: 'hc-param-group-title' }, '额外命令行参数（extraArgs）'),
-                  h('span', { className: 'hc-param-group-desc' }, '优先级高于上方图形化参数')),
+                  changedMap.__raw__
+                    ? h('span', { className: 'hc-change-badge', 'data-testid': 'dnp-param-diff-__raw__' }, '已更新 · 原 ' + (changedMap.__raw__.before || '默认'))
+                    : h('span', { className: 'hc-param-group-desc' }, '优先级高于上方图形化参数')),
                 h('input', {
                   className: 'hc-input is-mono', style: { maxWidth: '100%' },
                   value: argsDlg.raw,
                   placeholder: isArgsStrata ? '空格分隔，例如：--effort high --parallel 2' : (isArgsFlm ? '空格分隔，例如：--pmode performance' : '空格分隔，例如：--flash-attn on --cache-type-k q8_0'),
-                  onChange: (e) => setModals((m) => ({ ...m, args: { ...m.args, raw: e.target.value } })),
+                  onChange: (e) => setModals((m) => (m.args ? { ...m, args: { ...m.args, raw: e.target.value, changedKeys: clearHighlightKey(m.args, '__raw__') } } : m)),
                 })))
             : h('div', { style: { display: 'flex', flexDirection: 'column', gap: 14 } },
               (isArgsLlama || isArgsStrata) ? (() => {
@@ -1081,7 +1270,7 @@
                 const mtpEnabled = !argsDlg.disableMtp
                 const mmprojFile = String(argsDlg.availableMmproj || argsDlg.mmproj || '').split(/[\\/]/).pop()
                 const mtpFile = String(argsDlg.availableMtp || argsDlg.mtp || '').split(/[\\/]/).pop()
-                const activeMtpItems = isArgsStrata ? STRATA_MTP_PARAM_ITEMS : MTP_PARAM_ITEMS
+                const activeMtpItems = (isArgsStrata ? STRATA_MTP_PARAM_ITEMS : MTP_PARAM_ITEMS).filter((it) => isParamApplicable(it, 'adv-spec'))
                 const mtpSetCount = activeMtpItems.filter((it) => {
                   const v = argsDlg.params && argsDlg.params[it.key]
                   return v !== undefined && v !== null && String(v).trim() !== ''
@@ -1096,9 +1285,15 @@
                     h('span', { className: 'hc-param-group-desc' }, '仅在检测到同目录或已配置模块文件时展示对应开关与参数')),
                   h('div', { className: 'hc-form-rows' },
                     hasMmprojModule ? h(React.Fragment, null,
-                      h('div', { className: 'hc-form-row', 'data-testid': 'dnp-args-mmproj-row' },
+                      h('div', {
+                        className: 'hc-form-row' + (changedMap.__disableMmproj__ ? ' is-changed' : ''),
+                        'data-testid': 'dnp-args-mmproj-row',
+                        'data-param-key': '__disableMmproj__',
+                        'data-changed': changedMap.__disableMmproj__ ? 'true' : undefined,
+                      },
                         h('div', null,
-                          h('div', { className: 'hc-form-label' }, isArgsStrata ? '加载视觉模块（Vision / mmproj）' : '加载 mmproj 视觉投影模块'),
+                          h('div', { className: 'hc-form-label' }, isArgsStrata ? '加载视觉模块（Vision / mmproj）' : '加载 mmproj 视觉投影模块',
+                            changedMap.__disableMmproj__ ? h('span', { className: 'hc-change-badge', style: { marginLeft: 6 } }, '已更新 · 原 ' + changedMap.__disableMmproj__.before) : null),
                           h('div', { className: 'hc-form-hint' }, mmprojEnabled
                             ? ('模块文件：' + mmprojFile)
                             : ('已禁用：' + mmprojFile + '（关闭可省显存并禁用识图）'))),
@@ -1106,15 +1301,21 @@
                           id: 'dnp-args-enable-mmproj',
                           checked: mmprojEnabled,
                           disabled: busy,
-                          onChange: (on) => setModals((m) => (m.args ? { ...m, args: { ...m.args, disableMmproj: !on } } : m)),
+                          onChange: (on) => setModals((m) => (m.args ? { ...m, args: { ...m.args, disableMmproj: !on, changedKeys: clearHighlightKey(m.args, '__disableMmproj__') } } : m)),
                         })),
                       !isArgsStrata && mmprojEnabled && MMPROJ_OFFLOAD_ITEM
                         ? h('div', { className: 'hc-param-grid', style: { paddingTop: 4 } }, renderParamItem(MMPROJ_OFFLOAD_ITEM))
                         : null) : null,
                     hasMtpModule ? h(React.Fragment, null,
-                      h('div', { className: 'hc-form-row', 'data-testid': 'dnp-args-mtp-row' },
+                      h('div', {
+                        className: 'hc-form-row' + (changedMap.__disableMtp__ ? ' is-changed' : ''),
+                        'data-testid': 'dnp-args-mtp-row',
+                        'data-param-key': '__disableMtp__',
+                        'data-changed': changedMap.__disableMtp__ ? 'true' : undefined,
+                      },
                         h('div', null,
-                          h('div', { className: 'hc-form-label' }, '加载 MTP 投机解码模块'),
+                          h('div', { className: 'hc-form-label' }, '加载 MTP 投机解码模块',
+                            changedMap.__disableMtp__ ? h('span', { className: 'hc-change-badge', style: { marginLeft: 6 } }, '已更新 · 原 ' + changedMap.__disableMtp__.before) : null),
                           h('div', { className: 'hc-form-hint' }, mtpEnabled
                             ? ('模块文件：' + mtpFile)
                             : ('已禁用：' + mtpFile + '（关闭后不挂载草稿模型及 MTP 参数）'))),
@@ -1124,7 +1325,7 @@
                           disabled: busy,
                           onChange: (on) => setModals((m) => (m.args ? {
                             ...m,
-                            args: { ...m.args, disableMtp: !on, mtpParamsOpen: on ? true : false },
+                            args: { ...m.args, disableMtp: !on, mtpParamsOpen: on ? true : false, changedKeys: clearHighlightKey(m.args, '__disableMtp__') },
                           } : m)),
                         })),
                       mtpEnabled

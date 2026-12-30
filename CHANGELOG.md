@@ -3,6 +3,24 @@
 本文件遵循 [Keep a Changelog](https://keepachangelog.com/zh-CN/1.1.0/) 的结构，版本号遵循 [SemVer](https://semver.org/lang/zh-CN/)。
 
 
+## 未发布（2026-12-30）— 显存/内存饱和拦截、双框架自动调优重构与 Strata 更新修复
+
+- **通用显存 / 内存饱和启动拦截（`2c2bb97`）**：
+  - 新增框架无关的 `lib/resource-guard.mjs` 饱和启动守卫，在 `NpuSupervisor`（`beforeEnsure` / `beforeModelLoad`）、`ResourceLeaseManager`（`planPlacement` / `pump` / `acquire`，含零显存后端）与 `index.js` 生效；显存或内存触顶时直接拒绝拉起其他框架/模型（HTTP 507）。
+  - 修复过期 GPU 缓存误锁、Router 槽位自拦截与 `lastError` 残留、`isZeroGpu` 异步探测、`minFreeVramMB` 对齐及 `sd-cpp` CUDA `gpuId` 等问题。
+- **Strata / ONNX 模型库配套与 PTC 桥接加固（`f923512`）**：
+  - 保留 Strata `tokenizer/`、Loop/DFlash/MTP 附属件、Engram 表及 ONNX `.onnx.data` 外部权重与子目录结构。
+  - 支持跨框架固定槽位（`backendPinned`）、Strata 目录体积与显存/内存溢出估算、PTC 工具调用桥接修复（URL 注释保护、流式非 JS 代码块防卡死）与 Strata 冷启动 `applyStrataServeOverrides` 持久化。
+- **Strata 自动调优与参数 UI 增强**：
+  - 补齐 Qwen4 / Strata 真实内存与推理控制参数（`ram-keep-gib`、`conversation-cache-mib`、`kv-mode`、`vram-reserve-mib`、`prefill-batch`、`ple-io`、`prefill-cpu-share`、`kv-quant: q4_0/fp8`、`effort: off/xhigh`、`draft-vocab`），兼容换算遗留 `ram-budget-gib`。
+  - 新增按模型家族自动隐藏冲突参数（Qwen4 / Ling / Hy4 / llama.cpp 稠密与嵌入槽位）；回填自动调优结果后高亮变更项、显示变更摘要跳转条、字段原值徽标与显存/内存占用标签。
+- **llama.cpp 自动调优重构与原生适配接入**：
+  - 接入原生 `llama-fit-params` 起点规划与逐设备显存估算；全链路支持 `--moe-cache-fit` 与 `--moe-cache-host-mib`（`lib/slot-params.mjs`、`lib/router-agent.mjs`、`lib/supervisor.mjs` 与 UI）。
+  - 修复 `scripts/auto-tune.mjs` 评分公式在小模型上被 Prefill 反向主导的问题（改为相对归一化评分）、增加候选去重缓存、纯 GPU 稠密模型跳过 CPU `threads` 噪声扫描、压测显式传 `--fit off` 避免暗改参数、补全 `--mmproj` / `--no-mmproj-offload` / `parallel` / 部分 `-ngl` 透传、拦截 `embed` 槽位并清理孤立 MTP/MoE 写回键。
+- **Strata 运行时更新退出码 7 与版本分裂修复**：
+  - 修复 `strataUpdateFailureReason` 识别退出码 `7` 及 Strata 0.1.98 的 `NOT changed: a running Strata server...` 提示并保留真实错误行；在 `index.js` 中为 Strata 更新与 Strata 自动寻优增加双向并发互斥（HTTP 409）。
+  - 修复 `probeStrata`（`detectStrataComponentVersions`）同时探测 Control 与 Engine 组件版本：当 Control 已更新但 Engine 仍停在旧版时不再误报「已是最新」，前端展示「更新引擎到 X」并在更新失败时提供「重试更新」按钮。
+
 ## 0.1.0（2026-12-29）— 燧心 4.0 正式发布版（全面安全审查、全模态工坊与双镜像增强）
 
 - **核心稳定性与安全加固**：

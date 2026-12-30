@@ -17,6 +17,7 @@ import net from 'node:net'
 import path from 'node:path'
 import { spawn, execFileSync } from 'node:child_process'
 import { publicSlot } from '../lib/config.mjs'
+import { strataSlotLaunchArgs, applyStrataServeOverrides, detectStrataFamily } from '../lib/strata-service.mjs'
 
 const DEFAULT_NPU_CFG = path.join(os.homedir(), '.dsh', 'dsh-npu.json')
 const DEFAULT_STRATA_CFG = path.join(process.env.LOCALAPPDATA || path.join(os.homedir(), 'AppData', 'Local'), 'Strata', 'launch', 'dsh-chat-strata-cuda.json')
@@ -269,13 +270,19 @@ function buildStrataCandidates(profile, hasMtp, includeSpec0, slot, hwOpts = {})
   const totalRamGib = Number(hwOpts.totalRamGib) || (os.totalmem() / (1024 ** 3))
   const gpu = hwOpts.gpu || null
   const isLargeCtx = baseCtx >= 65536
-  // 仅当系统内存 >= 24 GiB 且上下文 >= 64K 时启用 --kv-resident 20480（把完整 KV 放锁页内存、显存腾给 MoE 专家）
-  const canKvResident = isLargeCtx && totalRamGib >= 24
+  const spAll = (slot && slot.preset && typeof slot.preset === 'object') ? slot.preset : {}
+  const userRamKeep = Number(spAll['ram-keep-gib']) > 0 ? Number(spAll['ram-keep-gib']) : 0
+  const userRamBudget = Number(spAll['ram-budget-gib']) > 0 ? Number(spAll['ram-budget-gib']) : 0
+  const effectiveRamLimitGib = userRamKeep > 0
+    ? Math.max(8, totalRamGib - userRamKeep)
+    : (userRamBudget > 0 ? userRamBudget : totalRamGib)
+  // 仅当有效可用内存预算 >= 48 GiB 且上下文 >= 64K 时才自动探测 --kv-resident 20480（避免撑爆用户的内存限制）
+  const canKvResident = isLargeCtx && effectiveRamLimitGib >= 48
   // 中小显存卡（<= 20 GiB）：无显示副卡（空闲占用 < 512 MiB）可把显存预留从默认 700 压到 320 MiB；有桌面占用压到 512 MiB
   const optReserve = (gpu && gpu.total <= 20480) ? (gpu.used < 512 ? 320 : 512) : 0
 
   if (profile === 'custom') {
-    const sp = (slot && slot.preset && typeof slot.preset === 'object') ? slot.preset : {}
+    const sp = spAll
     const userPar = Number.isInteger(Number(sp.parallel)) && Number(sp.parallel) >= 1 ? Number(sp.parallel) : 1
     const userKv = String(sp['kv-quant'] || '').trim().toLowerCase()
     const kv = userKv || 'k8v4'
@@ -284,21 +291,40 @@ function buildStrataCandidates(profile, hasMtp, includeSpec0, slot, hwOpts = {})
     const spec = !hasMtp ? 0 : (userSpec !== null ? userSpec : 2)
     const userOv = sp['adapt-overlap'] === '0' || sp['adapt-overlap'] === '1' ? String(sp['adapt-overlap']) : ''
     const primaryOv = userOv || '1'
-    // 在严格锁定用户已设上下文/KV/MTP/并行度的前提下，自动对比：弹性 KV、压低显存预留、KV 内存流式常驻（把显存让给专家）
-    const out = [
-      { label: `cur_p${userPar}_${kv}_grow_spec${spec}_ov${primaryOv}`, parallel: userPar, kv, spec, overlap: primaryOv, kvGrow: true, kvResident: 0, vramReserve: 0 },
-    ]
-    if (optReserve) {
-      out.push({ label: `cur_p${userPar}_${kv}_grow_r${optReserve}_spec${spec}_ov${primaryOv}`, parallel: userPar, kv, spec, overlap: primaryOv, kvGrow: true, kvResident: 0, vramReserve: optReserve })
+    const userKvMode = String(sp['kv-mode'] || '').trim().toLowerCase()
+    const userResRaw = sp['vram-reserve-mib']
+    const userRes = userResRaw != null && userResRaw !== '' && Number.isInteger(Number(userResRaw)) && Number(userResRaw) >= 128
+      ? Math.floor(Number(userResRaw))
+      : 0
+    // 若用户已显式指定 vram-reserve-mib，则在 custom 档位锁定它，不再压低到 320 MiB
+    const exploreReserve = userRes > 0 ? userRes : optReserve
+    const baseKvGrow = userKvMode === 'resident' ? false : true
+    const baseKvResident = userKvMode === 'resident' ? 20480 : 0
+    const baseTag = (baseKvResident ? 'res20k' : 'grow') + (userRes ? '_r' + userRes : '')
+    // 在严格锁定用户已设上下文/KV/MTP/并行度/显存预留/内存限制的前提下对比调优项
+    const seen = new Set()
+    const out = []
+    const pushCand = (cand) => {
+      const k = `${cand.parallel}|${cand.kv}|${cand.spec}|${cand.overlap}|${cand.kvGrow ? 1 : 0}|${cand.kvResident}|${cand.vramReserve}`
+      if (seen.has(k)) return
+      seen.add(k)
+      out.push(cand)
+    }
+    pushCand({ label: `cur_p${userPar}_${kv}_${baseTag}_spec${spec}_ov${primaryOv}`, parallel: userPar, kv, spec, overlap: primaryOv, kvGrow: baseKvGrow, kvResident: baseKvResident, vramReserve: userRes })
+    if (!userRes) {
+      pushCand({ label: `cur_p${userPar}_${kv}_grow_spec${spec}_ov${primaryOv}`, parallel: userPar, kv, spec, overlap: primaryOv, kvGrow: true, kvResident: 0, vramReserve: 0 })
+      if (optReserve) {
+        pushCand({ label: `cur_p${userPar}_${kv}_grow_r${optReserve}_spec${spec}_ov${primaryOv}`, parallel: userPar, kv, spec, overlap: primaryOv, kvGrow: true, kvResident: 0, vramReserve: optReserve })
+      }
     }
     if (canKvResident) {
-      out.push({ label: `cur_p${userPar}_${kv}_res20k${optReserve ? '_r' + optReserve : ''}_spec${spec}_ov${primaryOv}`, parallel: userPar, kv, spec, overlap: primaryOv, kvGrow: false, kvResident: 20480, vramReserve: optReserve })
+      pushCand({ label: `cur_p${userPar}_${kv}_res20k${exploreReserve ? '_r' + exploreReserve : ''}_spec${spec}_ov${primaryOv}`, parallel: userPar, kv, spec, overlap: primaryOv, kvGrow: false, kvResident: 20480, vramReserve: exploreReserve })
     }
     if (!userOv) {
-      out.push({ label: `cur_p${userPar}_${kv}_grow_spec${spec}_ov0`, parallel: userPar, kv, spec, overlap: '0', kvGrow: true, kvResident: 0, vramReserve: optReserve })
+      pushCand({ label: `cur_p${userPar}_${kv}_grow_spec${spec}_ov0`, parallel: userPar, kv, spec, overlap: '0', kvGrow: true, kvResident: 0, vramReserve: exploreReserve })
     }
     if (hasMtp && userSpec === null) {
-      out.push({ label: `cur_p${userPar}_${kv}_grow_spec3_ov${primaryOv}`, parallel: userPar, kv, spec: 3, overlap: primaryOv, kvGrow: true, kvResident: 0, vramReserve: optReserve })
+      pushCand({ label: `cur_p${userPar}_${kv}_grow_spec3_ov${primaryOv}`, parallel: userPar, kv, spec: 3, overlap: primaryOv, kvGrow: true, kvResident: 0, vramReserve: exploreReserve })
     }
     return out.slice(0, 5)
   }
@@ -383,7 +409,35 @@ function scoreStrataResult(profile, avgDecode, prefillTps, params, expertHit) {
   return Math.round(s * 1000) / 1000
 }
 
-async function runNativeStrataTune(ctrl, npu, slot, opts, dataRoot) {
+function pushFlagIfAbsent(arr, flag, value) {
+  if (arr.includes(flag)) return
+  arr.push(flag, String(value))
+}
+
+function appendSlotFlags(cliArgs, slot, profile) {
+  const sp = (slot && slot.preset && typeof slot.preset === 'object') ? slot.preset : {}
+  if (profile === 'custom') {
+    const tokens = strataSlotLaunchArgs(slot)
+    for (let i = 0; i < tokens.length; i += 1) {
+      const tok = String(tokens[i])
+      if (tok.startsWith('--') && i + 1 < tokens.length && !String(tokens[i + 1]).startsWith('--')) {
+        pushFlagIfAbsent(cliArgs, tok, tokens[i + 1])
+        i += 1
+      } else if (!cliArgs.includes(tok)) {
+        cliArgs.push(tok)
+      }
+    }
+    return
+  }
+  // 非 custom 档位也保留用户的硬性资源预算与 PLE/MTP 禁用约束
+  for (const key of ['ram-budget-gib', 'vram-budget-gib', 'expert-vram', 'cpu-coexec', 'ple']) {
+    const v = sp[key]
+    if (v != null && String(v).trim() !== '') pushFlagIfAbsent(cliArgs, '--' + key, String(v).trim())
+  }
+  if (slot && slot.disableMtp === true) pushFlagIfAbsent(cliArgs, '--draft-tokens', '0')
+}
+
+async function runNativeStrataTune(ctrl, npu, slot, opts, dataRoot, pub) {
   if (!opts.nativeTune || !slot || !slot.model) return { ran: false, ok: false, reason: 'skip' }
   const meta = PROFILE_META[opts.profile] || PROFILE_META.balanced
   const launchBackend = opts.engineBackend === 'cuda' ? 'nvidia' : (opts.engineBackend === 'hip' ? 'amd' : (opts.engineBackend === 'sycl' ? 'intel' : ''))
@@ -399,12 +453,9 @@ async function runNativeStrataTune(ctrl, npu, slot, opts, dataRoot) {
   if (launchBackend) cliArgs.push('--backend', launchBackend)
   if (opts.gpuIndex !== undefined && opts.gpuIndex !== '') cliArgs.push('--gpu', String(opts.gpuIndex))
   if (opts.effectiveCtx) cliArgs.push('--context', String(opts.effectiveCtx))
-  const sp = (slot && slot.preset && typeof slot.preset === 'object') ? slot.preset : {}
-  if (opts.profile === 'custom') {
-    if (Number.isInteger(Number(sp.parallel)) && Number(sp.parallel) >= 1) cliArgs.push('--parallel', String(Number(sp.parallel)))
-    if (sp.thinking === 'on' || sp.thinking === 'off') cliArgs.push('--thinking', String(sp.thinking))
-    if (['low', 'medium', 'high'].includes(String(sp.effort || '').toLowerCase())) cliArgs.push('--effort', String(sp.effort).toLowerCase())
-  }
+  const visionOn = !(slot && slot.disableMmproj === true) && Boolean(pub && pub.availableMmproj)
+  cliArgs.push('--vision', visionOn ? 'on' : 'off')
+  appendSlotFlags(cliArgs, slot, opts.profile)
   const dataDir = String((npu && npu.strataDataDir) || '').trim() || path.join(dataRoot, 'runtimes', 'Strata')
   if (dataDir) cliArgs.push('--data-dir', dataDir)
   const childEnv = {
@@ -436,7 +487,51 @@ async function runNativeStrataTune(ctrl, npu, slot, opts, dataRoot) {
   })
 }
 
-async function benchCase(ctrl, base, dataRoot, c, opts, prefillText, tmpDir) {
+function applyUserFixedServeArgs(cfg, slot) {
+  const sp = (slot && slot.preset && typeof slot.preset === 'object') ? slot.preset : {}
+  const fam = detectStrataFamily(slot)
+  const totalRamGib = os.totalmem() / (1024 ** 3)
+  const prefillRaw = sp['prefill-batch']
+  if (prefillRaw != null && prefillRaw !== '' && Number.isInteger(Number(prefillRaw))) {
+    const n = Number(prefillRaw)
+    if (n >= 256 && n <= 16384 && Array.isArray(cfg.args)) cfg.args = replaceFlag(cfg.args, '--prefill', n)
+  }
+  const pleIo = String(sp['ple-io'] || '').trim().toLowerCase()
+  if (['direct', 'mmap', 'ram', 'anon'].includes(pleIo) && Array.isArray(cfg.args)) {
+    cfg.args = replaceFlag(cfg.args, '--ple-io', pleIo)
+  }
+  const pcs = String(sp['prefill-cpu-share'] || '').trim().toLowerCase()
+  if (['auto', '0', '0.25', '0.5'].includes(pcs)) {
+    cfg.env = { ...(cfg.env || {}), STRATA_PREFILL_CPU_SHARE: pcs }
+  }
+  const convRaw = sp['conversation-cache-mib']
+  if (convRaw != null && convRaw !== '' && Number.isInteger(Number(convRaw))) {
+    const n = Number(convRaw)
+    if (n >= 0 && n <= 32768 && Array.isArray(cfg.args)) cfg.args = replaceFlag(cfg.args, '--conversation-cache-mib', n)
+  }
+  const ramKeepRaw = sp['ram-keep-gib']
+  const explicitRamKeep = ramKeepRaw != null && ramKeepRaw !== '' && Number.isFinite(Number(ramKeepRaw)) && Number(ramKeepRaw) > 0
+    ? Number(ramKeepRaw)
+    : null
+  const ramBudRaw = sp['ram-budget-gib']
+  const ramBudgetGib = ramBudRaw != null && ramBudRaw !== '' && Number.isFinite(Number(ramBudRaw)) && Number(ramBudRaw) > 0
+    ? Number(ramBudRaw)
+    : null
+  if (explicitRamKeep !== null) {
+    if (Array.isArray(cfg.args)) cfg.args = replaceFlag(cfg.args, '--ram-keep-gib', explicitRamKeep)
+    cfg.env = { ...(cfg.env || {}), STRATA_RAM_KEEP_GIB: String(explicitRamKeep) }
+  } else if (fam === 'qwen4' && ramBudgetGib !== null && totalRamGib > ramBudgetGib) {
+    const derivedKeep = Math.max(8, Math.round(totalRamGib - ramBudgetGib))
+    const memLimitMib = Math.round(ramBudgetGib * 1024)
+    if (Array.isArray(cfg.args)) {
+      cfg.args = replaceFlag(cfg.args, '--ram-keep-gib', derivedKeep)
+      cfg.args = replaceFlag(cfg.args, '--memory-limit-mib', memLimitMib)
+    }
+    cfg.env = { ...(cfg.env || {}), STRATA_RAM_KEEP_GIB: String(derivedKeep), STRATA_MEMORY_LIMIT_MIB: String(memLimitMib) }
+  }
+}
+
+async function benchCase(ctrl, base, dataRoot, c, opts, prefillText, tmpDir, slot) {
   const port = await freePort()
   const cfgPath = path.join(tmpDir, `strata-${c.label}.json`)
   const logPath = path.join(tmpDir, `strata-${c.label}.engine.log`)
@@ -448,6 +543,7 @@ async function benchCase(ctrl, base, dataRoot, c, opts, prefillText, tmpDir) {
   cfg.args = replaceFlag(replaceFlag(cfg.args, '--kv', c.kv), '--spec', c.spec)
   if (opts.effectiveCtx) cfg.args = replaceContextFlag(cfg.args, opts.effectiveCtx, cfg)
   cfg.args = applyExpertVramFlags(cfg.args, c)
+  applyUserFixedServeArgs(cfg, slot)
   const engineBackend = opts.engineBackend || ''
   if (engineBackend) cfg.backend = engineBackend
   const gpuIdx = opts.gpuIndex !== undefined && opts.gpuIndex !== '' ? String(opts.gpuIndex) : ''
@@ -605,7 +701,7 @@ async function main() {
   }
 
   let activeBase = base
-  const nativeRes = await runNativeStrataTune(ctrl, npu, slot, opts, dataRoot)
+  const nativeRes = await runNativeStrataTune(ctrl, npu, slot, opts, dataRoot, pub)
   if (nativeRes.ran) {
     if (nativeRes.ok) {
       console.log('[原生自举荐] Strata 原生校准完成，基于最新校准配置进行档位精调…')
@@ -628,7 +724,7 @@ async function main() {
   const results = []
   try {
     for (const c of candidates) {
-      const r = await benchCase(ctrl, activeBase, dataRoot, c, opts, prefillText, tmpDir)
+      const r = await benchCase(ctrl, activeBase, dataRoot, c, opts, prefillText, tmpDir, slot)
       results.push(r)
       if (!r.ok) {
         console.log(`| \`${r.label}\` | FAIL | - | - | - | ${r.error} |`)
@@ -698,6 +794,11 @@ async function main() {
         'adapt-overlap': String(winner.params.overlap),
         'draft-tokens': String(winner.params.spec),
       }
+      if (winner.params.kvResident >= 20480) nextPreset['kv-mode'] = 'resident'
+      else if (winner.params.kvGrow) nextPreset['kv-mode'] = 'grow'
+      else delete nextPreset['kv-mode']
+      if (winner.params.vramReserve >= 128) nextPreset['vram-reserve-mib'] = String(Math.floor(winner.params.vramReserve))
+      else delete nextPreset['vram-reserve-mib']
       if (opts.effectiveCtx) nextPreset['ctx-size'] = String(opts.effectiveCtx)
       targetSlot.preset = nextPreset
     }
@@ -708,6 +809,14 @@ async function main() {
     freshBase.args = replaceFlag(replaceFlag(freshBase.args, '--kv', winner.params.kv), '--spec', winner.params.spec)
     if (opts.effectiveCtx) freshBase.args = replaceContextFlag(freshBase.args, opts.effectiveCtx, freshBase)
     freshBase.args = applyExpertVramFlags(freshBase.args, winner.params)
+    applyUserFixedServeArgs(freshBase, targetSlot || slot)
+    if (targetSlot && typeof targetSlot === 'object') {
+      const ov = applyStrataServeOverrides(freshBase, targetSlot)
+      Object.assign(freshBase, ov.config)
+      if (targetSlot.disableMmproj === true && Array.isArray(freshBase.launch_set)) {
+        freshBase.launch_set = freshBase.launch_set.filter((x) => x !== '--vision')
+      }
+    }
     if (freshBase.args_written) freshBase.args_written = freshBase.args.slice()
     if (freshBase.args_derived) freshBase.args_derived = freshBase.args.slice()
     freshBase.env = { ...(freshBase.env || {}), STRATA_ADAPT_OVERLAP: winner.params.overlap }

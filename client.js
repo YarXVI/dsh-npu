@@ -159,6 +159,8 @@ window.__ModuleLoader__.load({
           { key: 'cpu-moe', label: '全部专家留 CPU (cpu-moe)', kind: 'select', options: ['', 'true', 'false'], hint: '把所有 MoE 专家权重放在 CPU/内存，节省显存。' },
           { key: 'threads-batch', label: '批处理线程数', kind: 'number', placeholder: '自动', min: -1, max: 256, hint: '提示词预填充阶段使用的 CPU 线程；留空跟随 CPU 线程数。' },
           { key: 'moe-cache-mib', label: 'MoE 专家 GPU 缓存（MiB）', kind: 'number', placeholder: '0', min: 0, max: 1048576, hint: '为留在 CPU 的 MoE 专家在显存开热缓存；0=关闭。实测部分模型上会明显拖慢 decode，改后请对比。' },
+          { key: 'moe-cache-fit', label: 'MoE 缓存全自动适配 (moe-cache-fit)', kind: 'select', options: ['', 'true', 'false'], hint: '对应 --moe-cache-fit：按空闲显存/内存和 CPU 核数自动选择专家分布、MoE 缓存与批处理参数；开启后将由引擎接管 n-cpu-moe。' },
+          { key: 'moe-cache-host-mib', label: 'MoE 专家主机内存缓存（MiB）', kind: 'number', placeholder: '0', min: 0, max: 1048576, hint: '对应 --moe-cache-host-mib：显存缓存与磁盘之间的主机内存缓冲层（0=关闭）。' },
           { key: 'moe-cache-cpu-share', label: 'MoE 缓存未命中走 CPU 比例', kind: 'number', placeholder: '0.0', min: 0, max: 1, hint: '0=未命中时上传 GPU 计算，1=全部由 CPU 计算；仅 MoE 专家 GPU 缓存 >0 时生效。' },
           { key: 'no-mmproj-offload', label: '视觉模块留存 CPU（省显存）', kind: 'select', options: ['', 'true', 'false'], hint: '开启（true）后 mmproj 视觉投影层不卸载到 GPU，可节省显存。' },
           { key: 'prio', label: '进程优先级', kind: 'select', options: ['', '-1', '0', '1', '2', '3'], hint: 'low(-1) 到 realtime(3)，一般不动。' },
@@ -215,35 +217,42 @@ window.__ModuleLoader__.load({
     const STRATA_PARAM_GROUPS = [
       {
         id: 'strata-common', title: '上下文与思考',
-        desc: '传给 strata launch 的核心参数；最大上下文自动跟随模型文件上限。',
+        desc: '传给 strata launch 的核心参数；已自动按当前模型家族隐藏不适用/冲突项。',
         items: [
           {
-            key: 'ctx-size', label: '上下文长度', kind: 'slider',
+            key: 'ctx-size', label: '上下文长度', kind: 'slider', memTag: '吃显存/内存',
             slider: 'model.contextLength', step: 1024, fallback: 8192, min: 128, max: 1048576,
-            hint: '传给 strata launch --context；越大越吃显存。',
+            hint: '传给 strata launch --context；越大越吃显存（resident 模式下同步吃内存）。',
           },
-          { key: 'parallel', label: '并行请求数', kind: 'number', placeholder: '自动', hint: '传给 strata launch --parallel（1–64）；同时服务的请求越多，占用显存越大。', min: 1, max: 64 },
-          { key: 'thinking', label: '思考模式', kind: 'select', options: ['', 'on', 'off'], hint: '传给 strata launch --thinking；留空由引擎按模型默认决定。' },
-          { key: 'effort', label: '思考强度', kind: 'select', options: ['', 'low', 'medium', 'high'], hint: '传给 strata launch --effort；控制深度思考推理步数。' },
+          { key: 'parallel', label: '并行请求数', kind: 'number', excludeFamilies: ['hy4'], memTag: '倍增 KV', placeholder: '自动', hint: '传给 strata launch --parallel（1–64）；Hy4-Flash 仅支持单并发。', min: 1, max: 64 },
+          { key: 'effort', label: '思考强度', kind: 'select', families: ['qwen4'], options: ['', 'off', 'low', 'high', 'xhigh'], hint: 'Qwen4 专属（--effort）：off=关闭思考直接回答，high=默认，xhigh=极致深度思考。' },
+          { key: 'thinking', label: '思考模式', kind: 'select', families: ['ling', 'qwen4'], options: ['', 'on', 'off'], hint: 'Ling-3.2-Air 开关（Qwen4 下等价于 effort=high/off；若已设思考强度请优先用 effort）。' },
         ],
       },
       {
-        id: 'strata-memory', title: '显存、KV 与 MoE 调度',
-        desc: '控制 Strata 的 KV 量化精度、显存/内存预算、PLE 表精度与重叠传输。',
+        id: 'strata-memory', title: '显存、KV 与内存控制',
+        desc: '明确区分真正限内存/限显存的参数，并按模型家族自动隐藏冲突项。',
         items: [
-          { key: 'kv-quant', label: 'KV 缓存精度', kind: 'select', options: ['', 'int8', 'k8v4', 'fp16', 'bf16'], hint: 'Strata serve --kv：int8 / k8v4 可大幅降低长上下文显存占用。' },
-          { key: 'adapt-overlap', label: '自适应重叠传输', kind: 'select', options: ['', '1', '0'], hint: 'STRATA_ADAPT_OVERLAP：1=开启计算与专家加载重叠，通常可提速。' },
-          { key: 'vram-budget-gib', label: '显存预算（GiB）', kind: 'number', placeholder: '自动', min: 0, max: 256, hint: '传给 --vram-budget-gib；留空由引擎按空闲显存自动规划。' },
-          { key: 'ram-budget-gib', label: '内存预算（GiB）', kind: 'number', placeholder: '自动', min: 0, max: 1024, hint: '传给 --ram-budget-gib；限制 Strata 使用的系统内存上限。' },
-          { key: 'expert-vram', label: '常驻显存专家数', kind: 'number', placeholder: '自动', min: 0, max: 1024, hint: '传给 --expert-vram；指定常驻 GPU 的 MoE 专家缓存数量。' },
-          { key: 'cpu-coexec', label: 'CPU 协同线程数', kind: 'number', placeholder: '关闭（默认）', min: 1, max: 64, hint: '传给 --cpu-coexec（1–64 线程，仅 Ling-3.2-Air 生效）；留空为关闭，避免误传非法值。' },
-          { key: 'ple', label: 'PLE 表精度', kind: 'select', options: ['', 'q4', 'q8'], hint: '传给 --ple；留空按磁盘实际下载的 PLE 文件自动识别。' },
+          { key: 'kv-quant', label: 'KV 缓存精度', kind: 'select', memTag: '影响显存', options: ['', 'int8', 'k8v4', 'q4_0', 'fp8', 'fp16', 'bf16'], hint: 'Strata serve --kv：k8v4 / q4_0 可显著降低长上下文显存占用。' },
+          { key: 'kv-mode', label: 'KV 内存模式', kind: 'select', families: ['qwen4'], memTag: 'resident 吃内存', options: ['', 'grow', 'resident'], hint: '仅 Qwen4：grow=按需增长省显存；resident=--kv-resident 20480 把全量 KV 锁进系统内存（256K 约占 10–20 GB RAM）。' },
+          { key: 'ram-keep-gib', label: '为系统保留内存（GiB）', kind: 'number', families: ['qwen4'], memTag: '限制总内存', placeholder: '0（不保留）', min: 0, max: 512, hint: 'Qwen4 真正生效的内存上限（--ram-keep-gib）：例如 64G 内存填 32 ≈ 限制引擎只用 ~32G，防止 34G 专家池吃满全部内存。' },
+          { key: 'vram-reserve-mib', label: '显存安全预留（MiB）', kind: 'number', excludeFamilies: ['ling'], memTag: '预留显存', placeholder: '700', min: 128, max: 8192, hint: '传给 --vram-reserve-mib：Strata 默认用专家缓存填满除预留外全部显存；无显示卡可压至 320，想留 4G 显存请填 4096。' },
+          { key: 'conversation-cache-mib', label: '对话停泊缓存上限（MiB）', kind: 'number', families: ['qwen4'], memTag: '最高占 8G 内存', placeholder: '自动（最高 8192）', min: 0, max: 32768, hint: '仅 Qwen4（--conversation-cache-mib）：多轮会话停泊内存上限，默认最高额外占用 8 GiB RAM；填 0 可关闭省内存。' },
+          { key: 'ple-io', label: 'PLE 表读取模式', kind: 'select', families: ['qwen4'], memTag: 'ram/anon 占 11.5G', options: ['', 'direct', 'mmap', 'ram', 'anon'], hint: '仅 Qwen4（--ple-io）：direct=直读 SSD（0 内存占用，推荐）；ram/anon 会把整张 ~11.5 GB PLE 表加载进系统内存！' },
+          { key: 'ple', label: 'PLE 表精度', kind: 'select', families: ['qwen4'], memTag: 'q8 占 21.8G', options: ['', 'q4', 'q8'], hint: '仅 Qwen4（--ple）：q4≈11.5 GB，q8≈21.8 GB；留空按磁盘实际下载文件自动识别。' },
+          { key: 'prefill-batch', label: 'Prefill 批大小', kind: 'number', families: ['qwen4'], placeholder: '4096', min: 256, max: 16384, hint: '仅 Qwen4（--prefill）：调大提升长文预填充吞吐，也会略增临时显存。' },
+          { key: 'prefill-cpu-share', label: 'Prefill CPU 分担比例', kind: 'select', families: ['qwen4'], options: ['', 'auto', '0', '0.25', '0.5'], hint: '仅 Qwen4（STRATA_PREFILL_CPU_SHARE）：内存紧张时填 0 避免 CPU 预填充争抢内存。' },
+          { key: 'adapt-overlap', label: '自适应重叠传输', kind: 'select', families: ['qwen4'], options: ['', '1', '0'], hint: '仅 Qwen4（STRATA_ADAPT_OVERLAP）：1=开启计算与专家加载重叠，通常可提速。' },
+          { key: 'vram-budget-gib', label: '显存预算（GiB · Ling/Nemo 专属）', kind: 'number', families: ['ling', 'nemochonk'], memTag: '仅 Ling/Nemo', placeholder: '自动', min: 0, max: 256, hint: '传给 --vram-budget-gib（对 Qwen4 无效）；留空由引擎按空闲显存自动规划。' },
+          { key: 'ram-budget-gib', label: '内存预算（GiB · Ling 专属）', kind: 'number', families: ['ling'], memTag: '仅 Ling', placeholder: '自动', min: 0, max: 1024, hint: '传给 --ram-budget-gib（仅 Ling-3.2-Air 生效；Qwen4 请改用「为系统保留内存」）。' },
+          { key: 'cpu-coexec', label: 'CPU 协同线程数（Ling 专属）', kind: 'number', families: ['ling'], memTag: '仅 Ling', placeholder: '关闭（默认）', min: 1, max: 64, hint: '传给 --cpu-coexec（1–64 线程，仅 Ling-3.2-Air 生效）。' },
+          { key: 'expert-vram', label: '常驻显存专家预算（GiB · Hy4 专属）', kind: 'number', families: ['hy4'], memTag: '仅 Hy4', placeholder: '自动', min: 0, max: 1024, hint: '传给 --expert-vram（仅 Hy4-Flash 生效）。' },
         ],
       },
     ]
     const STRATA_MTP_PARAM_ITEMS = [
-      { key: 'draft-tokens', label: 'MTP 投机草稿 token 数', kind: 'number', placeholder: '自动（如 2–3）', min: 0, max: 8, hint: '传给 --draft-tokens / --spec；0=关闭投机，Qwen4 实测 2–3 较稳。' },
-      { key: 'draft-vocab', label: 'MTP 草稿词表大小', kind: 'number', placeholder: '自动', min: 0, max: 500000, hint: '传给 --draft-vocab；留空使用模型默认词表大小。' },
+      { key: 'draft-tokens', label: 'MTP 投机草稿 token 数', kind: 'number', families: ['qwen4', 'hy4'], placeholder: '自动（如 2–3）', min: 0, max: 8, hint: '传给 --draft-tokens / --spec；0=关闭投机，Qwen4 实测 2–3 较稳。' },
+      { key: 'draft-vocab', label: 'MTP 草稿词表范围', kind: 'select', options: ['', 'cjk', 'en', 'cyrillic', 'fr', 'latin'], hint: '传给 --draft-vocab：cjk=中日韩，en=英文/代码；留空按系统语言自动选择。' },
     ]
     const FLM_PARAM_GROUPS = [
       {
@@ -1518,16 +1527,35 @@ window.__ModuleLoader__.load({
 .hc-slider-top{display:flex;align-items:center;justify-content:space-between;gap:8px;font-size:12.5px}
 .hc-slider-val{font-family:var(--ds-font-family-code,ui-monospace,Consolas,monospace);font-weight:700;color:var(--hc-accent)}
 .hc-range{width:100%;accent-color:var(--hc-hazard);cursor:pointer}
-.hc-param-group{display:flex;flex-direction:column;gap:8px;padding-top:4px}
+@keyframes hc-fill-flash{
+  0%{box-shadow:0 0 0 0 color-mix(in srgb,var(--hc-ok) 65%,transparent);background:color-mix(in srgb,var(--hc-ok) 22%,var(--hc-inset))}
+  45%{box-shadow:0 0 0 4px color-mix(in srgb,var(--hc-hazard) 28%,transparent);background:color-mix(in srgb,var(--hc-ok) 16%,var(--hc-inset))}
+  100%{box-shadow:0 0 0 0 transparent;background:color-mix(in srgb,var(--hc-ok) 11%,var(--hc-inset))}
+}
+.hc-param-group{display:flex;flex-direction:column;gap:8px;padding-top:4px;border-radius:2px;transition:background .18s var(--hc-ease),border-color .18s var(--hc-ease)}
+.hc-param-group.is-changed{padding:8px 10px;border:1px solid color-mix(in srgb,var(--hc-ok) 58%,var(--hc-line));border-left:3px solid var(--hc-ok);background:color-mix(in srgb,var(--hc-ok) 11%,var(--hc-inset));animation:hc-fill-flash 1.4s var(--hc-ease) 1}
 .hc-param-group-head{display:flex;align-items:baseline;justify-content:space-between;gap:8px;flex-wrap:wrap;padding-bottom:4px;border-bottom:1px solid color-mix(in srgb,var(--hc-line) 70%,transparent)}
-.hc-param-group-title{font-size:12px;font-weight:740;color:var(--hc-ink);letter-spacing:.03em}
+.hc-param-group-title{font-size:12px;font-weight:740;color:var(--hc-ink);letter-spacing:.03em;display:inline-flex;align-items:center;gap:6px}
+.hc-param-group-title::before{content:"";width:3px;height:12px;border-radius:1px;background:var(--hc-hazard);flex:none}
 .hc-param-group-desc{font-size:11px;color:var(--hc-ink-3)}
 .hc-param-grid{display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:8px}
-.hc-param-cell{display:flex;flex-direction:column;gap:5px;padding:9px 11px;border-radius:2px;background:var(--hc-inset);border:1px solid var(--hc-line);min-width:0}
+.hc-param-cell{display:flex;flex-direction:column;gap:5px;padding:9px 11px;border-radius:2px;background:var(--hc-inset);border:1px solid var(--hc-line);min-width:0;transition:border-color .16s var(--hc-ease),background .16s var(--hc-ease),box-shadow .16s var(--hc-ease)}
+.hc-param-cell:hover{border-color:var(--hc-line-strong)}
+.hc-param-cell:focus-within{border-color:var(--hc-accent);box-shadow:0 0 0 2px color-mix(in srgb,var(--hc-accent) 18%,transparent)}
+.hc-param-cell.is-changed{border-color:color-mix(in srgb,var(--hc-ok) 58%,var(--hc-line));border-left:3px solid var(--hc-ok);background:color-mix(in srgb,var(--hc-ok) 11%,var(--hc-inset));animation:hc-fill-flash 1.4s var(--hc-ease) 1}
+.hc-form-row.is-changed{padding:8px 10px;border-radius:2px;border:1px solid color-mix(in srgb,var(--hc-ok) 58%,var(--hc-line));border-left:3px solid var(--hc-ok);background:color-mix(in srgb,var(--hc-ok) 11%,var(--hc-inset));animation:hc-fill-flash 1.4s var(--hc-ease) 1}
 .hc-param-cell.is-wide{grid-column:1 / -1}
-.hc-param-cell-top{display:flex;align-items:center;justify-content:space-between;gap:6px}
+.hc-param-cell-top{display:flex;align-items:center;justify-content:space-between;gap:6px;flex-wrap:wrap}
 .hc-param-label{font-size:12px;font-weight:640;color:var(--hc-ink)}
-.hc-param-ctl{display:flex;align-items:center;gap:6px}
+.hc-param-ctl{display:flex;align-items:center;gap:6px;flex-wrap:wrap}
+.hc-change-badge{display:inline-flex;align-items:center;padding:1px 6px;border-radius:2px;font-size:10px;font-weight:680;font-family:var(--ds-font-family-code,ui-monospace,Consolas,monospace);color:var(--hc-ok);background:color-mix(in srgb,var(--hc-ok) 14%,transparent);border:1px solid color-mix(in srgb,var(--hc-ok) 46%,transparent);white-space:nowrap}
+.hc-mem-tag{display:inline-flex;align-items:center;margin-left:6px;padding:0 5px;border-radius:2px;font-size:9.5px;font-weight:650;font-family:var(--ds-font-family-code,ui-monospace,Consolas,monospace);color:var(--hc-warn);background:color-mix(in srgb,var(--hc-warn) 10%,transparent);border:1px solid color-mix(in srgb,var(--hc-warn) 36%,var(--hc-line));white-space:nowrap;vertical-align:middle}
+.hc-fillback-summary{display:flex;flex-direction:column;gap:7px;padding:9px 12px;border-radius:2px;border:1px solid color-mix(in srgb,var(--hc-ok) 46%,var(--hc-line));border-left:3px solid var(--hc-ok);background:color-mix(in srgb,var(--hc-ok) 8%,var(--hc-inset))}
+.hc-fillback-title{font-size:12px;font-weight:680;color:var(--hc-ok)}
+.hc-change-chips{display:flex;flex-wrap:wrap;gap:6px}
+.hc-change-chip{display:inline-flex;align-items:center;padding:2px 8px;border-radius:2px;cursor:pointer;font-size:10.5px;font-weight:600;font-family:var(--ds-font-family-code,ui-monospace,Consolas,monospace);color:var(--hc-ink);background:var(--hc-surface);border:1px solid color-mix(in srgb,var(--hc-ok) 42%,var(--hc-line));transition:border-color .14s var(--hc-ease),background .14s var(--hc-ease)}
+.hc-change-chip:hover{border-color:var(--hc-ok);background:color-mix(in srgb,var(--hc-ok) 14%,var(--hc-surface))}
+.hc-subtab-badge{display:inline-flex;align-items:center;justify-content:center;min-width:16px;height:16px;padding:0 4px;margin-left:5px;border-radius:2px;font-size:10px;font-weight:750;font-family:var(--ds-font-family-code,ui-monospace,Consolas,monospace);color:var(--hc-ok);background:color-mix(in srgb,var(--hc-ok) 16%,transparent);border:1px solid color-mix(in srgb,var(--hc-ok) 46%,transparent)}
 .hc-param-clear{border:none;background:transparent;color:var(--hc-ink-3);cursor:pointer;padding:1px 5px;border-radius:2px;font-size:11px;line-height:1.2}
 .hc-param-clear:hover{background:var(--hc-elevated);color:var(--hc-ink)}
 .hc-param-hint{font-size:10.5px;line-height:1.35;color:var(--hc-ink-3)}
@@ -1792,6 +1820,7 @@ window.__ModuleLoader__.load({
   .dnp-flow-link.is-live .dnp-flow-beam,.dnp-chart-dot::after,
   .hc-progress>i::after,.hc-progress.is-indet>i,.hc-toast,.hc-save-dock,
   .dnp-modal,.hc-modal-mask,.hc-btn.is-primary::after,
+  .hc-param-cell.is-changed,.hc-form-row.is-changed,.hc-param-group.is-changed,
   .dnp-ring-core,.dnp-side-dot,.dnp-side-bar.is-indeterminate>i,.dnp-side-dot-rail{animation:none}
   .hc-btn,.hc-tab,.hc-model-card,.dnp-tile,.dnp-gauge .arc,.hc-switch-thumb,.dnp-side-bar>i{transition:none}
 }
@@ -3657,6 +3686,9 @@ window.__ModuleLoader__.load({
         installed: st.installed === true,
         current: String(st.current || ''),
         latest: String(st.latest || ''),
+        controlBuild: String(st.controlBuild || ''),
+        engineVersion: String(st.engineVersion || ''),
+        engineOutdated: st.engineOutdated === true,
         available: st.available === true,
         checked: st.checked === true,
         checkedAt: Number(st.checkedAt) || 0,
@@ -4901,12 +4933,55 @@ window.__ModuleLoader__.load({
       const isArgsFlm = !!(argsDlg && !isArgsTts && argsDlg.backend === 'flm')
       const isArgsOga = !!(argsDlg && !isArgsTts && argsDlg.backend === 'amd-hybrid')
       const isArgsLlama = !!(argsDlg && !isArgsTts && !isArgsStrata && !isArgsFlm && !isArgsOga)
+      const argsSlotObj = argsDlg ? ((Array.isArray(c.slots) ? c.slots : []).find((sl) => sl && sl.id === argsDlg.id) || null) : null
+      const strataFamily = (() => {
+        if (!isArgsStrata || !argsDlg) return 'generic'
+        const hint = [argsSlotObj && argsSlotObj.model, argsSlotObj && argsSlotObj.serveModel, argsSlotObj && argsSlotObj.name, argsDlg.name, argsDlg.id].filter(Boolean).join(' ')
+        if (/qwen4|qwen-4|q4_lite/i.test(hint)) return 'qwen4'
+        if (/ling[-_.\s]*3\.?2|ling32/i.test(hint)) return 'ling'
+        if (/hy4[-_.\s]*flash|hy4/i.test(hint)) return 'hy4'
+        if (/inkling/i.test(hint)) return 'inkling'
+        if (/nemochonk/i.test(hint)) return 'nemochonk'
+        if (/qwen3\.?8|qwen3\.?6|unsloth/i.test(hint)) return 'qwen3'
+        return 'generic'
+      })()
+      const STRATA_FAMILY_LABELS = { qwen4: 'Qwen4', ling: 'Ling-3.2-Air', hy4: 'Hy4-Flash', inkling: 'Inkling', nemochonk: 'NemoChonk', qwen3: 'Qwen3', generic: '' }
+      const LLAMA_MOE_ONLY_KEYS = new Set(['n-cpu-moe', 'cpu-moe', 'moe-cache-mib', 'moe-cache-fit', 'moe-cache-host-mib', 'moe-cache-cpu-share'])
+      const LLAMA_DRAFT_ONLY_KEYS = new Set(['spec-draft-n-max', 'spec-draft-n-min', 'spec-draft-p-min', 'spec-draft-sampling', 'n-gpu-layers-draft', 'ctx-size-draft', 'cache-type-k-draft', 'cache-type-v-draft'])
+      const isParamApplicable = (item, groupId = '') => {
+        if (!item || !argsDlg) return false
+        if (isArgsStrata) {
+          if (strataFamily !== 'generic') {
+            if (Array.isArray(item.families) && !item.families.includes(strataFamily)) return false
+            if (Array.isArray(item.excludeFamilies) && item.excludeFamilies.includes(strataFamily)) return false
+          }
+          return true
+        }
+        if (isArgsLlama) {
+          const isEmbed = !!(argsSlotObj && argsSlotObj.embed === true)
+          if (isEmbed && (groupId === 'sampling' || groupId === 'adv-sampling' || groupId === 'adv-spec')) return false
+          const ml = argsDlg.modelLimits || {}
+          const confirmedDense = Number(ml.blockCount) > 0 && !(Number(ml.expertCount) > 1)
+          if (confirmedDense && LLAMA_MOE_ONLY_KEYS.has(item.key)) return false
+          if (item.key === 'no-mmproj-offload' && (!argsDlg.availableMmproj || argsDlg.disableMmproj)) return false
+          if (LLAMA_DRAFT_ONLY_KEYS.has(item.key) && (!argsDlg.availableMtp || argsDlg.disableMtp)) return false
+        }
+        return true
+      }
+      const filterParamGroups = (groups) => (Array.isArray(groups) ? groups : [])
+        .map((g) => ({ ...g, items: (g.items || []).filter((it) => isParamApplicable(it, g.id)) }))
+        .filter((g) => g.items.length > 0)
       const setArgParam = (key, val) => setModals((m) => {
         if (!m.args) return m
         const next = { ...(m.args.params || {}) }
         if (val === '' || val == null) delete next[key]
         else next[key] = String(val)
-        return { ...m, args: { ...m.args, params: next } }
+        let nextChanged = m.args.changedKeys
+        if (nextChanged && Object.prototype.hasOwnProperty.call(nextChanged, key)) {
+          nextChanged = { ...nextChanged }
+          delete nextChanged[key]
+        }
+        return { ...m, args: { ...m.args, params: next, changedKeys: nextChanged } }
       })
       const setTtsArg = (key, val) => setModals((m) => {
         if (!m.args) return m
@@ -4971,10 +5046,39 @@ window.__ModuleLoader__.load({
           closeModal('args'); refresh(true); refreshMultiSlots()
         })
       }
+      const normDiffVal = (v) => (v == null ? '' : String(v).trim())
+      const changedMap = (argsDlg && argsDlg.changedKeys && typeof argsDlg.changedKeys === 'object') ? argsDlg.changedKeys : {}
+      const changedKeysList = Object.keys(changedMap)
+      const labelOfParamKey = (key) => {
+        if (key === '__raw__') return '额外命令行'
+        if (key === '__disableMmproj__') return isArgsStrata ? '视觉模块开关' : 'mmproj 开关'
+        if (key === '__disableMtp__') return 'MTP 模块开关'
+        const allGroups = [...STRATA_PARAM_GROUPS, { items: STRATA_MTP_PARAM_ITEMS }, ...PARAM_GROUPS, ...ADV_PARAM_GROUPS, ...FLM_PARAM_GROUPS, ...OGA_PARAM_GROUPS]
+        for (const g of allGroups) {
+          const hit = (g.items || []).find((it) => it && it.key === key)
+          if (hit && hit.label) return hit.label
+        }
+        return key
+      }
+      const clearHighlightKey = (argsState, key) => {
+        if (!argsState || !argsState.changedKeys || !Object.prototype.hasOwnProperty.call(argsState.changedKeys, key)) {
+          return argsState && argsState.changedKeys
+        }
+        const next = { ...argsState.changedKeys }
+        delete next[key]
+        return next
+      }
       const renderParamItem = (item) => {
         const curRaw = argsDlg && argsDlg.params ? argsDlg.params[item.key] : undefined
         const hasVal = curRaw !== undefined && curRaw !== '' && curRaw !== null
         const valStr = hasVal ? String(curRaw) : ''
+        const diff = changedMap[item.key] || null
+        const memTagBadge = item.memTag
+          ? h('span', { className: 'hc-mem-tag', 'data-testid': 'dnp-param-memtag-' + item.key }, item.memTag)
+          : null
+        const diffBadge = diff
+          ? h('span', { className: 'hc-change-badge', 'data-testid': 'dnp-param-diff-' + item.key }, '已更新 · 原 ' + (diff.before || '默认'))
+          : null
         const clearBtn = hasVal
           ? h('button', { type: 'button', className: 'hc-param-clear', title: '恢复默认', onClick: () => setArgParam(item.key, '') }, '× 默认')
           : null
@@ -4997,10 +5101,16 @@ window.__ModuleLoader__.load({
             if (modelCtxMax > 0 && !base.includes(modelCtxMax)) base.push(modelCtxMax)
             return base
           })() : []
-          return h('div', { key: item.key, className: 'hc-param-cell is-wide' },
+          return h('div', {
+            key: item.key,
+            className: 'hc-param-cell is-wide' + (diff ? ' is-changed' : ''),
+            'data-param-key': item.key,
+            'data-changed': diff ? 'true' : undefined,
+          },
             h('div', { className: 'hc-param-cell-top' },
-              h('span', { className: 'hc-param-label' }, item.label, ' ', h('span', { style: { fontSize: 10.5, color: 'var(--hc-ink-3)', fontWeight: 400 } }, '(' + item.key + ')')),
+              h('span', { className: 'hc-param-label' }, item.label, ' ', h('span', { style: { fontSize: 10.5, color: 'var(--hc-ink-3)', fontWeight: 400 } }, '(' + item.key + ')'), memTagBadge),
               h('div', { className: 'hc-param-ctl' },
+                diffBadge,
                 item.allowAll ? h('button', {
                   type: 'button', className: 'hc-param-clear',
                   style: isAll ? { color: 'var(--hc-accent)', fontWeight: 700 } : undefined,
@@ -5049,10 +5159,15 @@ window.__ModuleLoader__.load({
             item.hint ? h('div', { className: 'hc-param-hint' }, item.hint) : null)
         }
         if (item.kind === 'select') {
-          return h('div', { key: item.key, className: 'hc-param-cell' },
+          return h('div', {
+            key: item.key,
+            className: 'hc-param-cell' + (diff ? ' is-changed' : ''),
+            'data-param-key': item.key,
+            'data-changed': diff ? 'true' : undefined,
+          },
             h('div', { className: 'hc-param-cell-top' },
-              h('span', { className: 'hc-param-label' }, item.label),
-              clearBtn),
+              h('span', { className: 'hc-param-label' }, item.label, memTagBadge),
+              h('div', { className: 'hc-param-ctl' }, diffBadge, clearBtn)),
             h('select', {
               className: 'hc-select', style: { maxWidth: '100%' }, value: valStr,
               'data-testid': 'dnp-param-' + item.key,
@@ -5060,10 +5175,15 @@ window.__ModuleLoader__.load({
             }, (item.options || []).map((opt) => h('option', { key: String(opt), value: String(opt) }, opt === '' ? '默认（无）' : String(opt)))),
             item.hint ? h('div', { className: 'hc-param-hint' }, item.hint) : null)
         }
-        return h('div', { key: item.key, className: 'hc-param-cell' },
+        return h('div', {
+          key: item.key,
+          className: 'hc-param-cell' + (diff ? ' is-changed' : ''),
+          'data-param-key': item.key,
+          'data-changed': diff ? 'true' : undefined,
+        },
           h('div', { className: 'hc-param-cell-top' },
-            h('span', { className: 'hc-param-label' }, item.label),
-            clearBtn),
+            h('span', { className: 'hc-param-label' }, item.label, memTagBadge),
+            h('div', { className: 'hc-param-ctl' }, diffBadge, clearBtn)),
           h('input', {
             type: item.kind === 'text' ? 'text' : 'number', className: 'hc-input is-mono', style: { maxWidth: '100%' },
             value: valStr, placeholder: item.placeholder != null ? ('默认 ' + item.placeholder) : '默认',
@@ -5073,17 +5193,17 @@ window.__ModuleLoader__.load({
           }),
           item.hint ? h('div', { className: 'hc-param-hint' }, item.hint) : null)
       }
-      const basicGroups = isArgsStrata ? STRATA_PARAM_GROUPS : (isArgsFlm ? FLM_PARAM_GROUPS : (isArgsOga ? OGA_PARAM_GROUPS : PARAM_GROUPS))
-      const advGroups = isArgsLlama ? ADV_PARAM_GROUPS : []
-      const canAutoTune = !!(argsDlg && !isArgsTts && (isArgsStrata || String(argsDlg.backend || '').startsWith('llamacpp')))
+      const basicGroups = filterParamGroups(isArgsStrata ? STRATA_PARAM_GROUPS : (isArgsFlm ? FLM_PARAM_GROUPS : (isArgsOga ? OGA_PARAM_GROUPS : PARAM_GROUPS)))
+      const advGroups = filterParamGroups(isArgsLlama ? ADV_PARAM_GROUPS : [])
+      const canAutoTune = !!(argsDlg && !isArgsTts && !(argsSlotObj && argsSlotObj.embed === true) && !argsDlg.embed && (isArgsStrata || String(argsDlg.backend || '').startsWith('llamacpp')))
       const at = autoTune || { state: 'idle' }
       const atRunning = at.state === 'running'
       const atForThis = !!(argsDlg && at.slotId === argsDlg.id)
       const TUNE_PROFILES = [
-        { id: 'speed', label: '速度最快', hint: isArgsStrata ? '接入 Strata 原生 --tune quick --tune-allow-small，优先压缩 KV 与激进投机，最大化生成速度' : '接入 llama.cpp 原生 --fit on，收紧显存余量并偏重生成速度与高投机深度' },
-        { id: 'balanced', label: '能力均衡', hint: isArgsStrata ? '接入 Strata 原生 --tune quick 校准，在显存安全余量内平衡速度与输出精度' : '接入 llama.cpp 原生 --fit on，在显存安全余量内兼顾生成与预填充速度' },
-        { id: 'quality', label: '质量最优', hint: isArgsStrata ? '接入 Strata 原生 --tune thorough 校准，优先无损 FP16 KV 与保守确定性设置' : '接入 llama.cpp 原生 --fit on，优先无损 F16 KV 缓存与保守投机深度' },
-        { id: 'longctx', label: '长上下文', hint: isArgsStrata ? '接入 Strata 原生 --tune quick + --kv-grow 动态 KV，拉高上下文并偏重预填充吞吐' : '接入 llama.cpp 原生 --fit on + --fit-ctx，拉高上下文并优先高压缩 KV 与预填充速度' },
+        { id: 'speed', label: '速度最快', hint: isArgsStrata ? '接入 Strata 原生 --tune quick --tune-allow-small，优先压缩 KV 与激进投机，最大化生成速度' : '接入原生 llama-fit-params + MoE --moe-cache-fit 规划起点，并做去重实测；收紧显存余量、偏重生成速度' },
+        { id: 'balanced', label: '能力均衡', hint: isArgsStrata ? '接入 Strata 原生 --tune quick 校准，在显存安全余量内平衡速度与输出精度' : '接入原生 llama-fit-params + MoE --moe-cache-fit 规划起点，在显存安全余量内平衡生成与预填充速度' },
+        { id: 'quality', label: '质量最优', hint: isArgsStrata ? '接入 Strata 原生 --tune thorough 校准，优先无损 FP16 KV 与保守确定性设置' : '接入原生 llama-fit-params 规划起点，优先无损 F16 KV 缓存与保守投机深度' },
+        { id: 'longctx', label: '长上下文', hint: isArgsStrata ? '接入 Strata 原生 --tune quick + --kv-grow 动态 KV，拉高上下文并偏重预填充吞吐' : '接入原生 llama-fit-params 规划长上下文起点，优先高压缩 KV 与预填充吞吐' },
         { id: 'custom', label: '当前配置', hint: '锁定已保存的上下文、KV 量化、思考/推理力度、投机等设定，仅对其余未锁定项做原生校准与稳态微调（修改参数后请先点「保存」）' },
       ]
       const curProfile = ['speed', 'balanced', 'quality', 'longctx', 'custom'].includes(String(argsDlg && argsDlg.tuneProfile || ''))
@@ -5141,26 +5261,59 @@ window.__ModuleLoader__.load({
               ? h('div', { className: 'hc-autotune-row', style: { color: 'var(--hc-ok)', fontSize: 11.5 } },
                 h('span', null, '✓ ' + (at.line || '已完成自动寻优并写入配置')),
                 h(Btn, {
-                  label: '回填到表单', kind: 'ok', small: true,
+                  label: '回填到表单', kind: 'ok', small: true, 'data-testid': 'dnp-args-autotune-fillback',
                   onClick: () => {
                     const latestSlot = (Array.isArray(c.slots) ? c.slots : []).find((sl) => sl && sl.id === argsDlg.id)
-                    if (latestSlot) {
-                      setModals((m) => ({
-                        ...m,
-                        args: {
-                          ...m.args,
-                          disableMmproj: !!latestSlot.disableMmproj,
-                          disableMtp: !!latestSlot.disableMtp,
-                          mmproj: String(latestSlot.mmproj || ''),
-                          mtp: String(latestSlot.mtp || ''),
-                          availableMmproj: String(latestSlot.availableMmproj || latestSlot.mmproj || ''),
-                          availableMtp: String(latestSlot.availableMtp || latestSlot.mtp || ''),
-                          modelLimits: latestSlot.modelLimits && typeof latestSlot.modelLimits === 'object' ? { ...latestSlot.modelLimits } : m.args.modelLimits,
-                          params: { ...(latestSlot.preset || {}) },
-                          raw: Array.isArray(latestSlot.extraArgs) ? latestSlot.extraArgs.join(' ') : '',
-                        },
-                      }))
+                    if (!latestSlot) return
+                    const oldParams = argsDlg.params || {}
+                    const nextParams = { ...(latestSlot.preset || {}) }
+                    const oldRaw = normDiffVal(argsDlg.raw)
+                    const nextRaw = Array.isArray(latestSlot.extraArgs) ? latestSlot.extraArgs.join(' ').trim() : ''
+                    const changed = {}
+                    const keySet = new Set([...Object.keys(oldParams), ...Object.keys(nextParams)])
+                    for (const k of keySet) {
+                      const before = normDiffVal(oldParams[k])
+                      const after = normDiffVal(nextParams[k])
+                      if (before !== after) changed[k] = { before, after, label: labelOfParamKey(k) }
                     }
+                    if (oldRaw !== nextRaw) changed.__raw__ = { before: oldRaw, after: nextRaw, label: labelOfParamKey('__raw__') }
+                    if (!!argsDlg.disableMmproj !== !!latestSlot.disableMmproj) {
+                      changed.__disableMmproj__ = {
+                        before: argsDlg.disableMmproj ? '关闭' : '开启',
+                        after: latestSlot.disableMmproj ? '关闭' : '开启',
+                        label: labelOfParamKey('__disableMmproj__'),
+                      }
+                    }
+                    if (!!argsDlg.disableMtp !== !!latestSlot.disableMtp) {
+                      changed.__disableMtp__ = {
+                        before: argsDlg.disableMtp ? '关闭' : '开启',
+                        after: latestSlot.disableMtp ? '关闭' : '开启',
+                        label: labelOfParamKey('__disableMtp__'),
+                      }
+                    }
+                    const rawKeySet = new Set(['__raw__', ...advGroups.flatMap((g) => (g.items || []).map((it) => it.key))])
+                    const cKeys = Object.keys(changed)
+                    const hasRawChange = cKeys.some((k) => rawKeySet.has(k))
+                    const hasGuiChange = cKeys.some((k) => !rawKeySet.has(k))
+                    const nextMode = (!hasGuiChange && hasRawChange) ? 'raw' : argsDlg.mode
+                    setModals((m) => ({
+                      ...m,
+                      args: {
+                        ...m.args,
+                        mode: nextMode,
+                        disableMmproj: !!latestSlot.disableMmproj,
+                        disableMtp: !!latestSlot.disableMtp,
+                        mmproj: String(latestSlot.mmproj || ''),
+                        mtp: String(latestSlot.mtp || ''),
+                        availableMmproj: String(latestSlot.availableMmproj || latestSlot.mmproj || ''),
+                        availableMtp: String(latestSlot.availableMtp || latestSlot.mtp || ''),
+                        modelLimits: latestSlot.modelLimits && typeof latestSlot.modelLimits === 'object' ? { ...latestSlot.modelLimits } : m.args.modelLimits,
+                        params: nextParams,
+                        raw: nextRaw,
+                        changedKeys: changed,
+                        fillBackInfo: { count: cKeys.length, at: Date.now() },
+                      },
+                    }))
                   },
                 }))
               : null,
@@ -5213,18 +5366,34 @@ window.__ModuleLoader__.load({
         let ramSub = ''
         if (isArgsStrata) {
           const kvKind = String(p['kv-quant'] || 'int8').trim().toLowerCase()
+          const kvResident = String(p['kv-mode'] || '').trim().toLowerCase() === 'resident'
+          const userReserveMB = Number(p['vram-reserve-mib']) >= 128 ? Math.floor(Number(p['vram-reserve-mib'])) : 700
+          const ramKeepGib = Number(p['ram-keep-gib']) > 0 ? Number(p['ram-keep-gib']) : 0
+          const pleIo = String(p['ple-io'] || 'direct').trim().toLowerCase()
+          const pleRamMB = (pleIo === 'ram' || pleIo === 'anon') ? 11500 : 0
+          const convCacheMB = (p['conversation-cache-mib'] != null && p['conversation-cache-mib'] !== '' && Number.isFinite(Number(p['conversation-cache-mib'])))
+            ? Math.max(0, Math.round(Number(p['conversation-cache-mib'])))
+            : 2048
           const bytesPerCell = kvKind === 'fp16' ? 2112 : (kvKind === 'q4_0' ? 544 : (kvKind === 'k8v4' ? 816 : 1056))
           kvMB = Math.round((ctxVal * parVal * bytesPerCell) / (1024 * 1024))
           const overheadMB = 950
-          const totalNeedMB = modelMB + kvMB + visionMB + mtpMB + overheadMB
-          const vramCapMB = Math.round(vramDenomMB * 0.94)
-          const fixedGpuMB = Math.round(kvMB + visionMB + mtpMB + overheadMB + Math.min(modelMB, 4600))
+          const gpuKvMB = kvResident ? 0 : kvMB
+          const totalNeedMB = modelMB + gpuKvMB + visionMB + mtpMB + overheadMB
+          const vramCapMB = Math.max(1024, vramDenomMB - userReserveMB)
+          const fixedGpuMB = Math.round(gpuKvMB + visionMB + mtpMB + overheadMB + Math.min(modelMB, 4600))
           estVramMB = Math.min(totalNeedMB, Math.max(fixedGpuMB, vramCapMB))
           if (estVramMB > vramDenomMB) estVramMB = Math.min(totalNeedMB, vramDenomMB + Math.round((fixedGpuMB - vramDenomMB) * 0.5))
           const spillMB = Math.max(0, totalNeedMB - estVramMB)
-          estRamMB = spillMB + 1200
-          vramSub = 'KV ' + fmtMb(kvMB) + '（' + kvKind + '）' + (visionMB ? ' · 视觉 ' + fmtMb(visionMB) : '') + (mtpMB ? ' · MTP ' + fmtMb(mtpMB) : '')
-          ramSub = (spillMB > 0 ? ('冷专家溢出 ' + fmtMb(spillMB) + ' · ') : '') + (sysRamFreeMB > 0 ? ('系统当前剩余 ' + fmtMb(sysRamFreeMB)) : ('内存池上限 ' + fmtMb(ramDenomMB)))
+          estRamMB = spillMB + (kvResident ? kvMB : 0) + pleRamMB + convCacheMB + 1200
+          const effRamCapMB = ramKeepGib > 0 ? Math.max(4096, sysRamTotalMB - Math.round(ramKeepGib * 1024)) : ramDenomMB
+          vramSub = (kvResident ? 'KV 常驻内存' : ('KV ' + fmtMb(kvMB) + '（' + kvKind + '）'))
+            + ' · 预留 ' + userReserveMB + ' MB'
+            + (visionMB ? ' · 视觉 ' + fmtMb(visionMB) : '')
+            + (mtpMB ? ' · MTP ' + fmtMb(mtpMB) : '')
+          ramSub = (pleRamMB ? ('PLE ' + fmtMb(pleRamMB) + ' · ') : '')
+            + (kvResident ? ('KV 常驻 ' + fmtMb(kvMB) + ' · ') : '')
+            + (convCacheMB ? ('对话缓存≤' + fmtMb(convCacheMB) + ' · ') : '')
+            + (ramKeepGib > 0 ? ('保留系统 ' + ramKeepGib + 'G（限 ~' + fmtMb(effRamCapMB) + '）') : (sysRamFreeMB > 0 ? ('系统当前剩余 ' + fmtMb(sysRamFreeMB)) : ('内存池上限 ' + fmtMb(ramDenomMB))))
         } else if (isArgsLlama) {
           const ml = (argsDlg && argsDlg.modelLimits) || {}
           const blocks = Number(ml.blockCount) > 0 ? Number(ml.blockCount) : 32
@@ -5280,10 +5449,51 @@ window.__ModuleLoader__.load({
                 h('span', { className: 'hc-progress-fill is-ram', style: ramFillStyle })),
               h('div', { className: 'hc-meter-sub' }, ramSub))))
       })() : null
+      const rawTabKeySet = new Set(['__raw__', ...advGroups.flatMap((g) => (g.items || []).map((it) => it.key))])
+      const guiChangedCount = changedKeysList.filter((k) => !rawTabKeySet.has(k)).length
+      const rawChangedCount = changedKeysList.filter((k) => rawTabKeySet.has(k)).length
+      const fillBackBanner = (argsDlg && argsDlg.fillBackInfo)
+        ? h('div', { className: 'hc-fillback-summary', 'data-testid': 'dnp-args-fillback-summary' },
+          h('div', { className: 'hc-autotune-row' },
+            h('span', { className: 'hc-fillback-title' },
+              argsDlg.fillBackInfo.count > 0
+                ? ('✓ 已回填 ' + argsDlg.fillBackInfo.count + ' 项变更（绿色高亮标注）')
+                : '已核对最新配置，当前表单无新增变更项'),
+            argsDlg.fillBackInfo.count > 0 && changedKeysList.length > 0
+              ? h(Btn, {
+                label: '清除高亮', kind: 'ghost', small: true, 'data-testid': 'dnp-args-clear-highlights',
+                onClick: () => setModals((m) => (m.args ? { ...m, args: { ...m.args, changedKeys: {}, fillBackInfo: null } } : m)),
+              })
+              : h('button', {
+                type: 'button', className: 'hc-param-clear',
+                onClick: () => setModals((m) => (m.args ? { ...m, args: { ...m.args, fillBackInfo: null } } : m)),
+              }, '× 关闭')),
+          changedKeysList.length > 0
+            ? h('div', { className: 'hc-change-chips' },
+              changedKeysList.map((k) => {
+                const d = changedMap[k]
+                const inRaw = rawTabKeySet.has(k)
+                return h('button', {
+                  key: k, type: 'button', className: 'hc-change-chip',
+                  'data-testid': 'dnp-fillback-chip-' + k,
+                  onClick: () => {
+                    if (inRaw && argsDlg.mode !== 'raw') setModals((m) => (m.args ? { ...m, args: { ...m.args, mode: 'raw' } } : m))
+                    else if (!inRaw && argsDlg.mode === 'raw') setModals((m) => (m.args ? { ...m, args: { ...m.args, mode: 'gui' } } : m))
+                    if (typeof document !== 'undefined' && typeof document.querySelector === 'function') {
+                      setTimeout(() => {
+                        const el = document.querySelector('[data-param-key="' + k + '"]')
+                        if (el && typeof el.scrollIntoView === 'function') el.scrollIntoView({ behavior: 'smooth', block: 'center' })
+                      }, 30)
+                    }
+                  },
+                }, (d.label || k) + ': ' + (d.before || '默认') + ' → ' + (d.after || '默认'))
+              }))
+            : null)
+        : null
       const argsModal = h(Modal, {
         open: !!argsDlg,
         title: '模型启动参数',
-        sub: argsDlg ? (argsDlg.name + ' · ' + (isArgsTts ? 'ONNX TTS 引擎' : (isArgsStrata ? 'Strata 引擎' : (isArgsFlm ? 'FastFlowLM NPU 引擎' : (isArgsOga ? 'AMD OGA 混合引擎' : 'llama.cpp 引擎')))) + ' · 留空使用默认值') : '',
+        sub: argsDlg ? (argsDlg.name + ' · ' + (isArgsTts ? 'ONNX TTS 引擎' : (isArgsStrata ? ('Strata 引擎' + (STRATA_FAMILY_LABELS[strataFamily] ? (' · ' + STRATA_FAMILY_LABELS[strataFamily] + '（已隐藏不适用项）') : '')) : (isArgsFlm ? 'FastFlowLM NPU 引擎' : (isArgsOga ? 'AMD OGA 混合引擎' : 'llama.cpp 引擎')))) + ' · 留空使用默认值') : '',
         icon: 'sliders',
         width: isArgsTts ? 520 : 660,
         testid: 'dnp-args-modal',
@@ -5342,10 +5552,15 @@ window.__ModuleLoader__.load({
               h(Btn, { label: '打开目录', kind: 'secondary', small: true, icon: 'folder', disabled: busy, onClick: () => post('tts/open-dir', {}, '打开 TTS 目录') })))
           : h(React.Fragment, null,
           atBar,
+          fillBackBanner,
           footprintBar,
           h('div', { className: 'hc-subtabs' },
-            h('button', { type: 'button', className: 'hc-subtab', 'data-testid': 'dnp-args-tab-gui', 'aria-pressed': argsDlg.mode !== 'raw', onClick: () => setModals((m) => ({ ...m, args: { ...m.args, mode: 'gui' } })) }, '常用参数'),
-            h('button', { type: 'button', className: 'hc-subtab', 'data-testid': 'dnp-args-tab-raw', 'aria-pressed': argsDlg.mode === 'raw', onClick: () => setModals((m) => ({ ...m, args: { ...m.args, mode: 'raw' } })) }, isArgsLlama ? '高级与命令行' : '高级命令行')),
+            h('button', { type: 'button', className: 'hc-subtab', 'data-testid': 'dnp-args-tab-gui', 'aria-pressed': argsDlg.mode !== 'raw', onClick: () => setModals((m) => ({ ...m, args: { ...m.args, mode: 'gui' } })) },
+              '常用参数',
+              guiChangedCount > 0 ? h('span', { className: 'hc-subtab-badge' }, String(guiChangedCount)) : null),
+            h('button', { type: 'button', className: 'hc-subtab', 'data-testid': 'dnp-args-tab-raw', 'aria-pressed': argsDlg.mode === 'raw', onClick: () => setModals((m) => ({ ...m, args: { ...m.args, mode: 'raw' } })) },
+              isArgsLlama ? '高级与命令行' : '高级命令行',
+              rawChangedCount > 0 ? h('span', { className: 'hc-subtab-badge' }, String(rawChangedCount)) : null)),
           argsDlg.mode === 'raw'
             ? h('div', { style: { display: 'flex', flexDirection: 'column', gap: 14 } },
               advGroups.map((g) => h('div', { key: g.id, className: 'hc-param-group' },
@@ -5353,15 +5568,21 @@ window.__ModuleLoader__.load({
                   h('span', { className: 'hc-param-group-title' }, g.title),
                   g.desc ? h('span', { className: 'hc-param-group-desc' }, g.desc) : null),
                 h('div', { className: 'hc-param-grid' }, g.items.map(renderParamItem)))),
-              h('div', { className: 'hc-param-group' },
+              h('div', {
+                className: 'hc-param-group' + (changedMap.__raw__ ? ' is-changed' : ''),
+                'data-param-key': '__raw__',
+                'data-changed': changedMap.__raw__ ? 'true' : undefined,
+              },
                 h('div', { className: 'hc-param-group-head' },
                   h('span', { className: 'hc-param-group-title' }, '额外命令行参数（extraArgs）'),
-                  h('span', { className: 'hc-param-group-desc' }, '优先级高于上方图形化参数')),
+                  changedMap.__raw__
+                    ? h('span', { className: 'hc-change-badge', 'data-testid': 'dnp-param-diff-__raw__' }, '已更新 · 原 ' + (changedMap.__raw__.before || '默认'))
+                    : h('span', { className: 'hc-param-group-desc' }, '优先级高于上方图形化参数')),
                 h('input', {
                   className: 'hc-input is-mono', style: { maxWidth: '100%' },
                   value: argsDlg.raw,
                   placeholder: isArgsStrata ? '空格分隔，例如：--effort high --parallel 2' : (isArgsFlm ? '空格分隔，例如：--pmode performance' : '空格分隔，例如：--flash-attn on --cache-type-k q8_0'),
-                  onChange: (e) => setModals((m) => ({ ...m, args: { ...m.args, raw: e.target.value } })),
+                  onChange: (e) => setModals((m) => (m.args ? { ...m, args: { ...m.args, raw: e.target.value, changedKeys: clearHighlightKey(m.args, '__raw__') } } : m)),
                 })))
             : h('div', { style: { display: 'flex', flexDirection: 'column', gap: 14 } },
               (isArgsLlama || isArgsStrata) ? (() => {
@@ -5372,7 +5593,7 @@ window.__ModuleLoader__.load({
                 const mtpEnabled = !argsDlg.disableMtp
                 const mmprojFile = String(argsDlg.availableMmproj || argsDlg.mmproj || '').split(/[\\/]/).pop()
                 const mtpFile = String(argsDlg.availableMtp || argsDlg.mtp || '').split(/[\\/]/).pop()
-                const activeMtpItems = isArgsStrata ? STRATA_MTP_PARAM_ITEMS : MTP_PARAM_ITEMS
+                const activeMtpItems = (isArgsStrata ? STRATA_MTP_PARAM_ITEMS : MTP_PARAM_ITEMS).filter((it) => isParamApplicable(it, 'adv-spec'))
                 const mtpSetCount = activeMtpItems.filter((it) => {
                   const v = argsDlg.params && argsDlg.params[it.key]
                   return v !== undefined && v !== null && String(v).trim() !== ''
@@ -5387,9 +5608,15 @@ window.__ModuleLoader__.load({
                     h('span', { className: 'hc-param-group-desc' }, '仅在检测到同目录或已配置模块文件时展示对应开关与参数')),
                   h('div', { className: 'hc-form-rows' },
                     hasMmprojModule ? h(React.Fragment, null,
-                      h('div', { className: 'hc-form-row', 'data-testid': 'dnp-args-mmproj-row' },
+                      h('div', {
+                        className: 'hc-form-row' + (changedMap.__disableMmproj__ ? ' is-changed' : ''),
+                        'data-testid': 'dnp-args-mmproj-row',
+                        'data-param-key': '__disableMmproj__',
+                        'data-changed': changedMap.__disableMmproj__ ? 'true' : undefined,
+                      },
                         h('div', null,
-                          h('div', { className: 'hc-form-label' }, isArgsStrata ? '加载视觉模块（Vision / mmproj）' : '加载 mmproj 视觉投影模块'),
+                          h('div', { className: 'hc-form-label' }, isArgsStrata ? '加载视觉模块（Vision / mmproj）' : '加载 mmproj 视觉投影模块',
+                            changedMap.__disableMmproj__ ? h('span', { className: 'hc-change-badge', style: { marginLeft: 6 } }, '已更新 · 原 ' + changedMap.__disableMmproj__.before) : null),
                           h('div', { className: 'hc-form-hint' }, mmprojEnabled
                             ? ('模块文件：' + mmprojFile)
                             : ('已禁用：' + mmprojFile + '（关闭可省显存并禁用识图）'))),
@@ -5397,15 +5624,21 @@ window.__ModuleLoader__.load({
                           id: 'dnp-args-enable-mmproj',
                           checked: mmprojEnabled,
                           disabled: busy,
-                          onChange: (on) => setModals((m) => (m.args ? { ...m, args: { ...m.args, disableMmproj: !on } } : m)),
+                          onChange: (on) => setModals((m) => (m.args ? { ...m, args: { ...m.args, disableMmproj: !on, changedKeys: clearHighlightKey(m.args, '__disableMmproj__') } } : m)),
                         })),
                       !isArgsStrata && mmprojEnabled && MMPROJ_OFFLOAD_ITEM
                         ? h('div', { className: 'hc-param-grid', style: { paddingTop: 4 } }, renderParamItem(MMPROJ_OFFLOAD_ITEM))
                         : null) : null,
                     hasMtpModule ? h(React.Fragment, null,
-                      h('div', { className: 'hc-form-row', 'data-testid': 'dnp-args-mtp-row' },
+                      h('div', {
+                        className: 'hc-form-row' + (changedMap.__disableMtp__ ? ' is-changed' : ''),
+                        'data-testid': 'dnp-args-mtp-row',
+                        'data-param-key': '__disableMtp__',
+                        'data-changed': changedMap.__disableMtp__ ? 'true' : undefined,
+                      },
                         h('div', null,
-                          h('div', { className: 'hc-form-label' }, '加载 MTP 投机解码模块'),
+                          h('div', { className: 'hc-form-label' }, '加载 MTP 投机解码模块',
+                            changedMap.__disableMtp__ ? h('span', { className: 'hc-change-badge', style: { marginLeft: 6 } }, '已更新 · 原 ' + changedMap.__disableMtp__.before) : null),
                           h('div', { className: 'hc-form-hint' }, mtpEnabled
                             ? ('模块文件：' + mtpFile)
                             : ('已禁用：' + mtpFile + '（关闭后不挂载草稿模型及 MTP 参数）'))),
@@ -5415,7 +5648,7 @@ window.__ModuleLoader__.load({
                           disabled: busy,
                           onChange: (on) => setModals((m) => (m.args ? {
                             ...m,
-                            args: { ...m.args, disableMtp: !on, mtpParamsOpen: on ? true : false },
+                            args: { ...m.args, disableMtp: !on, mtpParamsOpen: on ? true : false, changedKeys: clearHighlightKey(m.args, '__disableMtp__') },
                           } : m)),
                         })),
                       mtpEnabled
@@ -6714,8 +6947,16 @@ window.__ModuleLoader__.load({
         {
           id: 'strata', name: 'Strata', testid: 'dnp-update-strata', btnTestId: 'dnp-runtime-update-strata',
           installed: strataHasInstalled,
-          current: (strataUp && strataUp.current) || (backends && backends.strata && backends.strata.version) || '',
+          current: (strataUp && strataUp.engineOutdated)
+            ? ((strataUp.current || (backends && backends.strata && backends.strata.version) || '') + '（引擎 ' + strataUp.engineVersion + ' 待升级到 ' + strataUp.controlBuild + '）')
+            : ((strataUp && strataUp.current) || (backends && backends.strata && backends.strata.version) || ''),
           latest: (strataUp && strataUp.latest) || '',
+          engineOutdated: !!(strataUp && strataUp.engineOutdated),
+          engineVersion: (strataUp && strataUp.engineVersion) || '',
+          controlBuild: (strataUp && strataUp.controlBuild) || '',
+          updateLabel: (strataUp && strataUp.engineOutdated && strataUp.controlBuild)
+            ? ('更新引擎到 ' + strataUp.controlBuild)
+            : '',
           checked: !!(strataUp && strataUp.checked),
           available: !!(strataUp && strataUp.available),
           running: su.running,
@@ -6791,10 +7032,12 @@ window.__ModuleLoader__.load({
           : (!item.installed
             ? h(Pill, { tone: 'neutral' }, '未安装')
             : (item.available
-              ? h(Btn, { label: item.latest ? ('更新到 ' + item.latest) : '安装更新', kind: 'primary', small: true, icon: 'download', 'data-testid': item.btnTestId, disabled: busy || conflict, onClick: item.onUpdate })
-              : (item.checked
-                ? h(Pill, { tone: 'ok' }, '已是最新')
-                : h(Pill, { tone: item.error ? 'err' : 'neutral' }, item.error ? '检查失败' : '未检查'))))
+              ? h(Btn, { label: item.updateLabel || (item.latest ? ('更新到 ' + item.latest) : '安装更新'), kind: 'primary', small: true, icon: 'download', 'data-testid': item.btnTestId, disabled: busy || conflict, onClick: item.onUpdate })
+              : (item.jobError
+                ? h(Btn, { label: '重试更新', kind: 'primary', small: true, icon: 'refresh', 'data-testid': item.btnTestId, disabled: busy || conflict, onClick: item.onUpdate })
+                : (item.checked
+                  ? h(Pill, { tone: 'ok' }, '已是最新')
+                  : h(Pill, { tone: item.error ? 'err' : 'neutral' }, item.error ? '检查失败' : '未检查')))))
         return h('div', { key: item.id, className: 'dnp-modal-line', 'data-testid': item.testid, style: { flexDirection: 'column', alignItems: 'stretch', gap: 0 } },
           h('div', { style: { display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: 12, width: '100%' } },
             h('div', { style: { flex: 1, minWidth: 0 } },

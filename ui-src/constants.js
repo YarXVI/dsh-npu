@@ -115,6 +115,8 @@
           { key: 'cpu-moe', label: '全部专家留 CPU (cpu-moe)', kind: 'select', options: ['', 'true', 'false'], hint: '把所有 MoE 专家权重放在 CPU/内存，节省显存。' },
           { key: 'threads-batch', label: '批处理线程数', kind: 'number', placeholder: '自动', min: -1, max: 256, hint: '提示词预填充阶段使用的 CPU 线程；留空跟随 CPU 线程数。' },
           { key: 'moe-cache-mib', label: 'MoE 专家 GPU 缓存（MiB）', kind: 'number', placeholder: '0', min: 0, max: 1048576, hint: '为留在 CPU 的 MoE 专家在显存开热缓存；0=关闭。实测部分模型上会明显拖慢 decode，改后请对比。' },
+          { key: 'moe-cache-fit', label: 'MoE 缓存全自动适配 (moe-cache-fit)', kind: 'select', options: ['', 'true', 'false'], hint: '对应 --moe-cache-fit：按空闲显存/内存和 CPU 核数自动选择专家分布、MoE 缓存与批处理参数；开启后将由引擎接管 n-cpu-moe。' },
+          { key: 'moe-cache-host-mib', label: 'MoE 专家主机内存缓存（MiB）', kind: 'number', placeholder: '0', min: 0, max: 1048576, hint: '对应 --moe-cache-host-mib：显存缓存与磁盘之间的主机内存缓冲层（0=关闭）。' },
           { key: 'moe-cache-cpu-share', label: 'MoE 缓存未命中走 CPU 比例', kind: 'number', placeholder: '0.0', min: 0, max: 1, hint: '0=未命中时上传 GPU 计算，1=全部由 CPU 计算；仅 MoE 专家 GPU 缓存 >0 时生效。' },
           { key: 'no-mmproj-offload', label: '视觉模块留存 CPU（省显存）', kind: 'select', options: ['', 'true', 'false'], hint: '开启（true）后 mmproj 视觉投影层不卸载到 GPU，可节省显存。' },
           { key: 'prio', label: '进程优先级', kind: 'select', options: ['', '-1', '0', '1', '2', '3'], hint: 'low(-1) 到 realtime(3)，一般不动。' },
@@ -171,35 +173,42 @@
     const STRATA_PARAM_GROUPS = [
       {
         id: 'strata-common', title: '上下文与思考',
-        desc: '传给 strata launch 的核心参数；最大上下文自动跟随模型文件上限。',
+        desc: '传给 strata launch 的核心参数；已自动按当前模型家族隐藏不适用/冲突项。',
         items: [
           {
-            key: 'ctx-size', label: '上下文长度', kind: 'slider',
+            key: 'ctx-size', label: '上下文长度', kind: 'slider', memTag: '吃显存/内存',
             slider: 'model.contextLength', step: 1024, fallback: 8192, min: 128, max: 1048576,
-            hint: '传给 strata launch --context；越大越吃显存。',
+            hint: '传给 strata launch --context；越大越吃显存（resident 模式下同步吃内存）。',
           },
-          { key: 'parallel', label: '并行请求数', kind: 'number', placeholder: '自动', hint: '传给 strata launch --parallel（1–64）；同时服务的请求越多，占用显存越大。', min: 1, max: 64 },
-          { key: 'thinking', label: '思考模式', kind: 'select', options: ['', 'on', 'off'], hint: '传给 strata launch --thinking；留空由引擎按模型默认决定。' },
-          { key: 'effort', label: '思考强度', kind: 'select', options: ['', 'low', 'medium', 'high'], hint: '传给 strata launch --effort；控制深度思考推理步数。' },
+          { key: 'parallel', label: '并行请求数', kind: 'number', excludeFamilies: ['hy4'], memTag: '倍增 KV', placeholder: '自动', hint: '传给 strata launch --parallel（1–64）；Hy4-Flash 仅支持单并发。', min: 1, max: 64 },
+          { key: 'effort', label: '思考强度', kind: 'select', families: ['qwen4'], options: ['', 'off', 'low', 'high', 'xhigh'], hint: 'Qwen4 专属（--effort）：off=关闭思考直接回答，high=默认，xhigh=极致深度思考。' },
+          { key: 'thinking', label: '思考模式', kind: 'select', families: ['ling', 'qwen4'], options: ['', 'on', 'off'], hint: 'Ling-3.2-Air 开关（Qwen4 下等价于 effort=high/off；若已设思考强度请优先用 effort）。' },
         ],
       },
       {
-        id: 'strata-memory', title: '显存、KV 与 MoE 调度',
-        desc: '控制 Strata 的 KV 量化精度、显存/内存预算、PLE 表精度与重叠传输。',
+        id: 'strata-memory', title: '显存、KV 与内存控制',
+        desc: '明确区分真正限内存/限显存的参数，并按模型家族自动隐藏冲突项。',
         items: [
-          { key: 'kv-quant', label: 'KV 缓存精度', kind: 'select', options: ['', 'int8', 'k8v4', 'fp16', 'bf16'], hint: 'Strata serve --kv：int8 / k8v4 可大幅降低长上下文显存占用。' },
-          { key: 'adapt-overlap', label: '自适应重叠传输', kind: 'select', options: ['', '1', '0'], hint: 'STRATA_ADAPT_OVERLAP：1=开启计算与专家加载重叠，通常可提速。' },
-          { key: 'vram-budget-gib', label: '显存预算（GiB）', kind: 'number', placeholder: '自动', min: 0, max: 256, hint: '传给 --vram-budget-gib；留空由引擎按空闲显存自动规划。' },
-          { key: 'ram-budget-gib', label: '内存预算（GiB）', kind: 'number', placeholder: '自动', min: 0, max: 1024, hint: '传给 --ram-budget-gib；限制 Strata 使用的系统内存上限。' },
-          { key: 'expert-vram', label: '常驻显存专家数', kind: 'number', placeholder: '自动', min: 0, max: 1024, hint: '传给 --expert-vram；指定常驻 GPU 的 MoE 专家缓存数量。' },
-          { key: 'cpu-coexec', label: 'CPU 协同线程数', kind: 'number', placeholder: '关闭（默认）', min: 1, max: 64, hint: '传给 --cpu-coexec（1–64 线程，仅 Ling-3.2-Air 生效）；留空为关闭，避免误传非法值。' },
-          { key: 'ple', label: 'PLE 表精度', kind: 'select', options: ['', 'q4', 'q8'], hint: '传给 --ple；留空按磁盘实际下载的 PLE 文件自动识别。' },
+          { key: 'kv-quant', label: 'KV 缓存精度', kind: 'select', memTag: '影响显存', options: ['', 'int8', 'k8v4', 'q4_0', 'fp8', 'fp16', 'bf16'], hint: 'Strata serve --kv：k8v4 / q4_0 可显著降低长上下文显存占用。' },
+          { key: 'kv-mode', label: 'KV 内存模式', kind: 'select', families: ['qwen4'], memTag: 'resident 吃内存', options: ['', 'grow', 'resident'], hint: '仅 Qwen4：grow=按需增长省显存；resident=--kv-resident 20480 把全量 KV 锁进系统内存（256K 约占 10–20 GB RAM）。' },
+          { key: 'ram-keep-gib', label: '为系统保留内存（GiB）', kind: 'number', families: ['qwen4'], memTag: '限制总内存', placeholder: '0（不保留）', min: 0, max: 512, hint: 'Qwen4 真正生效的内存上限（--ram-keep-gib）：例如 64G 内存填 32 ≈ 限制引擎只用 ~32G，防止 34G 专家池吃满全部内存。' },
+          { key: 'vram-reserve-mib', label: '显存安全预留（MiB）', kind: 'number', excludeFamilies: ['ling'], memTag: '预留显存', placeholder: '700', min: 128, max: 8192, hint: '传给 --vram-reserve-mib：Strata 默认用专家缓存填满除预留外全部显存；无显示卡可压至 320，想留 4G 显存请填 4096。' },
+          { key: 'conversation-cache-mib', label: '对话停泊缓存上限（MiB）', kind: 'number', families: ['qwen4'], memTag: '最高占 8G 内存', placeholder: '自动（最高 8192）', min: 0, max: 32768, hint: '仅 Qwen4（--conversation-cache-mib）：多轮会话停泊内存上限，默认最高额外占用 8 GiB RAM；填 0 可关闭省内存。' },
+          { key: 'ple-io', label: 'PLE 表读取模式', kind: 'select', families: ['qwen4'], memTag: 'ram/anon 占 11.5G', options: ['', 'direct', 'mmap', 'ram', 'anon'], hint: '仅 Qwen4（--ple-io）：direct=直读 SSD（0 内存占用，推荐）；ram/anon 会把整张 ~11.5 GB PLE 表加载进系统内存！' },
+          { key: 'ple', label: 'PLE 表精度', kind: 'select', families: ['qwen4'], memTag: 'q8 占 21.8G', options: ['', 'q4', 'q8'], hint: '仅 Qwen4（--ple）：q4≈11.5 GB，q8≈21.8 GB；留空按磁盘实际下载文件自动识别。' },
+          { key: 'prefill-batch', label: 'Prefill 批大小', kind: 'number', families: ['qwen4'], placeholder: '4096', min: 256, max: 16384, hint: '仅 Qwen4（--prefill）：调大提升长文预填充吞吐，也会略增临时显存。' },
+          { key: 'prefill-cpu-share', label: 'Prefill CPU 分担比例', kind: 'select', families: ['qwen4'], options: ['', 'auto', '0', '0.25', '0.5'], hint: '仅 Qwen4（STRATA_PREFILL_CPU_SHARE）：内存紧张时填 0 避免 CPU 预填充争抢内存。' },
+          { key: 'adapt-overlap', label: '自适应重叠传输', kind: 'select', families: ['qwen4'], options: ['', '1', '0'], hint: '仅 Qwen4（STRATA_ADAPT_OVERLAP）：1=开启计算与专家加载重叠，通常可提速。' },
+          { key: 'vram-budget-gib', label: '显存预算（GiB · Ling/Nemo 专属）', kind: 'number', families: ['ling', 'nemochonk'], memTag: '仅 Ling/Nemo', placeholder: '自动', min: 0, max: 256, hint: '传给 --vram-budget-gib（对 Qwen4 无效）；留空由引擎按空闲显存自动规划。' },
+          { key: 'ram-budget-gib', label: '内存预算（GiB · Ling 专属）', kind: 'number', families: ['ling'], memTag: '仅 Ling', placeholder: '自动', min: 0, max: 1024, hint: '传给 --ram-budget-gib（仅 Ling-3.2-Air 生效；Qwen4 请改用「为系统保留内存」）。' },
+          { key: 'cpu-coexec', label: 'CPU 协同线程数（Ling 专属）', kind: 'number', families: ['ling'], memTag: '仅 Ling', placeholder: '关闭（默认）', min: 1, max: 64, hint: '传给 --cpu-coexec（1–64 线程，仅 Ling-3.2-Air 生效）。' },
+          { key: 'expert-vram', label: '常驻显存专家预算（GiB · Hy4 专属）', kind: 'number', families: ['hy4'], memTag: '仅 Hy4', placeholder: '自动', min: 0, max: 1024, hint: '传给 --expert-vram（仅 Hy4-Flash 生效）。' },
         ],
       },
     ]
     const STRATA_MTP_PARAM_ITEMS = [
-      { key: 'draft-tokens', label: 'MTP 投机草稿 token 数', kind: 'number', placeholder: '自动（如 2–3）', min: 0, max: 8, hint: '传给 --draft-tokens / --spec；0=关闭投机，Qwen4 实测 2–3 较稳。' },
-      { key: 'draft-vocab', label: 'MTP 草稿词表大小', kind: 'number', placeholder: '自动', min: 0, max: 500000, hint: '传给 --draft-vocab；留空使用模型默认词表大小。' },
+      { key: 'draft-tokens', label: 'MTP 投机草稿 token 数', kind: 'number', families: ['qwen4', 'hy4'], placeholder: '自动（如 2–3）', min: 0, max: 8, hint: '传给 --draft-tokens / --spec；0=关闭投机，Qwen4 实测 2–3 较稳。' },
+      { key: 'draft-vocab', label: 'MTP 草稿词表范围', kind: 'select', options: ['', 'cjk', 'en', 'cyrillic', 'fr', 'latin'], hint: '传给 --draft-vocab：cjk=中日韩，en=英文/代码；留空按系统语言自动选择。' },
     ]
     const FLM_PARAM_GROUPS = [
       {

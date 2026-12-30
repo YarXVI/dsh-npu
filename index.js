@@ -922,14 +922,26 @@ export function apply(ctx, config = {}) {
     if (value) return { ...value }
     const p = strataProbeCache && strataProbeCache.value
     if (p && p.available) {
-      return { installed: true, current: String(p.version || ''), latest: '', available: false, checked: false, checkedAt: 0, error: '' }
+      const engineOutdated = p.engineOutdated === true
+      return {
+        installed: true,
+        current: String(p.version || ''),
+        latest: '',
+        controlBuild: String(p.controlBuild || ''),
+        engineVersion: String(p.engineVersion || ''),
+        engineOutdated,
+        available: engineOutdated,
+        checked: false,
+        checkedAt: 0,
+        error: '',
+      }
     }
-    return { installed: false, current: '', latest: '', available: false, checked: false, checkedAt: 0, error: '' }
+    return { installed: false, current: '', latest: '', controlBuild: '', engineVersion: '', engineOutdated: false, available: false, checked: false, checkedAt: 0, error: '' }
   }
 
   /**
-   * 检查 Strata 是否有新版本：远端最新版本 > 本机已装版本才算 available。
-   * 未安装、网络失败或版本号无法解析时一律 available=false，不展示可点击的更新按钮。
+   * 检查 Strata 是否有新版本：远端最新版本 > 本机已装版本，或 Control 已更新但 Engine 仍为旧版时算 available。
+   * 未安装、网络失败或版本号无法解析时（且 engine 未落后）一律 available=false，不展示可点击的更新按钮。
    */
   async function strataUpdateAvailability(force = false) {
     const now = Date.now()
@@ -938,7 +950,7 @@ export function apply(ctx, config = {}) {
     strataLatestInflight = (async () => {
       const probe = await strataProbe().catch(() => null)
       if (!probe || probe.available !== true) {
-        const value = { installed: false, current: '', latest: '', available: false, checked: false, checkedAt: Date.now(), error: '' }
+        const value = { installed: false, current: '', latest: '', controlBuild: '', engineVersion: '', engineOutdated: false, available: false, checked: false, checkedAt: Date.now(), error: '' }
         strataLatestCache = { at: Date.now(), value }
         return value
       }
@@ -946,12 +958,18 @@ export function apply(ctx, config = {}) {
         ok: false, latest: '', tag: '', checkedAt: Date.now(), error: String((e && e.message) || e),
       }))
       const current = String(probe.version || '')
+      const controlBuild = String(probe.controlBuild || '')
+      const engineVersion = String(probe.engineVersion || '')
+      const engineOutdated = probe.engineOutdated === true
       const latest = remote && remote.ok ? String(remote.latest || '') : ''
       const value = {
         installed: true,
         current,
         latest,
-        available: Boolean(latest && current && compareVersions(latest, current) > 0),
+        controlBuild,
+        engineVersion,
+        engineOutdated,
+        available: Boolean((latest && current && compareVersions(latest, current) > 0) || engineOutdated),
         checked: Boolean(remote && remote.ok),
         checkedAt: Number(remote && remote.checkedAt) || Date.now(),
         error: remote && remote.ok ? '' : String((remote && remote.error) || '无法检查最新版本'),
@@ -4054,6 +4072,9 @@ export function apply(ctx, config = {}) {
       // 单飞：已在更新就直接回当前进度快照，不新起一个 updater 去撞 update.lock；
       // 仍返回成功/已启动，避免重复点时看到红色失败条。
       const alreadyRunning = !!strataUpdating
+      if (!alreadyRunning && autoTuneJob.state === 'running' && isStrataBackend(autoTuneJob.backend)) {
+        throw new ApiError(409, 'Strata 自动寻优正在运行中，请等待完成或取消后再更新 Strata')
+      }
       if (!alreadyRunning) startStrataUpdate()
       return { ok: true, started: true, alreadyRunning, state: strataUpdateSnapshot() }
     },
@@ -5315,10 +5336,14 @@ export function apply(ctx, config = {}) {
       if (!id) throw new ApiError(400, '请指定要寻优的槽位 id')
       const hit = (cfg().slots || []).find((s) => s && s.id === id)
       if (!hit) throw new ApiError(404, `没有这个槽位：${id}`)
+      if (hit.embed === true) throw new ApiError(400, '嵌入（Embedding）槽位不支持对话自动寻优')
       if (autoTuneJob.state === 'running') throw new ApiError(409, '已有自动寻优任务正在运行，请等待完成或先取消')
       const b = String(hit.backend || '')
       const isSt = isStrataBackend(b)
       const isLl = b.startsWith('llamacpp')
+      if (isSt && strataUpdating) {
+        throw new ApiError(409, 'Strata 正在更新中，请等待更新完成后再启动 Strata 自动寻优（避免中断更新切换）')
+      }
       if (!isSt && !isLl) throw new ApiError(400, `当前框架（${b || '未知'}）暂不支持自动参数寻优`)
       const rawProfile = String((body && body.profile) || 'balanced').trim().toLowerCase()
       const profile = ['speed', 'balanced', 'quality', 'longctx', 'custom'].includes(rawProfile) ? rawProfile : 'balanced'
