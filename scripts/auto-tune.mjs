@@ -25,11 +25,22 @@ import { planMoeOffload } from '../lib/moe-plan.mjs'
 
 const DEFAULT_CONFIG = path.join(os.homedir(), '.dsh', 'dsh-npu.json')
 
+const LLAMA_PROFILE_META = Object.freeze({
+  speed: { label: '速度最快', decodeW: 0.80, prefillW: 0.20, defaultMarginMB: 768 },
+  balanced: { label: '能力均衡', decodeW: 0.65, prefillW: 0.35, defaultMarginMB: 1280 },
+  quality: { label: '质量最优', decodeW: 0.60, prefillW: 0.40, defaultMarginMB: 1280 },
+  longctx: { label: '长上下文', decodeW: 0.40, prefillW: 0.60, defaultMarginMB: 1536 },
+  custom: { label: '当前配置', decodeW: 0.60, prefillW: 0.40, defaultMarginMB: 1280 },
+})
+
 function parseArgs(argv) {
   const opts = {
     config: DEFAULT_CONFIG,
     slotId: 'chat-llamacpp',
+    profile: 'balanced',
+    useFit: true,
     marginMB: 1280,
+    marginExplicit: false,
     apply: false,
     dryRun: false,
     testNgram: false,
@@ -44,14 +55,19 @@ function parseArgs(argv) {
     const a = argv[i]
     if (a === '--apply') opts.apply = true
     else if (a === '--dry-run') opts.dryRun = true
+    else if (a === '--no-fit') opts.useFit = false
     else if (a === '--test-ngram') opts.testNgram = true
     else if (a === '--tune-kv') opts.tuneKv = true
+    else if (a === '--profile' && argv[i + 1]) {
+      const p = String(argv[++i] || '').trim().toLowerCase()
+      if (['speed', 'balanced', 'quality', 'longctx', 'custom'].includes(p)) opts.profile = p
+    }
     else if (a === '--ctx' && argv[i + 1]) opts.ctx = Math.max(512, Number(argv[++i]) || 0)
     else if (a === '--config' && argv[i + 1]) opts.config = argv[++i]
     else if (a === '--slot' && argv[i + 1]) opts.slotId = argv[++i]
     else if (a === '--exe' && argv[i + 1]) opts.exe = argv[++i]
     else if (a === '--ngram-dir' && argv[i + 1]) opts.ngramDir = argv[++i]
-    else if (a === '--margin-mb' && argv[i + 1]) opts.marginMB = Math.max(256, Number(argv[++i]) || 1280)
+    else if (a === '--margin-mb' && argv[i + 1]) { opts.marginMB = Math.max(256, Number(argv[++i]) || 1280); opts.marginExplicit = true }
     else if (a === '--max-tokens' && argv[i + 1]) opts.maxTokens = Math.max(32, Number(argv[++i]) || 128)
   }
   return opts
@@ -77,6 +93,24 @@ function detectLlamaBuild(exe) {
     const m = /build\s+(\d+)/i.exec(txt) || /b(\d{4,6})/i.exec(txt)
     return m ? `b${m[1]}` : 'unknown'
   } catch { return 'unknown' }
+}
+
+function detectLlamaFitSupport(exe) {
+  try {
+    const r = spawnSync(exe, ['--help'], { encoding: 'utf8', windowsHide: true, timeout: 5000 })
+    const txt = `${r.stdout || ''}\n${r.stderr || ''}`
+    return { fit: /--fit\b/.test(txt), fitTarget: /--fit-target\b/.test(txt), fitCtx: /--fit-ctx\b/.test(txt) }
+  } catch { return { fit: false, fitTarget: false, fitCtx: false } }
+}
+
+function scoreLlamaResult(profile, avgDecode, prefillTps, params) {
+  const meta = LLAMA_PROFILE_META[profile] || LLAMA_PROFILE_META.balanced
+  let s = (avgDecode / 50) * meta.decodeW + ((prefillTps || 0) / 400) * meta.prefillW
+  if (profile === 'quality') {
+    if (params.cacheTypeK === 'f16' && params.cacheTypeV === 'f16') s += 0.35
+    else if (params.cacheTypeK === 'q8_0' && params.cacheTypeV === 'q8_0') s += 0.12
+  }
+  return Math.round(s * 1000) / 1000
 }
 
 function freePort() {
@@ -165,6 +199,11 @@ async function benchCandidate(exe, slot, params, opts, prefillText) {
   if (preset['swa-full'] === 'true') args.push('--swa-full')
   if (preset['rope-scaling']) args.push('--rope-scaling', String(preset['rope-scaling']))
   if (!opts.cpuOnly && opts.device) args.push('-dev', opts.device)
+  if (!opts.cpuOnly && opts.nativeFit && opts.nativeFit.fit) {
+    args.push('--fit', 'on')
+    if (opts.nativeFit.fitTarget && opts.marginMB > 0) args.push('--fit-target', String(opts.marginMB))
+    if (opts.nativeFit.fitCtx && opts.effectiveCtx > 0) args.push('--fit-ctx', String(opts.effectiveCtx))
+  }
   if (params.nCpuMoe != null) args.push('--n-cpu-moe', String(params.nCpuMoe))
   if (params.threads != null) args.push('--threads', String(params.threads))
   if (params.threadsBatch != null) args.push('--threads-batch', String(params.threadsBatch))
@@ -225,8 +264,7 @@ async function benchCandidate(exe, slot, params, opts, prefillText) {
     const vramUsedMB = Math.max(gpuIdle ? gpuIdle.usedMB : 0, gpuAfter ? gpuAfter.usedMB : 0)
     const vramFreeMB = Math.min(gpuIdle ? gpuIdle.freeMB : Infinity, gpuAfter ? gpuAfter.freeMB : Infinity)
     const avgDecode = Math.round(((think.decodeTps + direct.decodeTps) / 2) * 100) / 100
-    // 综合得分：decode 权重 0.7 + prefill 权重 0.3（归一化到常见 50 tok/s / 400 tok/s 量级）
-    const score = Math.round(((avgDecode / 50) * 0.7 + (prefill.prefillTps / 400) * 0.3) * 1000) / 1000
+    const score = scoreLlamaResult(opts.profile, avgDecode, prefill.prefillTps || 0, params)
     return {
       ok: true,
       params,
@@ -291,8 +329,11 @@ async function main() {
   opts.configDataRoot = cfg.dataRoot || ''
   opts.effectiveNgramDir = opts.ngramDir || path.join(cfg.dataRoot || path.dirname(opts.config), '.cache', 'ngram')
   opts.device = String((cfg.deviceBinding && (cfg.deviceBinding[effectiveBackend] || cfg.deviceBinding[slot.backend])) || '').trim()
+  const profileMeta = LLAMA_PROFILE_META[opts.profile] || LLAMA_PROFILE_META.balanced
+  if (!opts.marginExplicit) opts.marginMB = profileMeta.defaultMarginMB
   opts.trackNvidia = !opts.cpuOnly && effectiveBackend === 'llamacpp-cuda'
   const build = detectLlamaBuild(exe)
+  opts.nativeFit = opts.useFit && !opts.cpuOnly ? detectLlamaFitSupport(exe) : { fit: false, fitTarget: false, fitCtx: false }
   const gpu = opts.trackNvidia ? queryNvidia() : null
   const totalModelSizeBytes = (modelPath) => {
     const base = path.basename(String(modelPath || ''))
@@ -314,7 +355,11 @@ async function main() {
   const extraMB = opts.useMtp ? Math.round(fs.statSync(slot.mtp).size / (1024 * 1024)) : 0
   const limits = readGgufLimits(slot.model) || {}
   const breakdown = readGgufTensorBreakdown(slot.model)
-  const ctx = opts.ctx || Number((slot.preset && slot.preset['ctx-size']) || slot.contextWindow) || 8192
+  let ctx = opts.ctx || Number((slot.preset && slot.preset['ctx-size']) || slot.contextWindow) || 8192
+  if (opts.profile === 'longctx' && !opts.ctx) {
+    const targetLong = limits.contextLength ? Math.min(limits.contextLength, Math.max(ctx, 65536)) : Math.max(ctx, 65536)
+    ctx = targetLong
+  }
   opts.effectiveCtx = ctx
   if (limits.contextLength && ctx > limits.contextLength) {
     console.warn(`⚠ 警告：目标 ctx=${ctx} 超过模型原生上限 ${limits.contextLength}（需依赖 RoPE/YaRN 外推）。`)
@@ -332,31 +377,65 @@ async function main() {
 
   const logical = os.cpus().length || 8
   const phys = Math.max(4, Math.floor(logical / 2))
-  const startNc = plan && plan.nCpuMoe > 0 ? plan.nCpuMoe : (Number((slot.preset && slot.preset['n-cpu-moe']) || 0) || null)
+  const sp = (slot.preset && typeof slot.preset === 'object') ? slot.preset : {}
+  const isCustom = opts.profile === 'custom'
+  const userNc = sp['n-cpu-moe'] != null && sp['n-cpu-moe'] !== '' && Number.isFinite(Number(sp['n-cpu-moe'])) ? Number(sp['n-cpu-moe']) : null
+  const startNc = (isCustom && userNc != null) ? userNc : (plan && plan.nCpuMoe > 0 ? plan.nCpuMoe : (userNc || null))
   const ncCandidates = startNc != null
-    ? [...new Set([startNc + 1, startNc, startNc - 1, startNc - 2].filter((n) => n >= 0 && n <= (limits.blockCount || 999)))]
+    ? (isCustom
+      ? [...new Set([startNc, startNc + 1, startNc + 2].filter((n) => n >= 0 && n <= (limits.blockCount || 999)))]
+      : [...new Set([startNc + 1, startNc, startNc - 1, startNc - 2].filter((n) => n >= 0 && n <= (limits.blockCount || 999)))])
     : [null]
-  const batchCandidates = [
-    { batchSize: 1024, ubatchSize: 512 },
-    { batchSize: 2048, ubatchSize: 1024 },
-    { batchSize: 2048, ubatchSize: 2048 },
-  ]
-  const kvCandidates = opts.tuneKv
-    ? [
-      { cacheTypeK: 'q8_0', cacheTypeV: 'q8_0' },
-      { cacheTypeK: 'q8_0', cacheTypeV: 'q4_0' },
-      { cacheTypeK: 'q4_0', cacheTypeV: 'q4_0' },
-    ]
-    : []
-  const threadCandidates = [...new Set([
-    Math.max(4, Math.round(phys * 0.5)),
-    Math.max(4, Math.round(phys * 0.75)),
-    phys,
-  ])].map((t) => ({ threads: t, threadsBatch: phys }))
-  const specCandidates = opts.useMtp ? [1, 2, 3] : [null]
+  const userBatch = Number(sp['batch-size']) || 0
+  const userUbatch = Number(sp['ubatch-size']) || 0
+  const batchCandidates = (isCustom && userBatch > 0)
+    ? [{ batchSize: userBatch, ubatchSize: userUbatch > 0 ? userUbatch : Math.min(userBatch, 1024) }]
+    : (opts.profile === 'longctx'
+      ? [
+        { batchSize: 2048, ubatchSize: 1024 },
+        { batchSize: 2048, ubatchSize: 2048 },
+      ]
+      : [
+        { batchSize: 1024, ubatchSize: 512 },
+        { batchSize: 2048, ubatchSize: 1024 },
+        { batchSize: 2048, ubatchSize: 2048 },
+      ])
+  const kvCandidates = isCustom
+    ? []
+    : (opts.profile === 'quality'
+      ? [
+        { cacheTypeK: 'f16', cacheTypeV: 'f16' },
+        { cacheTypeK: 'q8_0', cacheTypeV: 'q8_0' },
+      ]
+      : (opts.profile === 'longctx'
+        ? [
+          { cacheTypeK: 'q8_0', cacheTypeV: 'q4_0' },
+          { cacheTypeK: 'q4_0', cacheTypeV: 'q4_0' },
+          { cacheTypeK: 'q8_0', cacheTypeV: 'q8_0' },
+        ]
+        : (opts.profile === 'speed' || opts.tuneKv
+          ? [
+            { cacheTypeK: 'q8_0', cacheTypeV: 'q8_0' },
+            { cacheTypeK: 'q8_0', cacheTypeV: 'q4_0' },
+            { cacheTypeK: 'q4_0', cacheTypeV: 'q4_0' },
+          ]
+          : [])))
+  const userThreads = Number(sp.threads) || 0
+  const userThreadsBatch = Number(sp['threads-batch']) || 0
+  const threadCandidates = (isCustom && userThreads > 0)
+    ? [{ threads: userThreads, threadsBatch: userThreadsBatch > 0 ? userThreadsBatch : phys }]
+    : [...new Set([
+      Math.max(4, Math.round(phys * 0.5)),
+      Math.max(4, Math.round(phys * 0.75)),
+      phys,
+    ])].map((t) => ({ threads: t, threadsBatch: phys }))
+  const userSpec = sp['spec-draft-n-max'] != null && sp['spec-draft-n-max'] !== '' && Number.isInteger(Number(sp['spec-draft-n-max'])) ? Number(sp['spec-draft-n-max']) : null
+  const specCandidates = opts.useMtp
+    ? ((isCustom && userSpec != null) ? [userSpec] : (opts.profile === 'quality' ? [1, 2] : (opts.profile === 'speed' ? [2, 3, 4] : [1, 2, 3])))
+    : [null]
 
-  console.log(`=== llama.cpp 自动寻优 ===`)
-  console.log(`运行时: ${exe} (${build})`)
+  console.log(`=== llama.cpp 自动寻优（${profileMeta.label} / ${opts.profile}）===`)
+  console.log(`运行时: ${exe} (${build}) | 原生 --fit: ${opts.nativeFit.fit ? '已启用' : '不可用/关闭'}`)
   console.log(`槽位:   ${slot.id} -> ${path.basename(slot.model)} (${modelMB} MiB, MTP=${opts.useMtp ? extraMB + ' MiB' : 'disabled/none'}, ctx=${ctx}${limits.contextLength ? '/' + limits.contextLength : ''})`)
   console.log(`硬件:   CPU ${phys}C/${logical}T | ${opts.cpuOnly ? '设备: CPU (-ngl 0)' : `设备: GPU (${opts.device || '自动'})`} | VRAM ${gpu ? `${gpu.usedMB}/${gpu.totalMB} MiB (free ${gpu.freeMB} MiB)` : 'N/A'}`)
   console.log(`起点:   n-cpu-moe=${startNc} | 安全余量=${opts.marginMB} MiB`)

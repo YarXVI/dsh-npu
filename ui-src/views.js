@@ -53,10 +53,13 @@
         if (status === 507 || /out of memory|\boom\b|cuda.*alloc|hip.*alloc|vulkan.*memory|显存不足/i.test(msg)) {
           return { kind: 'oom', text: '显存不足：建议减小上下文长度或增加 CPU 卸载', action: 'args', actionLabel: '调整参数' }
         }
+        if (/tokenizer/i.test(msg)) {
+          return { kind: 'model', text: '缺少分词器（tokenizer）文件：请在模型文件同级目录放入 tokenizer 文件夹', action: 'diag', actionLabel: '查看诊断' }
+        }
         if (/\bdll\b|cublas|cudart|rocblas|vulkan-1|not found|找不到/i.test(msg)) {
           return { kind: 'deps', text: '运行环境缺少依赖或驱动组件', action: 'models', actionLabel: '检查引擎' }
         }
-        return { kind: 'other', text: msg.slice(0, 100), action: 'diag', actionLabel: '查看诊断' }
+        return { kind: 'other', text: msg.slice(0, 160), action: 'diag', actionLabel: '查看诊断' }
       }
 
       const renderWorkbenchCard = (item, idx) => h('article', {
@@ -102,6 +105,7 @@
         return h('div', {
           'data-testid': 'dnp-slot-error',
           className: 'hc-mc-err',
+          title: String(item.lastError.message || ''),
         },
         h('span', { className: 'hc-mc-err-text' }, diag.text),
         h(Btn, {

@@ -355,7 +355,7 @@ test('Strata preset validation, strataSlotLaunchArgs, and Strata/OGA modelLimits
     'vram-budget-gib': '14.5',
     'ram-budget-gib': '48',
     'expert-vram': '16',
-    'cpu-coexec': 'auto',
+    'cpu-coexec': '4',
     ple: 'q4',
     'draft-tokens': '3',
     'draft-vocab': '32768',
@@ -363,21 +363,24 @@ test('Strata preset validation, strataSlotLaunchArgs, and Strata/OGA modelLimits
   assert.deepEqual(ok.rejected, [])
   assert.equal(ok.preset.effort, 'high')
   assert.equal(ok.preset['kv-quant'], 'int8')
+  assert.equal(ok.preset['cpu-coexec'], '4')
   assert.equal(ok.preset['draft-tokens'], '3')
 
   const bad = normalizePreset({
     effort: 'ultra',
     'kv-quant': 'q2_k',
+    'cpu-coexec': 'auto',
     'draft-tokens': '99',
     ple: 'q2',
   }, STRATA_EXTRA_PRESET_KEYS)
-  assert.equal(bad.rejected.length, 4)
+  assert.equal(bad.rejected.length, 5)
 
   const enabledArgs = strataSlotLaunchArgs({
     disableMtp: false,
     preset: ok.preset,
   })
   assert.ok(enabledArgs.includes('--effort') && enabledArgs.includes('high'))
+  assert.ok(enabledArgs.includes('--cpu-coexec') && enabledArgs.includes('4'))
   assert.ok(enabledArgs.includes('--vram-budget-gib') && enabledArgs.includes('14.5'))
   assert.ok(enabledArgs.includes('--ple') && enabledArgs.includes('q4'))
   assert.ok(enabledArgs.includes('--draft-tokens') && enabledArgs.includes('3'))
@@ -585,4 +588,26 @@ test('auto-tune scripts carry ctx/KV/MTP-aware optimizations and slot.preset syn
   assert.ok(strataTune.includes("'kv-quant': String(winner.params.kv)"))
   assert.ok(strataTune.includes("'adapt-overlap': String(winner.params.overlap)"))
   assert.ok(strataTune.includes("'draft-tokens': String(winner.params.spec)"))
+})
+
+test('applyStrataServeOverrides preserves kv-quant, draft-tokens, and adapt-overlap on cold launch configs', async () => {
+  const { applyStrataServeOverrides } = await import('../lib/strata-service.mjs')
+  const base = {
+    args: ['--pack', 'p', '--kv', 'int8', '--spec', '2'],
+    args_written: ['--pack', 'p', '--kv', 'int8', '--spec', '2'],
+    args_derived: ['--pack', 'p', '--kv', 'int8', '--spec', '2'],
+    env: { FOO: '1' },
+  }
+  const slot = {
+    disableMtp: false,
+    preset: { 'kv-quant': 'k8v4', 'draft-tokens': '3', 'adapt-overlap': '1' },
+  }
+  const { config: out, changed } = applyStrataServeOverrides(base, slot)
+  assert.equal(changed, true)
+  assert.deepEqual(out.args, ['--pack', 'p', '--kv', 'k8v4', '--spec', '3'])
+  assert.deepEqual(out.args_written, out.args)
+  assert.deepEqual(out.args_derived, out.args)
+  assert.equal(out.qwen4_mtp_spec, 3)
+  assert.equal(out.env.FOO, '1')
+  assert.equal(out.env.STRATA_ADAPT_OVERLAP, '1')
 })

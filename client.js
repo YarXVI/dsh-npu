@@ -236,7 +236,7 @@ window.__ModuleLoader__.load({
           { key: 'vram-budget-gib', label: '显存预算（GiB）', kind: 'number', placeholder: '自动', min: 0, max: 256, hint: '传给 --vram-budget-gib；留空由引擎按空闲显存自动规划。' },
           { key: 'ram-budget-gib', label: '内存预算（GiB）', kind: 'number', placeholder: '自动', min: 0, max: 1024, hint: '传给 --ram-budget-gib；限制 Strata 使用的系统内存上限。' },
           { key: 'expert-vram', label: '常驻显存专家数', kind: 'number', placeholder: '自动', min: 0, max: 1024, hint: '传给 --expert-vram；指定常驻 GPU 的 MoE 专家缓存数量。' },
-          { key: 'cpu-coexec', label: 'CPU 协同执行', kind: 'select', options: ['', 'auto', 'on', 'off'], hint: '传给 --cpu-coexec；显存紧张时允许 CPU 协同计算冷专家。' },
+          { key: 'cpu-coexec', label: 'CPU 协同线程数', kind: 'number', placeholder: '关闭（默认）', min: 1, max: 64, hint: '传给 --cpu-coexec（1–64 线程，仅 Ling-3.2-Air 生效）；留空为关闭，避免误传非法值。' },
           { key: 'ple', label: 'PLE 表精度', kind: 'select', options: ['', 'q4', 'q8'], hint: '传给 --ple；留空按磁盘实际下载的 PLE 文件自动识别。' },
         ],
       },
@@ -2696,7 +2696,38 @@ window.__ModuleLoader__.load({
         loadStore.setSelectedGpuId(id)
         setSelectedGpuIdState(id)
       }
-      const gpuList = normalizeGpuList(load && load.gpus)
+      const rawGpuList = normalizeGpuList(load && load.gpus)
+      const telePhysGpus = extractPhysGpus(health, backends)
+      const rawComputeBase = String((c && c.computeBase) || '').trim().toLowerCase()
+      const curBeLower = String(backendId || (c && c.backendPref) || '').trim().toLowerCase()
+      const inferredBase = curBeLower.endsWith('-cuda') ? 'cuda'
+        : ((curBeLower.endsWith('-rocm') || curBeLower.endsWith('-hip')) ? 'rocm'
+          : (curBeLower.endsWith('-vulkan') ? 'vulkan'
+            : (curBeLower.endsWith('-sycl') ? 'sycl' : '')))
+      const effectiveBase = /^(vulkan|cuda|rocm)$/.test(rawComputeBase) ? rawComputeBase : inferredBase
+      const prefGpuRaw = String((c && c.preferredGpu) || '').trim().toLowerCase()
+      let gpuList = rawGpuList
+      if (/^(vulkan|cuda|rocm)$/.test(effectiveBase)) {
+        gpuList = gpuList.filter((g) => {
+          if (!g) return false
+          const matched = telePhysGpus.find((p) => (p.index != null && g.index != null && Number(p.index) === Number(g.index))
+            || (p.name && g.name && String(p.name).toLowerCase() === String(g.name).toLowerCase()))
+          return evaluateGpuCompatibility(matched || g, effectiveBase, backends, telePhysGpus).compatible === true
+        })
+      } else if (effectiveBase === 'sycl') {
+        gpuList = gpuList.filter((g) => {
+          if (!g) return false
+          const matched = telePhysGpus.find((p) => (p.index != null && g.index != null && Number(p.index) === Number(g.index))
+            || (p.name && g.name && String(p.name).toLowerCase() === String(g.name).toLowerCase()))
+          return String((matched || g).vendor || '').toLowerCase() === 'intel'
+        })
+      }
+      if (prefGpuRaw === 'cpu') {
+        gpuList = []
+      } else if (/^\d+(?:,\d+)*$/.test(prefGpuRaw)) {
+        const allowIdx = new Set(prefGpuRaw.split(',').map((x) => x.trim()).filter(Boolean))
+        gpuList = gpuList.filter((g) => g && (g.index == null || allowIdx.has(String(g.index))))
+      }
       const activeGpu = gpuList.length
         ? (gpuList.find((g) => g.id === selectedGpuId) || gpuList.find((g) => g.source === 'nvidia-smi') || gpuList[0])
         : null
@@ -2773,7 +2804,7 @@ window.__ModuleLoader__.load({
       const isWarnItem = (it) => !!(it && it.state === 'warn')
       const errSlots = slots.filter((x) => x && !x.ready && x.lastError && x.lastError.message)
       const oomSlot = errSlots.find((x) => Number(x.lastError.status) === 507 || /out of memory|\boom\b|cuda.*alloc|hip.*alloc|vulkan.*memory|显存不足/i.test(String(x.lastError.message || '')))
-      const depSlot = errSlots.find((x) => /\bdll\b|cublas|cudart|rocblas|vulkan-1|not found|找不到/i.test(String(x.lastError.message || '')))
+      const depSlot = errSlots.find((x) => !/tokenizer/i.test(String(x.lastError.message || '')) && /\bdll\b|cublas|cudart|rocblas|vulkan-1|not found|找不到/i.test(String(x.lastError.message || '')))
       const physGpus = extractPhysGpus(health, backends)
       const schedGpus = (scheduler && Array.isArray(scheduler.gpus)) ? scheduler.gpus : []
       const hwTag = resolveModelDeviceTag({
@@ -5048,13 +5079,25 @@ window.__ModuleLoader__.load({
       const at = autoTune || { state: 'idle' }
       const atRunning = at.state === 'running'
       const atForThis = !!(argsDlg && at.slotId === argsDlg.id)
+      const TUNE_PROFILES = [
+        { id: 'speed', label: '速度最快', hint: isArgsStrata ? '接入 Strata 原生 --tune quick --tune-allow-small，优先压缩 KV 与激进投机，最大化生成速度' : '接入 llama.cpp 原生 --fit on，收紧显存余量并偏重生成速度与高投机深度' },
+        { id: 'balanced', label: '能力均衡', hint: isArgsStrata ? '接入 Strata 原生 --tune quick 校准，在显存安全余量内平衡速度与输出精度' : '接入 llama.cpp 原生 --fit on，在显存安全余量内兼顾生成与预填充速度' },
+        { id: 'quality', label: '质量最优', hint: isArgsStrata ? '接入 Strata 原生 --tune thorough 校准，优先无损 FP16 KV 与保守确定性设置' : '接入 llama.cpp 原生 --fit on，优先无损 F16 KV 缓存与保守投机深度' },
+        { id: 'longctx', label: '长上下文', hint: isArgsStrata ? '接入 Strata 原生 --tune quick + --kv-grow 动态 KV，拉高上下文并偏重预填充吞吐' : '接入 llama.cpp 原生 --fit on + --fit-ctx，拉高上下文并优先高压缩 KV 与预填充速度' },
+        { id: 'custom', label: '当前配置', hint: '锁定已保存的上下文、KV 量化、思考/推理力度、投机等设定，仅对其余未锁定项做原生校准与稳态微调（修改参数后请先点「保存」）' },
+      ]
+      const curProfile = ['speed', 'balanced', 'quality', 'longctx', 'custom'].includes(String(argsDlg && argsDlg.tuneProfile || ''))
+        ? argsDlg.tuneProfile
+        : 'balanced'
+      const curProfileMeta = TUNE_PROFILES.find((p) => p.id === curProfile) || TUNE_PROFILES[1]
+      const runProfileMeta = TUNE_PROFILES.find((p) => p.id === at.profile) || null
       const atBar = canAutoTune ? h('div', { className: 'hc-autotune-bar', 'data-testid': 'dnp-args-autotune-bar' },
         atRunning
           ? h(React.Fragment, null,
             h('div', { className: 'hc-autotune-row' },
               h('span', { style: { fontSize: 12, fontWeight: 650, color: 'var(--hc-accent)', display: 'inline-flex', alignItems: 'center', gap: 6 } },
                 h('span', { className: 'hc-spin' }),
-                '正在实测寻优（' + (at.slotId || argsDlg.id) + '）…'),
+                '正在实测寻优（' + (at.slotId || argsDlg.id) + (runProfileMeta ? ' · ' + runProfileMeta.label : '') + '）…'),
               h(Btn, {
                 label: '取消寻优', kind: 'danger', small: true, 'data-testid': 'dnp-args-autotune-cancel',
                 onClick: () => post('slot/auto-tune/cancel', {}, '取消自动寻优', () => refresh(true)),
@@ -5066,7 +5109,7 @@ window.__ModuleLoader__.load({
               h('div', { style: { minWidth: 0 } },
                 h('div', { style: { fontSize: 12, fontWeight: 680, color: 'var(--hc-ink)', display: 'inline-flex', alignItems: 'center', gap: 5 } },
                   h(Icon, { name: 'spark', size: 13 }), '自动最优参数'),
-                h('div', { className: 'hc-param-hint' }, '复用实测寻优脚本（' + (isArgsStrata ? 'auto-tune-strata.mjs' : 'auto-tune.mjs') + '）自动测速并写入最优 preset，约 2–4 分钟')),
+                h('div', { className: 'hc-param-hint' }, curProfileMeta.hint)),
               argsDlg.confirmTune
                 ? h('div', { style: { display: 'inline-flex', gap: 6 } },
                   h(Btn, { label: '取消', kind: 'ghost', small: true, onClick: () => setModals((m) => ({ ...m, args: { ...m.args, confirmTune: false } })) }),
@@ -5075,7 +5118,7 @@ window.__ModuleLoader__.load({
                     disabled: busy || conflict,
                     onClick: () => {
                       setModals((m) => ({ ...m, args: { ...m.args, confirmTune: false } }))
-                      post('slot/auto-tune/start', { id: argsDlg.id }, '启动自动寻优', () => refresh(true))
+                      post('slot/auto-tune/start', { id: argsDlg.id, profile: curProfile }, '启动自动寻优（' + curProfileMeta.label + '）', () => refresh(true))
                     },
                   }))
                 : h(Btn, {
@@ -5083,8 +5126,16 @@ window.__ModuleLoader__.load({
                   disabled: busy || conflict,
                   onClick: () => setModals((m) => ({ ...m, args: { ...m.args, confirmTune: true } })),
                 })),
+            h('div', { className: 'hc-autotune-profiles', 'data-testid': 'dnp-args-autotune-profiles', style: { display: 'flex', flexWrap: 'wrap', gap: 6, marginTop: 6 } },
+              TUNE_PROFILES.map((p) => h('button', {
+                key: p.id,
+                type: 'button',
+                'data-testid': 'dnp-args-autotune-profile-' + p.id,
+                className: 'hc-btn hc-btn-sm ' + (curProfile === p.id ? 'hc-btn-primary' : 'hc-btn-ghost'),
+                onClick: () => setModals((m) => ({ ...m, args: { ...m.args, tuneProfile: p.id } })),
+              }, p.label))),
             argsDlg.confirmTune
-              ? h('div', { className: 'hc-param-hint', style: { color: 'var(--hc-warn)' } }, '将先暂停当前推理引擎以释放显存测速，寻优完成后自动写回配置。')
+              ? h('div', { className: 'hc-param-hint', style: { color: 'var(--hc-warn)' } }, '将先暂停当前推理引擎以释放显存，按「' + curProfileMeta.label + '」模式执行原生自举荐 + 实测寻优，完成后自动写回配置。')
               : null,
             atForThis && at.state === 'done'
               ? h('div', { className: 'hc-autotune-row', style: { color: 'var(--hc-ok)', fontSize: 11.5 } },
@@ -5116,6 +5167,119 @@ window.__ModuleLoader__.load({
             atForThis && at.state === 'failed'
               ? h('div', { className: 'hc-autotune-log', style: { color: 'var(--hc-err)' }, title: at.error || at.line }, '寻优失败：' + (at.error || at.line || '未知错误'))
               : null)) : null
+      const footprintBar = (argsDlg && !isArgsTts) ? (() => {
+        const p = argsDlg.params || {}
+        const slotObj = (Array.isArray(c.slots) ? c.slots : []).find((sl) => sl && sl.id === argsDlg.id) || null
+        const modList = Array.isArray(allModels) ? allModels : []
+        const targetPath = String((slotObj && (slotObj.serveModel || slotObj.model)) || '').toLowerCase().replace(/\\/g, '/')
+        const matchedMod = modList.find((m) => {
+          const mp = String((m && (m.path || m.file || m.dir)) || '').toLowerCase().replace(/\\/g, '/')
+          return mp && targetPath && (mp === targetPath || targetPath.startsWith(mp + '/') || mp.startsWith(targetPath + '/'))
+        }) || null
+        const rawBytes = Number((matchedMod && (matchedMod.sizeBytes || matchedMod.size)) || (slotObj && slotObj.sizeBytes) || 0)
+        const modelMB = rawBytes > 0
+          ? Math.round(rawBytes / (1024 * 1024))
+          : (Number(matchedMod && matchedMod.sizeMB) > 0 ? Math.round(Number(matchedMod.sizeMB)) : (isArgsStrata ? 25000 : 12000))
+        const ctxVal = Number(p['ctx-size']) || Number(slotObj && slotObj.contextWindow) || (isArgsStrata ? 32768 : 8192)
+        const parVal = Math.max(1, Number(p.parallel) || 1)
+        const visionMB = (argsDlg.availableMmproj && !argsDlg.disableMmproj) ? 880 : 0
+        const mtpMB = (argsDlg.availableMtp && !argsDlg.disableMtp) ? 380 : 0
+        const sched = (ctx.s && ctx.s.scheduler) || null
+        const budgets = (sched && sched.budgets) || {}
+        const schedGpus = Array.isArray(sched && sched.gpus) ? sched.gpus : []
+        const prefGpu = String(c.preferredGpu || '').trim().toLowerCase()
+        let activeGpus = schedGpus
+        if (/^\d+(?:,\d+)*$/.test(prefGpu)) {
+          const allow = new Set(prefGpu.split(',').map((x) => x.trim()))
+          const f = schedGpus.filter((g) => g && g.index != null && allow.has(String(g.index)))
+          if (f.length) activeGpus = f
+        } else if (isArgsStrata || String(argsDlg.backend || '').endsWith('-cuda')) {
+          const nv = schedGpus.filter((g) => g && /nvidia|tesla|rtx|gtx|quadro/i.test(String(g.name || '') + ' ' + String(g.vendor || '')))
+          if (nv.length) activeGpus = nv
+        }
+        const gpuTotalMB = activeGpus.reduce((sum, g) => sum + (Number(g.vramTotalMB) || Number(g.vramBudgetMB) || 0), 0)
+          || (Array.isArray(addPhysGpus) && addPhysGpus[0] ? (Number(addPhysGpus[0].vramMB) || 0) : 0)
+        const sysRamTotalMB = Number(budgets.totalRamMB) || Number(backends && backends.hardware && backends.hardware.memory && backends.hardware.memory.totalMB) || 32768
+        const sysRamFreeMB = Number(budgets.freeRamMB) || 0
+        const userVramBudMB = Number(p['vram-budget-gib']) > 0 ? Math.round(Number(p['vram-budget-gib']) * 1024) : 0
+        const userRamBudMB = Number(p['ram-budget-gib']) > 0 ? Math.round(Number(p['ram-budget-gib']) * 1024) : 0
+        const vramDenomMB = userVramBudMB > 0 ? (gpuTotalMB > 0 ? Math.min(gpuTotalMB, userVramBudMB) : userVramBudMB) : (gpuTotalMB || 16384)
+        const ramDenomMB = userRamBudMB > 0 ? userRamBudMB : (Number(budgets.ramBudgetMB) || sysRamTotalMB)
+
+        let kvMB = 0
+        let estVramMB = 0
+        let estRamMB = 0
+        let vramSub = ''
+        let ramSub = ''
+        if (isArgsStrata) {
+          const kvKind = String(p['kv-quant'] || 'int8').trim().toLowerCase()
+          const bytesPerCell = kvKind === 'fp16' ? 2112 : (kvKind === 'q4_0' ? 544 : (kvKind === 'k8v4' ? 816 : 1056))
+          kvMB = Math.round((ctxVal * parVal * bytesPerCell) / (1024 * 1024))
+          const overheadMB = 950
+          const totalNeedMB = modelMB + kvMB + visionMB + mtpMB + overheadMB
+          const vramCapMB = Math.round(vramDenomMB * 0.94)
+          const fixedGpuMB = Math.round(kvMB + visionMB + mtpMB + overheadMB + Math.min(modelMB, 4600))
+          estVramMB = Math.min(totalNeedMB, Math.max(fixedGpuMB, vramCapMB))
+          if (estVramMB > vramDenomMB) estVramMB = Math.min(totalNeedMB, vramDenomMB + Math.round((fixedGpuMB - vramDenomMB) * 0.5))
+          const spillMB = Math.max(0, totalNeedMB - estVramMB)
+          estRamMB = spillMB + 1200
+          vramSub = 'KV ' + fmtMb(kvMB) + '（' + kvKind + '）' + (visionMB ? ' · 视觉 ' + fmtMb(visionMB) : '') + (mtpMB ? ' · MTP ' + fmtMb(mtpMB) : '')
+          ramSub = (spillMB > 0 ? ('冷专家溢出 ' + fmtMb(spillMB) + ' · ') : '') + (sysRamFreeMB > 0 ? ('系统当前剩余 ' + fmtMb(sysRamFreeMB)) : ('内存池上限 ' + fmtMb(ramDenomMB)))
+        } else if (isArgsLlama) {
+          const ml = (argsDlg && argsDlg.modelLimits) || {}
+          const blocks = Number(ml.blockCount) > 0 ? Number(ml.blockCount) : 32
+          const kvFactor = (t) => (/q4/i.test(t) ? 0.56 : (/q8/i.test(t) ? 1.06 : 2.0))
+          const tk = String(p['cache-type-k'] || 'q8_0')
+          const tv = String(p['cache-type-v'] || 'q8_0')
+          kvMB = Math.round((ctxVal * parVal / 1024) * (blocks / 32) * 16 * ((kvFactor(tk) + kvFactor(tv)) / 2))
+          const nglRaw = String(p['n-gpu-layers'] ?? 'all').trim().toLowerCase()
+          const isCpuOnly = nglRaw === '0'
+          const gpuLayerFrac = isCpuOnly ? 0 : ((nglRaw === '' || nglRaw === 'all' || nglRaw === 'auto') ? 1 : Math.min(1, Math.max(0, Number(nglRaw) / blocks)))
+          const nCpuMoe = Number(p['n-cpu-moe']) > 0 ? Math.min(blocks, Number(p['n-cpu-moe'])) : 0
+          const moeOffloadFrac = nCpuMoe > 0 ? (nCpuMoe / blocks) * 0.78 : 0
+          const gpuWeightMB = Math.round(modelMB * gpuLayerFrac * (1 - moeOffloadFrac))
+          const ramWeightMB = Math.max(0, modelMB - gpuWeightMB)
+          estVramMB = isCpuOnly ? 0 : (gpuWeightMB + kvMB + visionMB + mtpMB + 700)
+          estRamMB = ramWeightMB + (isCpuOnly ? (kvMB + visionMB + mtpMB) : 0) + 900
+          vramSub = isCpuOnly ? '纯 CPU 模式（零显存占用）' : ('权重 ' + fmtMb(gpuWeightMB) + ' + KV ' + fmtMb(kvMB) + (visionMB ? ' + 视觉' : '') + (mtpMB ? ' + MTP' : ''))
+          ramSub = (ramWeightMB > 0 ? ('CPU 分担权重 ' + fmtMb(ramWeightMB) + ' · ') : '') + (sysRamFreeMB > 0 ? ('系统当前剩余 ' + fmtMb(sysRamFreeMB)) : ('内存上限 ' + fmtMb(ramDenomMB)))
+        } else {
+          kvMB = Math.round((ctxVal * parVal / 1024) * 18)
+          estVramMB = 0
+          estRamMB = modelMB + kvMB + 800
+          vramSub = '统一共享内存 / NPU 模式'
+          ramSub = '权重 ' + fmtMb(modelMB) + ' + KV ' + fmtMb(kvMB) + (sysRamFreeMB > 0 ? (' · 系统剩余 ' + fmtMb(sysRamFreeMB)) : '')
+        }
+        const vramPct = vramDenomMB > 0 ? Math.min(100, Math.round((estVramMB / vramDenomMB) * 100)) : 0
+        const ramPct = ramDenomMB > 0 ? Math.min(100, Math.round((estRamMB / ramDenomMB) * 100)) : 0
+        const vramOver = vramDenomMB > 0 && estVramMB > vramDenomMB
+        const ramOver = ramDenomMB > 0 && estRamMB > ramDenomMB
+        const ramTightSys = sysRamFreeMB > 0 && estRamMB > sysRamFreeMB * 1.15
+        const overallTone = (vramOver || ramOver) ? 'err' : ((vramPct >= 88 || ramPct >= 85 || ramTightSys) ? 'warn' : 'ok')
+        const overallText = (vramOver || ramOver) ? '可能超限' : ((vramPct >= 88 || ramPct >= 85 || ramTightSys) ? '占用偏紧' : '空间充裕')
+        const vramFillStyle = { width: vramPct + '%', ...(vramOver ? { background: 'var(--hc-err)' } : (vramPct >= 88 ? { background: 'var(--hc-warn)' } : {})) }
+        const ramFillStyle = { width: ramPct + '%', ...(ramOver ? { background: 'var(--hc-err)' } : (ramPct >= 85 ? { background: 'var(--hc-warn)' } : {})) }
+        return h('div', { className: 'hc-autotune-bar', 'data-testid': 'dnp-args-footprint-preview', style: { marginTop: 8 } },
+          h('div', { className: 'hc-autotune-row', style: { marginBottom: 8 } },
+            h('div', { style: { fontSize: 12, fontWeight: 680, color: 'var(--hc-ink)', display: 'inline-flex', alignItems: 'center', gap: 6 } },
+              h(Icon, { name: 'cpu', size: 13 }), '资源占用预览（按当前参数估算）'),
+            h(Pill, { tone: overallTone, dot: true }, overallText)),
+          h('div', { className: 'hc-gpu-grid' },
+            h('div', { className: 'hc-meter' },
+              h('div', { className: 'hc-meter-top' },
+                h('span', { className: 'hc-meter-label' }, '预估显存 VRAM'),
+                h('span', { className: 'hc-meter-val' }, fmtMb(estVramMB) + ' / ' + fmtMb(vramDenomMB) + ' · ' + vramPct + '%')),
+              h('div', { className: 'hc-progress' },
+                h('span', { className: 'hc-progress-fill', style: vramFillStyle })),
+              h('div', { className: 'hc-meter-sub' }, vramSub)),
+            h('div', { className: 'hc-meter' },
+              h('div', { className: 'hc-meter-top' },
+                h('span', { className: 'hc-meter-label' }, '预估内存 RAM'),
+                h('span', { className: 'hc-meter-val' }, fmtMb(estRamMB) + ' / ' + fmtMb(ramDenomMB) + ' · ' + ramPct + '%')),
+              h('div', { className: 'hc-progress' },
+                h('span', { className: 'hc-progress-fill is-ram', style: ramFillStyle })),
+              h('div', { className: 'hc-meter-sub' }, ramSub))))
+      })() : null
       const argsModal = h(Modal, {
         open: !!argsDlg,
         title: '模型启动参数',
@@ -5178,6 +5342,7 @@ window.__ModuleLoader__.load({
               h(Btn, { label: '打开目录', kind: 'secondary', small: true, icon: 'folder', disabled: busy, onClick: () => post('tts/open-dir', {}, '打开 TTS 目录') })))
           : h(React.Fragment, null,
           atBar,
+          footprintBar,
           h('div', { className: 'hc-subtabs' },
             h('button', { type: 'button', className: 'hc-subtab', 'data-testid': 'dnp-args-tab-gui', 'aria-pressed': argsDlg.mode !== 'raw', onClick: () => setModals((m) => ({ ...m, args: { ...m.args, mode: 'gui' } })) }, '常用参数'),
             h('button', { type: 'button', className: 'hc-subtab', 'data-testid': 'dnp-args-tab-raw', 'aria-pressed': argsDlg.mode === 'raw', onClick: () => setModals((m) => ({ ...m, args: { ...m.args, mode: 'raw' } })) }, isArgsLlama ? '高级与命令行' : '高级命令行')),
@@ -5435,7 +5600,7 @@ window.__ModuleLoader__.load({
         open: !!(hub && hub.open),
         title: hub && hub.repo ? hub.repo : '选择模型文件',
         sub: (hub && (hub.files || []).some((f) => f && f.format === 'Strata'))
-          ? 'Strata 仓库已按「主模型 / 配套 PLE 表 / 视觉 / MTP 草稿」分组，推荐直接整套下载主模型 + 配套 PLE。'
+          ? 'Strata 仓库已按「主模型 / 配套 PLE 表 / 分词器 / 视觉 / MTP 草稿」分组，推荐直接整套下载主模型 + 配套 PLE + 分词器。'
           : '选择适合你显存容量的量化文件下载到本地 Mods 目录。',
         icon: 'download',
         width: 620,
@@ -5446,16 +5611,20 @@ window.__ModuleLoader__.load({
           hub.loading ? h('div', { className: 'hc-empty' }, h('span', { className: 'hc-spin' }), '正在读取仓库文件清单…')
             : (hub.files || []).length
               ? (() => {
-                const roleOf = (f) => f.role || (f.ple ? 'ple' : (f.mmproj ? 'vision' : (f.mtp ? 'mtp' : 'main')))
-                const groups = [
-                  { id: 'main', title: '主模型（必选其一）' },
-                  { id: 'ple', title: '配套 PLE / NG 嵌入表（Strata 必需）' },
-                  { id: 'vision', title: '可选视觉模块（Vision / mmproj）' },
-                  { id: 'mtp', title: '可选 MTP 投机解码草稿（按需选 1 个）' },
-                ]
+                const roleOf = (f) => f.role || (f.ple ? 'ple' : (f.tokenizer ? 'tokenizer' : (f.mmproj ? 'vision' : (f.mtp ? 'mtp' : 'main'))))
                 const allFiles = hub.files || []
                 const isStrataHub = allFiles.some((f) => f && f.format === 'Strata')
+                const groups = [
+                  { id: 'main', title: '主模型（必选其一）' },
+                  { id: 'ple', title: '配套 PLE / Engram 嵌入表（Strata 必需）' },
+                  { id: 'tokenizer', title: isStrataHub ? '配套分词器（Tokenizer，Strata 必需）' : '配套配置与词表（ONNX 必需）' },
+                  { id: 'vision', title: '可选视觉模块（Vision / mmproj）' },
+                  { id: 'mtp', title: '可选加速模块（MTP / DFlash / Loop，按需选 1 个）' },
+                ]
                 const pleFiles = allFiles.filter((f) => roleOf(f) === 'ple').sort((a, b) => (Number(a.size) || 0) - (Number(b.size) || 0))
+                const tokenizerFiles = allFiles.filter((f) => roleOf(f) === 'tokenizer')
+                const tokenizerPaths = tokenizerFiles.reduce((acc, t) => acc.concat(Array.isArray(t.paths) && t.paths.length ? t.paths : (t.path ? [t.path] : [])), [])
+                const tokenizerSize = tokenizerFiles.reduce((sum, t) => sum + (Number(t.size) || 0), 0)
                 const mtpFiles = allFiles.filter((f) => roleOf(f) === 'mtp').sort((a, b) => (Number(a.size) || 0) - (Number(b.size) || 0))
                 const visionFiles = allFiles.filter((f) => roleOf(f) === 'vision').sort((a, b) => (Number(a.size) || 0) - (Number(b.size) || 0))
                 const defaultMtpFile = mtpFiles.find((m) => !/ptq/i.test(m.path)) || mtpFiles[0] || null
@@ -5553,6 +5722,7 @@ window.__ModuleLoader__.load({
                   const bundlePaths = []
                   const seenP = new Set()
                   const addBundlePath = (p) => { if (p && !seenP.has(p)) { seenP.add(p); bundlePaths.push(p) } }
+                  const includeTokenizer = (isStrataMain || (f.format === 'ONNX' && isMainRole)) && tokenizerPaths.length > 0
                   if (isMainRole) {
                     if (Array.isArray(f.paths) && f.paths.length > 1) {
                       f.paths.forEach(addBundlePath)
@@ -5560,21 +5730,25 @@ window.__ModuleLoader__.load({
                       addBundlePath(f.path)
                     }
                     if (pickedPleFile) addBundlePath(pickedPleFile.path)
+                    if (includeTokenizer) tokenizerPaths.forEach(addBundlePath)
                     if (pickedVisionFile) addBundlePath(pickedVisionFile.path)
                     if (pickedMtpFile) addBundlePath(pickedMtpFile.path)
                   }
-                  const hasExtras = !!(pickedPleFile || pickedVisionFile || pickedMtpFile)
+                  const hasExtras = !!(pickedPleFile || includeTokenizer || pickedVisionFile || pickedMtpFile)
                   const showBundle = isMainRole && hasExtras && bundlePaths.length > 1
                   const bundleParts = []
                   if (pickedPleFile) bundleParts.push(pleTagOf(pickedPleFile))
+                  if (includeTokenizer) bundleParts.push(isStrataMain ? 'Tokenizer' : '配套配置')
                   if (pickedVisionFile) bundleParts.push('Vision')
                   if (pickedMtpFile) bundleParts.push('MTP')
                   const bundleTotal = (Number(f.size) || 0)
                     + (pickedPleFile ? Number(pickedPleFile.size) || 0 : 0)
+                    + (includeTokenizer ? tokenizerSize : 0)
                     + (pickedVisionFile ? Number(pickedVisionFile.size) || 0 : 0)
                     + (pickedMtpFile ? Number(pickedMtpFile.size) || 0 : 0)
                   const bundleLabelNames = [f.label || f.name || f.path]
                     .concat(pickedPleFile ? [pickedPleFile.label || pickedPleFile.path] : [])
+                    .concat(includeTokenizer ? ['Tokenizer'] : [])
                     .concat(pickedVisionFile ? [pickedVisionFile.label || pickedVisionFile.path] : [])
                     .concat(pickedMtpFile ? [pickedMtpFile.label || pickedMtpFile.path] : [])
                     .join(' + ')
@@ -5590,9 +5764,10 @@ window.__ModuleLoader__.load({
                         f.format === 'Strata' ? h(Pill, { tone: 'neutral' }, 'Strata') : null,
                         f.quant ? h(Pill, { tone: 'neutral' }, f.quant) : null,
                         f.ple ? h(Pill, { tone: 'warn' }, 'PLE 配套') : null,
+                        f.tokenizer ? h(Pill, { tone: 'warn' }, f.roleLabel || 'Tokenizer 必需') : null,
                         f.mmproj ? h(Pill, { tone: 'info' }, f.roleLabel || '视觉 mmproj') : null,
                         f.mtp ? h(Pill, { tone: 'neutral' }, f.roleLabel || '草稿 MTP') : null,
-                        h('span', null, hubSizeText(f.size) + (f.shards > 1 ? (' · ' + f.shards + ' 个分片') : '')),
+                        h('span', null, hubSizeText(f.size) + (f.shards > 1 ? (' · ' + f.shards + (f.tokenizer ? ' 个文件' : ' 个分片')) : '')),
                         showBundle
                           ? h('span', { style: { color: 'var(--hc-accent)' } }, '整套含：' + bundleParts.join(' + ') + '（共 ' + hubSizeText(bundleTotal) + '）')
                           : null)),
@@ -5860,10 +6035,13 @@ window.__ModuleLoader__.load({
         if (status === 507 || /out of memory|\boom\b|cuda.*alloc|hip.*alloc|vulkan.*memory|显存不足/i.test(msg)) {
           return { kind: 'oom', text: '显存不足：建议减小上下文长度或增加 CPU 卸载', action: 'args', actionLabel: '调整参数' }
         }
+        if (/tokenizer/i.test(msg)) {
+          return { kind: 'model', text: '缺少分词器（tokenizer）文件：请在模型文件同级目录放入 tokenizer 文件夹', action: 'diag', actionLabel: '查看诊断' }
+        }
         if (/\bdll\b|cublas|cudart|rocblas|vulkan-1|not found|找不到/i.test(msg)) {
           return { kind: 'deps', text: '运行环境缺少依赖或驱动组件', action: 'models', actionLabel: '检查引擎' }
         }
-        return { kind: 'other', text: msg.slice(0, 100), action: 'diag', actionLabel: '查看诊断' }
+        return { kind: 'other', text: msg.slice(0, 160), action: 'diag', actionLabel: '查看诊断' }
       }
 
       const renderWorkbenchCard = (item, idx) => h('article', {
@@ -5909,6 +6087,7 @@ window.__ModuleLoader__.load({
         return h('div', {
           'data-testid': 'dnp-slot-error',
           className: 'hc-mc-err',
+          title: String(item.lastError.message || ''),
         },
         h('span', { className: 'hc-mc-err-text' }, diag.text),
         h(Btn, {
@@ -8113,6 +8292,7 @@ window.__ModuleLoader__.load({
                 h('span', { className: 'hc-progress-fill is-ram', style: { width: warmPct + '%' } })),
               h('div', { className: 'hc-meter-sub' },
                 '系统剩余 ' + fmtMb(budgets.freeRamMB) +
+                (budgets.ramWatermark === 'critical' ? ' · 高水位' : (budgets.ramWatermark === 'tight' ? ' · 偏紧' : '')) +
                 ' · ' + (sched && sched.preemptPolicy === 'queue' ? '严格排队' : sched && sched.preemptPolicy === 'preempt' ? '立即抢占' : '安全点插队') +
                 ' · 排队 ' + q.length +
                 ((Number(stats.spills) || Number(stats.demotions)) ? (' · 溢出 ' + (stats.spills || 0) + ' / 降级 ' + (stats.demotions || 0)) : '')))),
@@ -9070,6 +9250,7 @@ window.__ModuleLoader__.load({
           const body = { repo, file: fileName, async: true }
           if (activeMirror) body.mirror = activeMirror
           if (activeRevision) body.revision = activeRevision
+          if (file.format === 'Strata' || file.format === 'ONNX') body.forceFormat = file.format
           if (Array.isArray(file.paths) && file.paths.length > 1) body.files = file.paths
           const { res, data } = await requestJson('model/download', {
             method: 'POST',

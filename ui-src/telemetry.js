@@ -744,7 +744,38 @@
         loadStore.setSelectedGpuId(id)
         setSelectedGpuIdState(id)
       }
-      const gpuList = normalizeGpuList(load && load.gpus)
+      const rawGpuList = normalizeGpuList(load && load.gpus)
+      const telePhysGpus = extractPhysGpus(health, backends)
+      const rawComputeBase = String((c && c.computeBase) || '').trim().toLowerCase()
+      const curBeLower = String(backendId || (c && c.backendPref) || '').trim().toLowerCase()
+      const inferredBase = curBeLower.endsWith('-cuda') ? 'cuda'
+        : ((curBeLower.endsWith('-rocm') || curBeLower.endsWith('-hip')) ? 'rocm'
+          : (curBeLower.endsWith('-vulkan') ? 'vulkan'
+            : (curBeLower.endsWith('-sycl') ? 'sycl' : '')))
+      const effectiveBase = /^(vulkan|cuda|rocm)$/.test(rawComputeBase) ? rawComputeBase : inferredBase
+      const prefGpuRaw = String((c && c.preferredGpu) || '').trim().toLowerCase()
+      let gpuList = rawGpuList
+      if (/^(vulkan|cuda|rocm)$/.test(effectiveBase)) {
+        gpuList = gpuList.filter((g) => {
+          if (!g) return false
+          const matched = telePhysGpus.find((p) => (p.index != null && g.index != null && Number(p.index) === Number(g.index))
+            || (p.name && g.name && String(p.name).toLowerCase() === String(g.name).toLowerCase()))
+          return evaluateGpuCompatibility(matched || g, effectiveBase, backends, telePhysGpus).compatible === true
+        })
+      } else if (effectiveBase === 'sycl') {
+        gpuList = gpuList.filter((g) => {
+          if (!g) return false
+          const matched = telePhysGpus.find((p) => (p.index != null && g.index != null && Number(p.index) === Number(g.index))
+            || (p.name && g.name && String(p.name).toLowerCase() === String(g.name).toLowerCase()))
+          return String((matched || g).vendor || '').toLowerCase() === 'intel'
+        })
+      }
+      if (prefGpuRaw === 'cpu') {
+        gpuList = []
+      } else if (/^\d+(?:,\d+)*$/.test(prefGpuRaw)) {
+        const allowIdx = new Set(prefGpuRaw.split(',').map((x) => x.trim()).filter(Boolean))
+        gpuList = gpuList.filter((g) => g && (g.index == null || allowIdx.has(String(g.index))))
+      }
       const activeGpu = gpuList.length
         ? (gpuList.find((g) => g.id === selectedGpuId) || gpuList.find((g) => g.source === 'nvidia-smi') || gpuList[0])
         : null
@@ -821,7 +852,7 @@
       const isWarnItem = (it) => !!(it && it.state === 'warn')
       const errSlots = slots.filter((x) => x && !x.ready && x.lastError && x.lastError.message)
       const oomSlot = errSlots.find((x) => Number(x.lastError.status) === 507 || /out of memory|\boom\b|cuda.*alloc|hip.*alloc|vulkan.*memory|显存不足/i.test(String(x.lastError.message || '')))
-      const depSlot = errSlots.find((x) => /\bdll\b|cublas|cudart|rocblas|vulkan-1|not found|找不到/i.test(String(x.lastError.message || '')))
+      const depSlot = errSlots.find((x) => !/tokenizer/i.test(String(x.lastError.message || '')) && /\bdll\b|cublas|cudart|rocblas|vulkan-1|not found|找不到/i.test(String(x.lastError.message || '')))
       const physGpus = extractPhysGpus(health, backends)
       const schedGpus = (scheduler && Array.isArray(scheduler.gpus)) ? scheduler.gpus : []
       const hwTag = resolveModelDeviceTag({

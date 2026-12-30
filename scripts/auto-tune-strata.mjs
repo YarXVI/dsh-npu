@@ -27,7 +27,10 @@ function parseArgs(argv) {
     strataConfig: DEFAULT_STRATA_CFG,
     strataConfigExplicit: false,
     slotId: 'chat-strata-cuda',
+    profile: 'balanced',
+    nativeTune: true,
     marginMB: 1024,
+    marginExplicit: false,
     ctx: 0,
     includeSpec0: false,
     apply: false,
@@ -39,12 +42,17 @@ function parseArgs(argv) {
     const a = argv[i]
     if (a === '--apply') opts.apply = true
     else if (a === '--dry-run') opts.dryRun = true
+    else if (a === '--no-native-tune') opts.nativeTune = false
     else if (a === '--include-spec0') opts.includeSpec0 = true
+    else if (a === '--profile' && argv[i + 1]) {
+      const p = String(argv[++i] || '').trim().toLowerCase()
+      if (['speed', 'balanced', 'quality', 'longctx', 'custom'].includes(p)) opts.profile = p
+    }
     else if (a === '--ctx' && argv[i + 1]) opts.ctx = Math.max(512, Number(argv[++i]) || 0)
     else if (a === '--config' && argv[i + 1]) opts.npuConfig = argv[++i]
     else if (a === '--strata-config' && argv[i + 1]) { opts.strataConfig = argv[++i]; opts.strataConfigExplicit = true }
     else if (a === '--slot' && argv[i + 1]) opts.slotId = argv[++i]
-    else if (a === '--margin-mb' && argv[i + 1]) opts.marginMB = Math.max(256, Number(argv[++i]) || 1024)
+    else if (a === '--margin-mb' && argv[i + 1]) { opts.marginMB = Math.max(256, Number(argv[++i]) || 1024); opts.marginExplicit = true }
     else if (a === '--max-tokens' && argv[i + 1]) opts.maxTokens = Math.max(64, Number(argv[++i]) || 256)
   }
   return opts
@@ -64,12 +72,30 @@ function freePort() {
   })
 }
 
+function removeFlag(args, flag) {
+  const out = []
+  const arr = Array.isArray(args) ? args : []
+  for (let i = 0; i < arr.length; i += 1) {
+    if (arr[i] === flag) { i += 1; continue }
+    out.push(arr[i])
+  }
+  return out
+}
+
 function replaceFlag(args, flag, value) {
   const out = Array.isArray(args) ? args.slice() : []
   const i = out.indexOf(flag)
   if (i >= 0 && i + 1 < out.length) out[i + 1] = String(value)
   else out.push(flag, String(value))
   return out
+}
+
+function replaceContextFlag(args, ctxVal, cfg) {
+  const arr = Array.isArray(args) ? args.slice() : []
+  if (!ctxVal) return arr
+  const isLing = /ling/i.test(String((cfg && (cfg.arch || cfg.exe || cfg.model_name)) || ''))
+  if (isLing) return replaceFlag(arr, '--ctx', ctxVal)
+  return replaceFlag(removeFlag(removeFlag(arr, '--ctx'), '--max-ctx'), '--max-context', ctxVal)
 }
 
 function queryGpu() {
@@ -140,6 +166,276 @@ function parseEngineStats(logPath) {
   } catch { return { vramFreeLog: null, expertHit: null, stats: [] } }
 }
 
+function mapBackendToken(raw) {
+  const s = String(raw || '').trim().toLowerCase()
+  if (!s || s === 'auto') return ''
+  if (s === 'cuda' || s === 'strata-cuda' || s === 'llamacpp-cuda') return 'cuda'
+  if (s === 'hip' || s === 'rocm' || s === 'strata-hip' || s === 'llamacpp-rocm') return 'hip'
+  if (s === 'sycl' || s === 'strata-sycl') return 'sycl'
+  return ''
+}
+
+function resolveEngineBackend(npu, slot, base, slotId) {
+  const fromSlot = mapBackendToken(slot && slot.backend)
+  if (fromSlot) return fromSlot
+  const fromBase = mapBackendToken(base && base.backend)
+  if (fromBase) return fromBase
+  const fromPref = mapBackendToken(npu && npu.backendPref)
+  if (fromPref) return fromPref
+  const sid = String(slotId || '').toLowerCase()
+  if (sid.includes('hip') || sid.includes('rocm')) return 'hip'
+  if (sid.includes('sycl')) return 'sycl'
+  if (sid.includes('cuda')) return 'cuda'
+  return ''
+}
+
+function resolveGpuIndex(npu, slot, base, engineBackend) {
+  const parseIdx = (v) => {
+    const s = String(v ?? '').trim()
+    if (!s || /^auto$/i.test(s)) return ''
+    const m = /^(?:cuda|hip|rocm|vulkan)?(\d{1,4})$/i.exec(s)
+    return m ? m[1] : ''
+  }
+  const db = (npu && npu.deviceBinding && typeof npu.deviceBinding === 'object') ? npu.deviceBinding : {}
+  const fromSlot = parseIdx(slot && slot.gpu)
+  if (fromSlot !== '') return fromSlot
+  const fromBase = parseIdx(base && base.gpu)
+  if (fromBase !== '') return fromBase
+  if (engineBackend === 'cuda') {
+    const cIdx = parseIdx(db['llamacpp-cuda'])
+    if (cIdx !== '') return cIdx
+  } else if (engineBackend === 'hip') {
+    const hIdx = parseIdx(db['llamacpp-rocm'])
+    if (hIdx !== '') return hIdx
+  }
+  const sIdx = parseIdx(db.strata)
+  if (sIdx !== '') {
+    // 物理卡序号在多厂商环境下优先按同厂商局部序号映射（与 strata-service.mjs 一致）
+    const wantVendor = engineBackend === 'cuda' ? 'nvidia' : (engineBackend === 'hip' ? 'amd' : (engineBackend === 'sycl' ? 'intel' : ''))
+    const cached = Array.isArray(npu && npu.detectedGpus) ? npu.detectedGpus : []
+    if (wantVendor && cached.length) {
+      const idx = Number(sIdx)
+      const vOf = (g) => String((g && g.vendor) || '').trim().toLowerCase()
+      const valid = (g) => !!g && g.virtual !== true && !!vOf(g)
+      const target = cached[idx]
+      if (valid(target) && vOf(target) === wantVendor) {
+        let local = 0
+        for (let i = 0; i < idx; i += 1) if (valid(cached[i]) && vOf(cached[i]) === wantVendor) local += 1
+        return String(local)
+      }
+      if (cached.filter((g) => valid(g) && vOf(g) === wantVendor).length === 1) return '0'
+    }
+    return sIdx
+  }
+  return ''
+}
+
+// Strata 的专家缓存会主动吃满显存直至 --vram-reserve-mib（默认 700 MiB），
+// 因此运行中 vramFreeLog 通常稳定在 650~850 MiB，不能按 llama.cpp 的 1024~1536 MiB 门槛误杀。
+const PROFILE_META = Object.freeze({
+  speed: { label: '速度最快', nativeTune: 'quick', allowSmall: true, decodeW: 0.80, prefillW: 0.20, defaultMarginMB: 512 },
+  balanced: { label: '能力均衡', nativeTune: 'quick', allowSmall: false, decodeW: 0.70, prefillW: 0.30, defaultMarginMB: 600 },
+  quality: { label: '质量最优', nativeTune: 'thorough', allowSmall: false, decodeW: 0.65, prefillW: 0.35, defaultMarginMB: 600 },
+  longctx: { label: '长上下文', nativeTune: 'quick', allowSmall: false, decodeW: 0.45, prefillW: 0.55, defaultMarginMB: 640 },
+  custom: { label: '当前配置', nativeTune: 'quick', allowSmall: false, decodeW: 0.60, prefillW: 0.40, defaultMarginMB: 512 },
+})
+
+function setBoolFlag(args, flag, enabled) {
+  const out = (Array.isArray(args) ? args : []).filter((x) => x !== flag)
+  if (enabled) out.push(flag)
+  return out
+}
+
+/** 通用显存→专家缓存优化参数写入（--kv-resident 与 --kv-grow 互斥；--vram-reserve-mib 释放冗余预留给专家） */
+function applyExpertVramFlags(args, c) {
+  let out = Array.isArray(args) ? args.slice() : []
+  if (c && Number(c.kvResident) >= 20480) {
+    out = setBoolFlag(out, '--kv-grow', false)
+    out = replaceFlag(out, '--kv-resident', Math.floor(Number(c.kvResident)))
+  } else {
+    out = removeFlag(out, '--kv-resident')
+    out = setBoolFlag(out, '--kv-grow', Boolean(c && c.kvGrow))
+  }
+  if (c && Number(c.vramReserve) >= 128) {
+    out = replaceFlag(out, '--vram-reserve-mib', Math.floor(Number(c.vramReserve)))
+  } else {
+    out = removeFlag(out, '--vram-reserve-mib')
+  }
+  return out
+}
+
+function buildStrataCandidates(profile, hasMtp, includeSpec0, slot, hwOpts = {}) {
+  const baseCtx = Number(hwOpts.baseCtx) || 0
+  const totalRamGib = Number(hwOpts.totalRamGib) || (os.totalmem() / (1024 ** 3))
+  const gpu = hwOpts.gpu || null
+  const isLargeCtx = baseCtx >= 65536
+  // 仅当系统内存 >= 24 GiB 且上下文 >= 64K 时启用 --kv-resident 20480（把完整 KV 放锁页内存、显存腾给 MoE 专家）
+  const canKvResident = isLargeCtx && totalRamGib >= 24
+  // 中小显存卡（<= 20 GiB）：无显示副卡（空闲占用 < 512 MiB）可把显存预留从默认 700 压到 320 MiB；有桌面占用压到 512 MiB
+  const optReserve = (gpu && gpu.total <= 20480) ? (gpu.used < 512 ? 320 : 512) : 0
+
+  if (profile === 'custom') {
+    const sp = (slot && slot.preset && typeof slot.preset === 'object') ? slot.preset : {}
+    const userPar = Number.isInteger(Number(sp.parallel)) && Number(sp.parallel) >= 1 ? Number(sp.parallel) : 1
+    const userKv = String(sp['kv-quant'] || '').trim().toLowerCase()
+    const kv = userKv || 'k8v4'
+    const userSpecRaw = sp['draft-tokens']
+    const userSpec = userSpecRaw != null && userSpecRaw !== '' && Number.isInteger(Number(userSpecRaw)) ? Number(userSpecRaw) : null
+    const spec = !hasMtp ? 0 : (userSpec !== null ? userSpec : 2)
+    const userOv = sp['adapt-overlap'] === '0' || sp['adapt-overlap'] === '1' ? String(sp['adapt-overlap']) : ''
+    const primaryOv = userOv || '1'
+    // 在严格锁定用户已设上下文/KV/MTP/并行度的前提下，自动对比：弹性 KV、压低显存预留、KV 内存流式常驻（把显存让给专家）
+    const out = [
+      { label: `cur_p${userPar}_${kv}_grow_spec${spec}_ov${primaryOv}`, parallel: userPar, kv, spec, overlap: primaryOv, kvGrow: true, kvResident: 0, vramReserve: 0 },
+    ]
+    if (optReserve) {
+      out.push({ label: `cur_p${userPar}_${kv}_grow_r${optReserve}_spec${spec}_ov${primaryOv}`, parallel: userPar, kv, spec, overlap: primaryOv, kvGrow: true, kvResident: 0, vramReserve: optReserve })
+    }
+    if (canKvResident) {
+      out.push({ label: `cur_p${userPar}_${kv}_res20k${optReserve ? '_r' + optReserve : ''}_spec${spec}_ov${primaryOv}`, parallel: userPar, kv, spec, overlap: primaryOv, kvGrow: false, kvResident: 20480, vramReserve: optReserve })
+    }
+    if (!userOv) {
+      out.push({ label: `cur_p${userPar}_${kv}_grow_spec${spec}_ov0`, parallel: userPar, kv, spec, overlap: '0', kvGrow: true, kvResident: 0, vramReserve: optReserve })
+    }
+    if (hasMtp && userSpec === null) {
+      out.push({ label: `cur_p${userPar}_${kv}_grow_spec3_ov${primaryOv}`, parallel: userPar, kv, spec: 3, overlap: primaryOv, kvGrow: true, kvResident: 0, vramReserve: optReserve })
+    }
+    return out.slice(0, 5)
+  }
+  if (profile === 'speed') {
+    return hasMtp
+      ? [
+        { label: `spd_k8v4_grow${optReserve ? '_r' + optReserve : ''}_spec3_ov1`, parallel: 1, kv: 'k8v4', spec: 3, overlap: '1', kvGrow: true, kvResident: 0, vramReserve: optReserve },
+        { label: `spd_k8v4_grow${optReserve ? '_r' + optReserve : ''}_spec4_ov1`, parallel: 1, kv: 'k8v4', spec: 4, overlap: '1', kvGrow: true, kvResident: 0, vramReserve: optReserve },
+        ...(canKvResident ? [{ label: `spd_k8v4_res20k${optReserve ? '_r' + optReserve : ''}_spec3_ov1`, parallel: 1, kv: 'k8v4', spec: 3, overlap: '1', kvGrow: false, kvResident: 20480, vramReserve: optReserve }] : []),
+        { label: `spd_q4_grow${optReserve ? '_r' + optReserve : ''}_spec3_ov1`, parallel: 1, kv: 'q4_0', spec: 3, overlap: '1', kvGrow: true, kvResident: 0, vramReserve: optReserve },
+        { label: `spd_int8_grow${optReserve ? '_r' + optReserve : ''}_spec3_ov1`, parallel: 1, kv: 'int8', spec: 3, overlap: '1', kvGrow: true, kvResident: 0, vramReserve: optReserve },
+      ]
+      : [
+        { label: `spd_k8v4_grow${optReserve ? '_r' + optReserve : ''}_spec0_ov1`, parallel: 1, kv: 'k8v4', spec: 0, overlap: '1', kvGrow: true, kvResident: 0, vramReserve: optReserve },
+        ...(canKvResident ? [{ label: `spd_k8v4_res20k${optReserve ? '_r' + optReserve : ''}_spec0_ov1`, parallel: 1, kv: 'k8v4', spec: 0, overlap: '1', kvGrow: false, kvResident: 20480, vramReserve: optReserve }] : []),
+        { label: `spd_q4_grow${optReserve ? '_r' + optReserve : ''}_spec0_ov1`, parallel: 1, kv: 'q4_0', spec: 0, overlap: '1', kvGrow: true, kvResident: 0, vramReserve: optReserve },
+      ]
+  }
+  if (profile === 'quality') {
+    return hasMtp
+      ? [
+        { label: 'qual_fp16_grow_spec2_ov0', parallel: 1, kv: 'fp16', spec: 2, overlap: '0', kvGrow: true, kvResident: 0, vramReserve: 0 },
+        { label: 'qual_fp16_grow_spec2_ov1', parallel: 1, kv: 'fp16', spec: 2, overlap: '1', kvGrow: true, kvResident: 0, vramReserve: 0 },
+        { label: 'qual_int8_grow_spec2_ov0', parallel: 1, kv: 'int8', spec: 2, overlap: '0', kvGrow: true, kvResident: 0, vramReserve: optReserve },
+        { label: 'qual_int8_grow_spec2_ov1', parallel: 1, kv: 'int8', spec: 2, overlap: '1', kvGrow: true, kvResident: 0, vramReserve: optReserve },
+      ]
+      : [
+        { label: 'qual_fp16_grow_spec0_ov0', parallel: 1, kv: 'fp16', spec: 0, overlap: '0', kvGrow: true, kvResident: 0, vramReserve: 0 },
+        { label: 'qual_int8_grow_spec0_ov0', parallel: 1, kv: 'int8', spec: 0, overlap: '0', kvGrow: true, kvResident: 0, vramReserve: optReserve },
+        { label: 'qual_int8_grow_spec0_ov1', parallel: 1, kv: 'int8', spec: 0, overlap: '1', kvGrow: true, kvResident: 0, vramReserve: optReserve },
+      ]
+  }
+  if (profile === 'longctx') {
+    return hasMtp
+      ? [
+        { label: `lctx_k8v4_grow${optReserve ? '_r' + optReserve : ''}_spec2`, parallel: 1, kv: 'k8v4', spec: 2, overlap: '1', kvGrow: true, kvResident: 0, vramReserve: optReserve },
+        ...(canKvResident ? [
+          { label: `lctx_k8v4_res20k${optReserve ? '_r' + optReserve : ''}_spec2`, parallel: 1, kv: 'k8v4', spec: 2, overlap: '1', kvGrow: false, kvResident: 20480, vramReserve: optReserve },
+          { label: `lctx_k8v4_res20k${optReserve ? '_r' + optReserve : ''}_spec3`, parallel: 1, kv: 'k8v4', spec: 3, overlap: '1', kvGrow: false, kvResident: 20480, vramReserve: optReserve },
+        ] : [
+          { label: `lctx_k8v4_grow${optReserve ? '_r' + optReserve : ''}_spec3`, parallel: 1, kv: 'k8v4', spec: 3, overlap: '1', kvGrow: true, kvResident: 0, vramReserve: optReserve },
+        ]),
+        { label: `lctx_q4_grow${optReserve ? '_r' + optReserve : ''}_spec2`, parallel: 1, kv: 'q4_0', spec: 2, overlap: '1', kvGrow: true, kvResident: 0, vramReserve: optReserve },
+        { label: `lctx_int8_${canKvResident ? 'res20k' : 'grow'}${optReserve ? '_r' + optReserve : ''}_spec2`, parallel: 1, kv: 'int8', spec: 2, overlap: '1', kvGrow: !canKvResident, kvResident: canKvResident ? 20480 : 0, vramReserve: optReserve },
+      ]
+      : [
+        { label: `lctx_k8v4_grow${optReserve ? '_r' + optReserve : ''}_spec0`, parallel: 1, kv: 'k8v4', spec: 0, overlap: '1', kvGrow: true, kvResident: 0, vramReserve: optReserve },
+        ...(canKvResident ? [{ label: `lctx_k8v4_res20k${optReserve ? '_r' + optReserve : ''}_spec0`, parallel: 1, kv: 'k8v4', spec: 0, overlap: '1', kvGrow: false, kvResident: 20480, vramReserve: optReserve }] : []),
+        { label: `lctx_q4_grow${optReserve ? '_r' + optReserve : ''}_spec0`, parallel: 1, kv: 'q4_0', spec: 0, overlap: '1', kvGrow: true, kvResident: 0, vramReserve: optReserve },
+      ]
+  }
+  // balanced（默认）
+  return hasMtp
+    ? [
+      ...(includeSpec0 ? [{ label: 'p1_int8_grow_spec0_ov1', parallel: 1, kv: 'int8', spec: 0, overlap: '1', kvGrow: true, kvResident: 0, vramReserve: optReserve }] : []),
+      { label: 'p1_int8_grow_spec2_ov1', parallel: 1, kv: 'int8', spec: 2, overlap: '1', kvGrow: true, kvResident: 0, vramReserve: optReserve },
+      { label: 'p1_int8_grow_spec3_ov1', parallel: 1, kv: 'int8', spec: 3, overlap: '1', kvGrow: true, kvResident: 0, vramReserve: optReserve },
+      { label: `p1_k8v4_grow${optReserve ? '_r' + optReserve : ''}_spec3_ov1`, parallel: 1, kv: 'k8v4', spec: 3, overlap: '1', kvGrow: true, kvResident: 0, vramReserve: optReserve },
+      ...(canKvResident ? [{ label: `p1_k8v4_res20k${optReserve ? '_r' + optReserve : ''}_spec2_ov1`, parallel: 1, kv: 'k8v4', spec: 2, overlap: '1', kvGrow: false, kvResident: 20480, vramReserve: optReserve }] : [{ label: 'p1_int8_grow_spec2_ov0', parallel: 1, kv: 'int8', spec: 2, overlap: '0', kvGrow: true, kvResident: 0, vramReserve: optReserve }]),
+    ]
+    : [
+      { label: 'p1_int8_grow_spec0_ov0', parallel: 1, kv: 'int8', spec: 0, overlap: '0', kvGrow: true, kvResident: 0, vramReserve: optReserve },
+      { label: 'p1_int8_grow_spec0_ov1', parallel: 1, kv: 'int8', spec: 0, overlap: '1', kvGrow: true, kvResident: 0, vramReserve: optReserve },
+      { label: `p1_k8v4_${canKvResident ? 'res20k' : 'grow'}${optReserve ? '_r' + optReserve : ''}_spec0_ov1`, parallel: 1, kv: 'k8v4', spec: 0, overlap: '1', kvGrow: !canKvResident, kvResident: canKvResident ? 20480 : 0, vramReserve: optReserve },
+    ]
+}
+
+function scoreStrataResult(profile, avgDecode, prefillTps, params, expertHit) {
+  const meta = PROFILE_META[profile] || PROFILE_META.balanced
+  let s = (avgDecode / 120) * meta.decodeW + ((prefillTps || 0) / 900) * meta.prefillW
+  if (Number.isFinite(expertHit) && expertHit > 0) {
+    // 专家显存命中率越高，长对话越稳，给予轻微加权（最多 +0.05）
+    s += (Math.min(100, expertHit) / 100) * 0.05
+  }
+  if (profile === 'quality') {
+    if (params.kv === 'fp16') s += 0.35
+    else if (params.kv === 'int8') s += 0.12
+    if (params.overlap === '0') s += 0.03
+  } else if (profile === 'longctx' && (params.kvGrow || params.kvResident)) {
+    s += 0.08
+  }
+  return Math.round(s * 1000) / 1000
+}
+
+async function runNativeStrataTune(ctrl, npu, slot, opts, dataRoot) {
+  if (!opts.nativeTune || !slot || !slot.model) return { ran: false, ok: false, reason: 'skip' }
+  const meta = PROFILE_META[opts.profile] || PROFILE_META.balanced
+  const launchBackend = opts.engineBackend === 'cuda' ? 'nvidia' : (opts.engineBackend === 'hip' ? 'amd' : (opts.engineBackend === 'sycl' ? 'intel' : ''))
+  const cliArgs = [
+    '-m', 'strata', 'launch',
+    '--no-start', '--yes', '--no-tui', '--output', 'json',
+    '--preset', `dsh-${opts.slotId}`,
+    '--model-path', String(slot.serveModel || slot.model),
+    '--tune', meta.nativeTune,
+    '--retune',
+  ]
+  if (meta.allowSmall) cliArgs.push('--tune-allow-small')
+  if (launchBackend) cliArgs.push('--backend', launchBackend)
+  if (opts.gpuIndex !== undefined && opts.gpuIndex !== '') cliArgs.push('--gpu', String(opts.gpuIndex))
+  if (opts.effectiveCtx) cliArgs.push('--context', String(opts.effectiveCtx))
+  const sp = (slot && slot.preset && typeof slot.preset === 'object') ? slot.preset : {}
+  if (opts.profile === 'custom') {
+    if (Number.isInteger(Number(sp.parallel)) && Number(sp.parallel) >= 1) cliArgs.push('--parallel', String(Number(sp.parallel)))
+    if (sp.thinking === 'on' || sp.thinking === 'off') cliArgs.push('--thinking', String(sp.thinking))
+    if (['low', 'medium', 'high'].includes(String(sp.effort || '').toLowerCase())) cliArgs.push('--effort', String(sp.effort).toLowerCase())
+  }
+  const dataDir = String((npu && npu.strataDataDir) || '').trim() || path.join(dataRoot, 'runtimes', 'Strata')
+  if (dataDir) cliArgs.push('--data-dir', dataDir)
+  const childEnv = {
+    ...process.env,
+    STRATA_DATA_DIR: dataDir,
+    STRATA_COMPONENTS_DIR: path.join(dataRoot, 'runtimes', 'Strata', 'components'),
+  }
+  if (opts.engineBackend) childEnv.STRATA_ENGINE_BACKEND = opts.engineBackend
+  if (opts.gpuIndex !== undefined && opts.gpuIndex !== '') {
+    if (opts.engineBackend === 'cuda') childEnv.CUDA_VISIBLE_DEVICES = String(opts.gpuIndex)
+    else if (opts.engineBackend === 'hip') {
+      childEnv.HIP_VISIBLE_DEVICES = String(opts.gpuIndex)
+      childEnv.ROCR_VISIBLE_DEVICES = String(opts.gpuIndex)
+    }
+  }
+  console.log(`[原生自举荐] 执行 Strata 原生校准：strata launch --no-start --tune ${meta.nativeTune}${meta.allowSmall ? ' --tune-allow-small' : ''} --retune ...`)
+  return new Promise((resolve) => {
+    const p = spawn(ctrl.python, cliArgs, { cwd: ctrl.cwd, windowsHide: true, stdio: ['ignore', 'pipe', 'pipe'], env: childEnv })
+    let out = ''
+    let err = ''
+    const timer = setTimeout(() => { try { p.kill() } catch { /* ignore */ } }, 180000)
+    if (p.stdout) p.stdout.on('data', (d) => { out = (out + d.toString('utf8')).slice(-2000) })
+    if (p.stderr) p.stderr.on('data', (d) => { err = (err + d.toString('utf8')).slice(-1000) })
+    p.on('error', (e) => { clearTimeout(timer); resolve({ ran: true, ok: false, reason: String((e && e.message) || e) }) })
+    p.on('close', (code) => {
+      clearTimeout(timer)
+      resolve({ ran: true, ok: code === 0, code, reason: code === 0 ? 'ok' : (err || out || `exit=${code}`).trim().slice(-240) })
+    })
+  })
+}
+
 async function benchCase(ctrl, base, dataRoot, c, opts, prefillText, tmpDir) {
   const port = await freePort()
   const cfgPath = path.join(tmpDir, `strata-${c.label}.json`)
@@ -150,11 +446,30 @@ async function benchCase(ctrl, base, dataRoot, c, opts, prefillText, tmpDir) {
   cfg.log = logPath
   cfg.qwen4_mtp_spec = c.spec
   cfg.args = replaceFlag(replaceFlag(cfg.args, '--kv', c.kv), '--spec', c.spec)
-  if (opts.effectiveCtx) cfg.args = replaceFlag(cfg.args, '--ctx', opts.effectiveCtx)
+  if (opts.effectiveCtx) cfg.args = replaceContextFlag(cfg.args, opts.effectiveCtx, cfg)
+  cfg.args = applyExpertVramFlags(cfg.args, c)
+  const engineBackend = opts.engineBackend || ''
+  if (engineBackend) cfg.backend = engineBackend
+  const gpuIdx = opts.gpuIndex !== undefined && opts.gpuIndex !== '' ? String(opts.gpuIndex) : ''
+  if (gpuIdx !== '') cfg.gpu = Number(gpuIdx)
   if (cfg.args_written) cfg.args_written = cfg.args.slice()
   if (cfg.args_derived) cfg.args_derived = cfg.args.slice()
   cfg.env = { ...(cfg.env || {}), STRATA_ADAPT_OVERLAP: c.overlap }
   fs.writeFileSync(cfgPath, JSON.stringify(cfg, null, 2), 'utf8')
+
+  const childEnv = {
+    ...process.env,
+    STRATA_DATA_DIR: path.join(dataRoot, 'runtimes', 'Strata'),
+    STRATA_COMPONENTS_DIR: path.join(dataRoot, 'runtimes', 'Strata', 'components'),
+  }
+  if (engineBackend) childEnv.STRATA_ENGINE_BACKEND = engineBackend
+  if (gpuIdx !== '') {
+    if (engineBackend === 'cuda') childEnv.CUDA_VISIBLE_DEVICES = gpuIdx
+    else if (engineBackend === 'hip') {
+      childEnv.HIP_VISIBLE_DEVICES = gpuIdx
+      childEnv.ROCR_VISIBLE_DEVICES = gpuIdx
+    }
+  }
 
   const proc = spawn(ctrl.python, [
     '-m', 'serve.server', '--engine', 'strata',
@@ -164,17 +479,15 @@ async function benchCase(ctrl, base, dataRoot, c, opts, prefillText, tmpDir) {
     cwd: ctrl.cwd,
     windowsHide: true,
     stdio: ['ignore', 'ignore', 'pipe'],
-    env: {
-      ...process.env,
-      STRATA_DATA_DIR: path.join(dataRoot, 'runtimes', 'Strata'),
-      STRATA_COMPONENTS_DIR: path.join(dataRoot, 'runtimes', 'Strata', 'components'),
-      ...((cfg.backend === 'hip' || String(opts.slotId || '').includes('hip'))
-        ? { HIP_VISIBLE_DEVICES: String(cfg.gpu ?? 0) }
-        : { CUDA_VISIBLE_DEVICES: String(cfg.gpu ?? 0) }),
-    },
+    env: childEnv,
   })
+  let errHead = ''
   let errTail = ''
-  proc.stderr.on('data', (d) => { errTail = (errTail + d.toString('utf8')).slice(-800) })
+  proc.stderr.on('data', (d) => {
+    const s = d.toString('utf8')
+    if (errHead.length < 800) errHead = (errHead + s).slice(0, 800)
+    errTail = (errTail + s).slice(-800)
+  })
 
   try {
     const loadMs = await waitReady(port, proc, 150000)
@@ -188,7 +501,7 @@ async function benchCase(ctrl, base, dataRoot, c, opts, prefillText, tmpDir) {
     const sDirect = eng.stats.at(-2) || {}
     const sPrefill = eng.stats.at(-1) || {}
     const avgDecode = Math.round((((sThink.decodeTps || 0) + (sDirect.decodeTps || 0)) / 2) * 100) / 100
-    const score = Math.round(((avgDecode / 120) * 0.7 + ((sPrefill.prefillTps || 0) / 900) * 0.3) * 1000) / 1000
+    const score = scoreStrataResult(opts.profile, avgDecode, sPrefill.prefillTps || 0, c, eng.expertHit)
     if (!Array.isArray(eng.stats) || eng.stats.length < 3 || !(score > 0)) {
       return { ok: false, label: c.label, params: c, error: '未采集到有效推理速度统计（stats=' + (eng.stats ? eng.stats.length : 0) + '）', errTail: errTail.slice(-300) }
     }
@@ -206,7 +519,11 @@ async function benchCase(ctrl, base, dataRoot, c, opts, prefillText, tmpDir) {
       score,
     }
   } catch (e) {
-    return { ok: false, label: c.label, params: c, error: String((e && e.message) || e), errTail: errTail.slice(-300) }
+    const headFirst = errHead.trim()
+    const summaryErr = /strata generate --pack|--adapt-async/i.test(errTail) && headFirst
+      ? headFirst.slice(0, 300)
+      : errTail.slice(-300)
+    return { ok: false, label: c.label, params: c, error: String((e && e.message) || e), errTail: summaryErr }
   } finally {
     if (process.platform === 'win32' && proc.pid) {
       try { execFileSync('taskkill', ['/PID', String(proc.pid), '/T', '/F'], { stdio: 'ignore', windowsHide: true }) } catch { /* ignore */ }
@@ -235,42 +552,67 @@ async function main() {
     const found = cands.find((p) => { try { return fs.existsSync(p) } catch { return false } })
     opts.strataConfig = found || cands[1] || cands[2] || DEFAULT_STRATA_CFG
   }
-  if (!fs.existsSync(opts.strataConfig)) throw new Error(`找不到 Strata run config: ${opts.strataConfig}`)
+  if (!fs.existsSync(opts.strataConfig)) throw new Error(`找不到 Strata run config: ${opts.strataConfig}（请先在工作台启动加载一次该模型以生成运行配置）`)
   const base = JSON.parse(fs.readFileSync(opts.strataConfig, 'utf8'))
   const slot = (npu.slots || []).find((s) => s && s.id === opts.slotId) || null
+  opts.engineBackend = resolveEngineBackend(npu, slot, base, opts.slotId)
+  opts.gpuIndex = resolveGpuIndex(npu, slot, base, opts.engineBackend)
+  // 启动压测前先校验 run config 引用的本地模型/pack 分词器是否依然存在，避免旧配置（如更换模型前的旧 pack）导致误报
+  const argVal = (args, flag) => {
+    const arr = Array.isArray(args) ? args.map(String) : []
+    const idx = arr.indexOf(flag)
+    return idx >= 0 && idx + 1 < arr.length ? arr[idx + 1] : ''
+  }
+  const cfgModelPath = argVal(base.args, '--model') || String(base.model_path || '')
+  if (cfgModelPath && !fs.existsSync(cfgModelPath)) {
+    throw new Error(`Strata 运行配置（${path.basename(opts.strataConfig)}）指向的模型文件已不存在：${cfgModelPath}。请先在工作台启动加载一次当前模型以重建运行配置，再执行自动最优。`)
+  }
+  const packTokDir = cfgModelPath && /[\\/]pack[\\/]/i.test(cfgModelPath)
+    ? path.join(cfgModelPath.replace(/[\\/]pack[\\/].*$/i, ''), 'pack', 'tokenizer')
+    : ''
+  if (packTokDir && !fs.existsSync(path.join(packTokDir, 'vocab.json')) && !fs.existsSync(path.join(packTokDir, 'tokenizer.json'))) {
+    throw new Error(`Strata 运行配置（${path.basename(opts.strataConfig)}）仍指向缺少分词器的旧 pack（${packTokDir}）。请先在工作台重新加载一次当前模型以重建 pack 与运行配置，再执行自动最优。`)
+  }
+  const profileMeta = PROFILE_META[opts.profile] || PROFILE_META.balanced
+  if (!opts.marginExplicit) opts.marginMB = profileMeta.defaultMarginMB
   const pub = slot ? publicSlot(slot) : null
   const modelCtxMax = (pub && pub.modelLimits && pub.modelLimits.contextLength) || null
   const hasMtp = slot ? (!slot.disableMtp && Boolean(pub && pub.availableMtp)) : true
-  const baseCtx = opts.ctx || Number((slot && slot.preset && slot.preset['ctx-size']) || (slot && slot.contextWindow)) || 0
+  let baseCtx = opts.ctx || Number((slot && slot.preset && slot.preset['ctx-size']) || (slot && slot.contextWindow)) || 0
+  if (opts.profile === 'longctx' && !opts.ctx) {
+    const targetLong = modelCtxMax ? Math.min(modelCtxMax, Math.max(baseCtx || 0, 262144)) : Math.max(baseCtx || 0, 131072)
+    baseCtx = targetLong
+  }
   if (baseCtx) opts.effectiveCtx = baseCtx
   if (modelCtxMax && baseCtx && baseCtx > modelCtxMax) {
     console.warn(`⚠ 警告：目标 ctx=${baseCtx} 超过模型原生上限 ${modelCtxMax}。`)
   }
   const gpu = queryGpu()
-  const candidates = hasMtp
-    ? [
-      ...(opts.includeSpec0 ? [{ label: 'p1_int8_spec0_ov1', parallel: 1, kv: 'int8', spec: 0, overlap: '1' }] : []),
-      { label: 'p1_int8_spec2_ov0', parallel: 1, kv: 'int8', spec: 2, overlap: '0' },
-      { label: 'p1_int8_spec2_ov1', parallel: 1, kv: 'int8', spec: 2, overlap: '1' },
-      { label: 'p1_int8_spec3_ov1', parallel: 1, kv: 'int8', spec: 3, overlap: '1' },
-      { label: 'p1_int8_spec4_ov1', parallel: 1, kv: 'int8', spec: 4, overlap: '1' },
-      { label: 'p1_k8v4_spec3_ov1', parallel: 1, kv: 'k8v4', spec: 3, overlap: '1' },
-    ]
-    : [
-      { label: 'p1_int8_spec0_ov0', parallel: 1, kv: 'int8', spec: 0, overlap: '0' },
-      { label: 'p1_int8_spec0_ov1', parallel: 1, kv: 'int8', spec: 0, overlap: '1' },
-      { label: 'p1_k8v4_spec0_ov1', parallel: 1, kv: 'k8v4', spec: 0, overlap: '1' },
-    ]
+  const totalRamGib = Math.round((os.totalmem() / (1024 ** 3)) * 10) / 10
+  const candidates = buildStrataCandidates(opts.profile, hasMtp, opts.includeSpec0, slot, { baseCtx, gpu, totalRamGib })
 
-  console.log('=== Strata 参数自动寻优 ===')
+  console.log(`=== Strata 参数自动寻优（${profileMeta.label} / ${opts.profile}）===`)
   console.log(`Control: ${ctrl.cwd}`)
   console.log(`Config:  ${opts.strataConfig}`)
+  console.log(`Backend: ${opts.engineBackend || 'auto'} | GPU#: ${opts.gpuIndex !== '' ? opts.gpuIndex : 'auto'}`)
   console.log(`Model:   ${slot ? path.basename(slot.model || '') : base.model_name || '-'} | ctx=${baseCtx || '默认'}${modelCtxMax ? '/' + modelCtxMax : ''} | MTP=${hasMtp ? 'enabled' : 'disabled/none'}`)
-  console.log(`GPU:     ${gpu ? `${gpu.used}/${gpu.total} MiB (free ${gpu.free} MiB)` : 'N/A'} | 安全余量: ${opts.marginMB} MiB`)
+  console.log(`GPU:     ${gpu ? `${gpu.used}/${gpu.total} MiB (free ${gpu.free} MiB)` : 'N/A'} | RAM: ${totalRamGib} GiB | 安全余量: ${opts.marginMB} MiB`)
   if (opts.dryRun) {
-    console.log('\n[DRY-RUN] 候选参数：')
-    for (const c of candidates) console.log(`  - ${c.label}: parallel=${c.parallel} kv=${c.kv} spec=${c.spec} STRATA_ADAPT_OVERLAP=${c.overlap}`)
+    console.log(`\n[DRY-RUN] 原生自举荐：${opts.nativeTune ? `strata launch --no-start --tune ${profileMeta.nativeTune}${profileMeta.allowSmall ? ' --tune-allow-small' : ''} --retune` : '已关闭'}`)
+    console.log('[DRY-RUN] 候选参数：')
+    for (const c of candidates) console.log(`  - ${c.label}: parallel=${c.parallel} kv=${c.kv} spec=${c.spec} kvMode=${c.kvResident ? `resident:${c.kvResident}` : (c.kvGrow ? 'grow' : 'full')} vramReserve=${c.vramReserve || 'default(700)'} STRATA_ADAPT_OVERLAP=${c.overlap}`)
     return
+  }
+
+  let activeBase = base
+  const nativeRes = await runNativeStrataTune(ctrl, npu, slot, opts, dataRoot)
+  if (nativeRes.ran) {
+    if (nativeRes.ok) {
+      console.log('[原生自举荐] Strata 原生校准完成，基于最新校准配置进行档位精调…')
+      try { activeBase = JSON.parse(fs.readFileSync(opts.strataConfig, 'utf8')) } catch { /* fallback to base */ }
+    } else {
+      console.warn(`[原生自举荐] 跳过或未生效（${nativeRes.reason}），继续基于现有配置实测寻优…`)
+    }
   }
 
   if (gpu && gpu.used > 2048) {
@@ -286,23 +628,55 @@ async function main() {
   const results = []
   try {
     for (const c of candidates) {
-      const r = await benchCase(ctrl, base, dataRoot, c, opts, prefillText, tmpDir)
+      const r = await benchCase(ctrl, activeBase, dataRoot, c, opts, prefillText, tmpDir)
       results.push(r)
-      if (!r.ok) console.log(`| \`${r.label}\` | FAIL | - | - | - | ${r.error} |`)
-      else console.log(`| \`${r.label}\` | ${r.score} | **${r.avgDecode}** (${r.thinkDecode}/${r.directDecode}) | **${r.prefillTps}** | ${r.expertHit ?? '-'}% | ${r.vramFreeLog ?? '-'} MiB free |`)
+      if (!r.ok) {
+        console.log(`| \`${r.label}\` | FAIL | - | - | - | ${r.error} |`)
+        if (/tokenizer is missing|needs its own engine|no such file|unrecognized arguments/i.test(String(r.errTail || ''))) break
+      } else {
+        console.log(`| \`${r.label}\` | ${r.score} | **${r.avgDecode}** (${r.thinkDecode}/${r.directDecode}) | **${r.prefillTps}** | ${r.expertHit ?? '-'}% | ${r.vramFreeLog ?? '-'} MiB free |`)
+      }
     }
   } finally {
     try { fs.rmSync(tmpDir, { recursive: true, force: true }) } catch { /* ignore */ }
   }
 
-  const safe = results.filter((r) => r.ok && (r.vramFreeLog == null || r.vramFreeLog >= opts.marginMB)).sort((a, b) => b.score - a.score)
-  const winner = safe[0]
+  const reqMarginFor = (r) => {
+    if (opts.marginExplicit) return opts.marginMB
+    const resv = r && r.params && Number(r.params.vramReserve)
+    if (resv >= 128) return Math.max(192, Math.floor(resv * 0.75))
+    return opts.marginMB
+  }
+  const safe = results.filter((r) => r.ok && (r.vramFreeLog == null || r.vramFreeLog >= reqMarginFor(r))).sort((a, b) => b.score - a.score)
+  let winner = safe[0]
+  let relaxedMargin = false
+  if (!winner && !opts.marginExplicit) {
+    const relaxed = results.filter((r) => r.ok && (r.vramFreeLog == null || r.vramFreeLog >= 192)).sort((a, b) => b.score - a.score)
+    if (relaxed[0]) {
+      winner = relaxed[0]
+      relaxedMargin = true
+    }
+  }
   const reportDir = path.join(dataRoot, '.cache')
   fs.mkdirSync(reportDir, { recursive: true })
   const reportFile = path.join(reportDir, `tune-strata-${new Date().toISOString().replace(/[:.]/g, '-')}.json`)
-  fs.writeFileSync(reportFile, JSON.stringify({ opts, winner, results }, null, 2) + '\n', 'utf8')
+  fs.writeFileSync(reportFile, JSON.stringify({ opts, winner, relaxedMargin, results }, null, 2) + '\n', 'utf8')
   if (!winner) {
-    console.log('\n未找到满足显存安全余量的有效配置，报告：', reportFile)
+    const anyOk = results.some((r) => r.ok)
+    if (anyOk) {
+      console.log(`\n未找到满足显存安全余量（>= ${opts.marginMB} MiB）的有效配置，报告：`, reportFile)
+    } else {
+      const firstErr = results.find((r) => !r.ok)
+      const tailLine = String((firstErr && firstErr.errTail) || '')
+        .split(/\r?\n/)
+        .map((s) => s.trim())
+        .filter(Boolean)
+        .pop() || (firstErr && firstErr.error) || '引擎启动失败'
+      const reason = /tokenizer/i.test(tailLine)
+        ? `模型缺少分词器（tokenizer）文件：${tailLine}`
+        : `所有候选配置均启动失败：${tailLine}`
+      console.log(`\n${reason}（报告：${reportFile}）`)
+    }
     process.exitCode = 1
     return
   }
@@ -332,7 +706,8 @@ async function main() {
     fs.renameSync(tmpNpu, opts.npuConfig)
     freshBase.qwen4_mtp_spec = winner.params.spec
     freshBase.args = replaceFlag(replaceFlag(freshBase.args, '--kv', winner.params.kv), '--spec', winner.params.spec)
-    if (opts.effectiveCtx) freshBase.args = replaceFlag(freshBase.args, '--ctx', opts.effectiveCtx)
+    if (opts.effectiveCtx) freshBase.args = replaceContextFlag(freshBase.args, opts.effectiveCtx, freshBase)
+    freshBase.args = applyExpertVramFlags(freshBase.args, winner.params)
     if (freshBase.args_written) freshBase.args_written = freshBase.args.slice()
     if (freshBase.args_derived) freshBase.args_derived = freshBase.args.slice()
     freshBase.env = { ...(freshBase.env || {}), STRATA_ADAPT_OVERLAP: winner.params.overlap }

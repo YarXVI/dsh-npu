@@ -171,6 +171,7 @@
                 h('span', { className: 'hc-progress-fill is-ram', style: { width: warmPct + '%' } })),
               h('div', { className: 'hc-meter-sub' },
                 '系统剩余 ' + fmtMb(budgets.freeRamMB) +
+                (budgets.ramWatermark === 'critical' ? ' · 高水位' : (budgets.ramWatermark === 'tight' ? ' · 偏紧' : '')) +
                 ' · ' + (sched && sched.preemptPolicy === 'queue' ? '严格排队' : sched && sched.preemptPolicy === 'preempt' ? '立即抢占' : '安全点插队') +
                 ' · 排队 ' + q.length +
                 ((Number(stats.spills) || Number(stats.demotions)) ? (' · 溢出 ' + (stats.spills || 0) + ' / 降级 ' + (stats.demotions || 0)) : '')))),

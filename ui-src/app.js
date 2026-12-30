@@ -589,6 +589,7 @@
           const body = { repo, file: fileName, async: true }
           if (activeMirror) body.mirror = activeMirror
           if (activeRevision) body.revision = activeRevision
+          if (file.format === 'Strata' || file.format === 'ONNX') body.forceFormat = file.format
           if (Array.isArray(file.paths) && file.paths.length > 1) body.files = file.paths
           const { res, data } = await requestJson('model/download', {
             method: 'POST',

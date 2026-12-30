@@ -192,7 +192,7 @@
           { key: 'vram-budget-gib', label: '显存预算（GiB）', kind: 'number', placeholder: '自动', min: 0, max: 256, hint: '传给 --vram-budget-gib；留空由引擎按空闲显存自动规划。' },
           { key: 'ram-budget-gib', label: '内存预算（GiB）', kind: 'number', placeholder: '自动', min: 0, max: 1024, hint: '传给 --ram-budget-gib；限制 Strata 使用的系统内存上限。' },
           { key: 'expert-vram', label: '常驻显存专家数', kind: 'number', placeholder: '自动', min: 0, max: 1024, hint: '传给 --expert-vram；指定常驻 GPU 的 MoE 专家缓存数量。' },
-          { key: 'cpu-coexec', label: 'CPU 协同执行', kind: 'select', options: ['', 'auto', 'on', 'off'], hint: '传给 --cpu-coexec；显存紧张时允许 CPU 协同计算冷专家。' },
+          { key: 'cpu-coexec', label: 'CPU 协同线程数', kind: 'number', placeholder: '关闭（默认）', min: 1, max: 64, hint: '传给 --cpu-coexec（1–64 线程，仅 Ling-3.2-Air 生效）；留空为关闭，避免误传非法值。' },
           { key: 'ple', label: 'PLE 表精度', kind: 'select', options: ['', 'q4', 'q8'], hint: '传给 --ple；留空按磁盘实际下载的 PLE 文件自动识别。' },
         ],
       },

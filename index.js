@@ -1993,12 +1993,52 @@ export function apply(ctx, config = {}) {
     if (bp === 'llamacpp-cuda' || bp === 'strata-cuda') return findNvidiaGpuId(0)
     return 'gpu-0'
   }
-  const estimateLoadedVramMB = (slotFilter, fallbackMB) => {
+  const gpuTotalVramMBOf = (gpuId) => {
+    const m = /^gpu-(\d+)$/.exec(String(gpuId || ''))
+    if (!m) return 0
+    const idx = Number(m[1])
+    const hit = physicalGpus().find((g, i) => ((g && g.index != null && Number.isInteger(Number(g.index))) ? Number(g.index) : i) === idx)
+    if (!hit) return 0
+    if (Number(hit.vramMB) > 0) return Number(hit.vramMB)
+    if (Number(hit.vramGB) > 0) return Math.round(Number(hit.vramGB) * 1024)
+    return 0
+  }
+  const strataDirBytes = (dirPath, cs) => {
+    let ents = []
+    try { ents = fs.readdirSync(dirPath, { withFileTypes: true }) } catch { return 0 }
+    const files = []
+    for (const e of ents) {
+      if (!e || !e.isFile()) continue
+      try {
+        const st = fs.statSync(path.join(dirPath, e.name))
+        if (st.size > 0) files.push({ name: e.name, size: st.size })
+      } catch { /* ignore */ }
+    }
+    if (!files.length) return 0
+    const mainStrata = files
+      .filter((f) => /\.strata$/i.test(f.name) && !/(^|[-_.])(mtp|draft|vision|mmproj|engram)([-_.]|$)/i.test(f.name))
+      .sort((a, b) => b.size - a.size)[0]
+    const pleFile = files
+      .filter((f) => /\.(gguf|strata)$/i.test(f.name) && /(^|[-_.])(ple|ngm|ngram|engram|embd|embed)([-_.]|$)/i.test(f.name))
+      .sort((a, b) => a.size - b.size)[0]
+    const visionFile = (cs && cs.disableMmproj === true)
+      ? null
+      : files.find((f) => /\.strata$/i.test(f.name) && /(^|[-_.])(vision|mmproj)([-_.]|$)/i.test(f.name))
+    const mtpFile = (cs && cs.disableMtp === true)
+      ? null
+      : files.find((f) => /\.(strata|safetensors)$/i.test(f.name) && /(^|[-_.])(mtp|draft|dflash\d*|loop)([-_.]|$)/i.test(f.name))
+    return (mainStrata ? mainStrata.size : 0)
+      + (pleFile ? pleFile.size : 0)
+      + (visionFile ? visionFile.size : 0)
+      + (mtpFile ? mtpFile.size : 0)
+  }
+  const estimateLoadedFootprint = (slotFilter, fallbackVramMB, targetGpuId = '') => {
+    const fallback = { vramMB: fallbackVramMB, ramMB: 2048 }
     try {
       const c = cfg()
       const cfgSlots = Array.isArray(c.slots) ? c.slots : []
       const loaded = sup.status().slots.filter((s) => s && s.ready && slotFilter(s, c))
-      if (!loaded.length) return fallbackMB
+      if (!loaded.length) return fallback
       let totalBytes = 0
       for (const s of loaded) {
         const cs = cfgSlots.find((x) => x && x.id === s.id) || s
@@ -2008,15 +2048,25 @@ export function apply(ctx, config = {}) {
           try {
             const st = fs.statSync(sp)
             if (st.isFile() && st.size > 0) totalBytes += st.size
+            else if (st.isDirectory()) totalBytes += strataDirBytes(sp, cs)
           } catch { /* ignore */ }
         }
       }
-      if (totalBytes <= 0) return fallbackMB
-      return Math.max(512, Math.min(65536, Math.round((totalBytes / (1024 * 1024)) * 1.15)))
+      if (totalBytes <= 0) return fallback
+      const totalModelMB = Math.max(512, Math.round((totalBytes / (1024 * 1024)) * 1.12))
+      const gpuCapMB = gpuTotalVramMBOf(targetGpuId)
+      if (gpuCapMB > 0 && totalModelMB > Math.round(gpuCapMB * 0.95)) {
+        const hotVramMB = Math.round(gpuCapMB * 0.95)
+        const spillRamMB = Math.max(2048, totalModelMB - hotVramMB)
+        return { vramMB: hotVramMB, ramMB: spillRamMB }
+      }
+      const hostOverheadMB = Math.min(2048, Math.max(512, Math.round(totalModelMB * 0.15)))
+      return { vramMB: Math.min(65536, totalModelMB), ramMB: hostOverheadMB }
     } catch {
-      return fallbackMB
+      return fallback
     }
   }
+  const estimateLoadedVramMB = (slotFilter, fallbackMB, targetGpuId = '') => estimateLoadedFootprint(slotFilter, fallbackMB, targetGpuId).vramMB
   const isUtilitySlot = (s, c = cfg(), bp = activeMainBackend()) => {
     if (!s || !s.ready || s.cpuOnly === true || s.backend === 'onnx-tts') return false
     const de = c && c.dualEngine
@@ -2042,11 +2092,18 @@ export function apply(ctx, config = {}) {
   const imageService = createImageService({ getConfig: cfg, leaseMgr, mediaTools, log })
   const videoService = createVideoService({ getConfig: cfg, leaseMgr, mediaTools, log })
 
+  const llmSlotFilter = (bp) => (s, c) => (
+    s.cpuOnly !== true && s.backend !== 'onnx-tts'
+    && (isStrataBackend(bp) ? isStrataBackend(s.backend) : !isUtilitySlot(s, c, bp))
+  )
   omniRuntime.registerDriver('llm-gpu', {
     label: () => {
       const bp = activeMainBackend()
       if (bp === 'flm') return '主对话 FLM（纯 NPU）'
       if (bp === 'amd-hybrid') return '主对话 OGA（NPU+iGPU 混合）'
+      try {
+        if (sup.status().slots.some((s) => s && s.ready && isStrataBackend(s.backend))) return '主对话 Strata'
+      } catch { /* ignore */ }
       return isStrataBackend(bp) ? '主对话 Strata' : 'LLM（主 GPU）'
     },
     backendName: activeMainBackend,
@@ -2058,12 +2115,14 @@ export function apply(ctx, config = {}) {
       const bp = activeMainBackend()
       if (bp === 'flm') return 0
       const fallback = bp === 'amd-hybrid' ? 4096 : 8192
-      return estimateLoadedVramMB((s, c) => (
-        s.cpuOnly !== true && s.backend !== 'onnx-tts'
-        && (isStrataBackend(bp) ? isStrataBackend(s.backend) : !isUtilitySlot(s, c, bp))
-      ), fallback)
+      return estimateLoadedFootprint(llmSlotFilter(bp), fallback, primaryLlmGpuId()).vramMB
     },
-    ramMB: 6144,
+    ramMB: () => {
+      const bp = activeMainBackend()
+      if (bp === 'flm') return 2048
+      const fallback = bp === 'amd-hybrid' ? 4096 : 8192
+      return estimateLoadedFootprint(llmSlotFilter(bp), fallback, primaryLlmGpuId()).ramMB
+    },
     exclusive: false,
     canSpillToRam: () => activeMainBackend() !== 'flm',
     canDemoteToCpu: false,
@@ -4520,7 +4579,7 @@ export function apply(ctx, config = {}) {
        */
       const carry = {}
       if (exists) {
-        for (const k of ['preset', 'extraArgs', 'think', 'idleSec', 'keepLoaded', 'tasks', 'reusePort']) {
+        for (const k of ['preset', 'extraArgs', 'think', 'idleSec', 'keepLoaded', 'tasks', 'reusePort', 'backendPinned']) {
           if (exists[k] !== undefined && exists[k] !== null) carry[k] = exists[k]
         }
       }
@@ -4561,7 +4620,16 @@ export function apply(ctx, config = {}) {
       // 不能再被 modelFamilyOfBackend 的 gguf 分支改写成 llamacpp。
       const fam = slotFamilyOfBackend(backend)
       const storedBackend = isStrataBackend(backend) ? backend : (fam === 'gguf' ? 'llamacpp' : (fam === 'onnx' ? 'amd-hybrid' : backend))
-      const storedSlotData = { ...inferred, backend: storedBackend, ...carry, ...(exists && exists.enabled === false ? { enabled: false } : {}) }
+      // 统一工作台跨框架加入模型（如主框架为 llamacpp-cuda 时加入 strata-cuda 模型）：自动标记 backendPinned，
+      // 确保该槽位进入 activeSlots / 代理路由表 / DSH 会话模型选择器。
+      const crossFamilyPin = storedBackend !== 'llamacpp' && slotFamilyOfBackend(backend) !== slotFamilyOfBackend(selectedBackend(c))
+      const storedSlotData = {
+        ...inferred,
+        backend: storedBackend,
+        ...carry,
+        ...(crossFamilyPin ? { backendPinned: true } : {}),
+        ...(exists && exists.enabled === false ? { enabled: false } : {}),
+      }
       const reqTablePlacement = /^(vram|ram|disk)$/.test(String((body && body.tablePlacement) || '').trim().toLowerCase())
         ? String(body.tablePlacement).trim().toLowerCase()
         : ''
@@ -4955,6 +5023,8 @@ export function apply(ctx, config = {}) {
       const isSt = isStrataBackend(b)
       const isLl = b.startsWith('llamacpp')
       if (!isSt && !isLl) throw new ApiError(400, `当前框架（${b || '未知'}）暂不支持自动参数寻优`)
+      const rawProfile = String((body && body.profile) || 'balanced').trim().toLowerCase()
+      const profile = ['speed', 'balanced', 'quality', 'longctx', 'custom'].includes(rawProfile) ? rawProfile : 'balanced'
       const scriptRel = isSt ? './scripts/auto-tune-strata.mjs' : './scripts/auto-tune.mjs'
       const scriptPath = fileURLToPath(new URL(scriptRel, import.meta.url))
       if (!fs.existsSync(scriptPath)) throw new ApiError(500, `找不到自动寻优脚本：${scriptPath}`)
@@ -4963,6 +5033,7 @@ export function apply(ctx, config = {}) {
         state: 'running',
         slotId: id,
         backend: b,
+        profile,
         script: isSt ? 'auto-tune-strata.mjs' : 'auto-tune.mjs',
         startedAt: Date.now(),
         finishedAt: 0,
@@ -4977,7 +5048,7 @@ export function apply(ctx, config = {}) {
         autoTuneJob.lines.push(txt)
         if (autoTuneJob.lines.length > 40) autoTuneJob.lines.splice(0, autoTuneJob.lines.length - 40)
       }
-      const args = [scriptPath, '--slot', id, '--config', configFile, '--apply']
+      const args = [scriptPath, '--slot', id, '--config', configFile, '--profile', profile, '--apply']
       const nodeExe = resolveNodeExe() || process.execPath
       const child = spawn(nodeExe, args, {
         windowsHide: true,

@@ -55,16 +55,23 @@ test('r5: devices.mjs handles (TM) in parseUsingName & empty WMI vendor in align
 })
 
 test('r5: strata.serveConfigMatches rejects backend mismatch and rejects pinned gpu when auto requested', () => {
-  const cfg = {
-    model_path: 'D:\\models\\qwen4',
-    max_ctx: 8192,
-    gpu: 0,
-    backend: 'nvidia',
-    args: ['--model', 'D:\\models\\qwen4', '--max-ctx', '8192'],
+  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'dsh-npu-r5-strata-'))
+  try {
+    const modelDir = path.join(tmpDir, 'qwen4')
+    fs.mkdirSync(modelDir, { recursive: true })
+    const cfg = {
+      model_path: modelDir,
+      max_ctx: 8192,
+      gpu: 0,
+      backend: 'nvidia',
+      args: ['--model', modelDir, '--max-ctx', '8192'],
+    }
+    assert.equal(serveConfigMatches(cfg, { modelPath: modelDir, context: 8192, gpu: '0', backend: 'nvidia' }), true)
+    assert.equal(serveConfigMatches(cfg, { modelPath: modelDir, context: 8192, gpu: '0', backend: 'amd' }), false)
+    assert.equal(serveConfigMatches(cfg, { modelPath: modelDir, context: 8192, gpu: '' }), false)
+  } finally {
+    fs.rmSync(tmpDir, { recursive: true, force: true })
   }
-  assert.equal(serveConfigMatches(cfg, { modelPath: 'D:\\models\\qwen4', context: 8192, gpu: '0', backend: 'nvidia' }), true)
-  assert.equal(serveConfigMatches(cfg, { modelPath: 'D:\\models\\qwen4', context: 8192, gpu: '0', backend: 'amd' }), false)
-  assert.equal(serveConfigMatches(cfg, { modelPath: 'D:\\models\\qwen4', context: 8192, gpu: '' }), false)
 })
 
 test('r5: backend-service cancelDownload validates paused-download.json path boundary', () => {
