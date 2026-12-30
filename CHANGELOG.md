@@ -20,6 +20,17 @@
 - **Strata 运行时更新退出码 7 与版本分裂修复**：
   - 修复 `strataUpdateFailureReason` 识别退出码 `7` 及 Strata 0.1.98 的 `NOT changed: a running Strata server...` 提示并保留真实错误行；在 `index.js` 中为 Strata 更新与 Strata 自动寻优增加双向并发互斥（HTTP 409）。
   - 修复 `probeStrata`（`detectStrataComponentVersions`）同时探测 Control 与 Engine 组件版本：当 Control 已更新但 Engine 仍停在旧版时不再误报「已是最新」，前端展示「更新引擎到 X」并在更新失败时提供「重试更新」按钮。
+- **深度代码审计修复（9 项，1 P0 / 6 P1 / 2 P2）**：
+  - **[P0]** 修复 `_forward()` 先自增 `slot.busy` 导致未加载 Router 槽位的 HTTP 推理请求 100% 绕过 `beforeModelLoad` 饱和拦截守卫（`lib/supervisor.mjs`）。
+  - **[P1]** 修复 `checkSlotLaunchAdmission()` 将正在启动的目标槽位自身计入 `active.length > 0` 导致的误报 507（`index.js`）。
+  - **[P1]** 修复 `startAutoTune` 取消后迅速重启的竞态覆写问题，以及启动寻优前未 `await strataSvc.stopAll()` 的问题（`index.js`）。
+  - **[P1]** 修复 `setSlotArgs` / `renameSlot` 在 `saveConfig()` 之后调用 `sup._kill()` 导致返回 `killed: false, shared: []`（`index.js`）。
+  - **[P1]** 修复 Strata 首次冷启动后仍使用旧 `configPath` 导致跳过 `applyStrataServeOverrides` 回写（`lib/strata-service.mjs`）。
+  - **[P1]** 修复 `scripts/auto-tune-strata.mjs` 运行配置搜索优先级倒置、未使用 `strataPresetFor` 与未同步 `.slotargs.json` / `contextWindow`（同步修复 `scripts/auto-tune.mjs` 的 `contextWindow` 写回）。
+  - **[P2]** 修复 `lib/router-agent.mjs` `buildPresetIni()` 覆盖可重复键（如多条 `--override-tensor`）与数组预设值的问题。
+  - **[P2]** 修复 `lib/resource-lease.mjs` 零显存引擎异步 `sampleGpuLoad` 期间 `AbortSignal` 取消导致的租约泄漏。
+- **文档重写**：
+  - 完全重写 [README.md](README.md) 为 Hearthcore 4.0（`dsh-npu v0.1.0`）新版 GitHub 首页介绍（含 Mermaid 架构图、引擎矩阵、双框架调优、安全总表与折叠式进阶指南）。
 
 ## 0.1.0（2026-12-29）— 燧心 4.0 正式发布版（全面安全审查、全模态工坊与双镜像增强）
 

@@ -18,6 +18,8 @@ import path from 'node:path'
 import { spawn, execFileSync } from 'node:child_process'
 import { publicSlot } from '../lib/config.mjs'
 import { strataSlotLaunchArgs, applyStrataServeOverrides, detectStrataFamily } from '../lib/strata-service.mjs'
+import { strataPresetFor, strataServeConfigPath } from '../lib/strata.mjs'
+import { strataCacheDir } from '../lib/paths.mjs'
 
 const DEFAULT_NPU_CFG = path.join(os.homedir(), '.dsh', 'dsh-npu.json')
 const DEFAULT_STRATA_CFG = path.join(process.env.LOCALAPPDATA || path.join(os.homedir(), 'AppData', 'Local'), 'Strata', 'launch', 'dsh-chat-strata-cuda.json')
@@ -444,7 +446,7 @@ async function runNativeStrataTune(ctrl, npu, slot, opts, dataRoot, pub) {
   const cliArgs = [
     '-m', 'strata', 'launch',
     '--no-start', '--yes', '--no-tui', '--output', 'json',
-    '--preset', `dsh-${opts.slotId}`,
+    '--preset', strataPresetFor(opts.slotId),
     '--model-path', String(slot.serveModel || slot.model),
     '--tune', meta.nativeTune,
     '--retune',
@@ -636,17 +638,22 @@ async function main() {
   const ctrl = resolveControl(dataRoot)
   if (!ctrl.python || !fs.existsSync(ctrl.python)) throw new Error(`找不到 Strata control python: ${ctrl.python}`)
   if (!opts.strataConfigExplicit) {
+    const presetName = strataPresetFor(opts.slotId)
+    const fallbackPreset = strataPresetFor('chat-strata')
+    const dataDir = String(npu.strataDataDir || '').trim() || path.join(dataRoot, 'runtimes', 'Strata')
+    const resolved = strataServeConfigPath({ root: path.join(dataRoot, 'runtimes', 'Strata', 'terminal', 'current') }, presetName, { dataDir })
     const localBase = process.env.LOCALAPPDATA || path.join(os.homedir(), 'AppData', 'Local')
     const cands = [
-      npu.strataDataDir ? path.join(npu.strataDataDir, 'launch', `dsh-${opts.slotId}.json`) : '',
-      path.join(dataRoot, 'runtimes', 'Strata', 'launch', `dsh-${opts.slotId}.json`),
-      path.join(localBase, 'Strata', 'launch', `dsh-${opts.slotId}.json`),
-      npu.strataDataDir ? path.join(npu.strataDataDir, 'launch', 'dsh-chat-strata.json') : '',
-      path.join(dataRoot, 'runtimes', 'Strata', 'launch', 'dsh-chat-strata.json'),
-      path.join(localBase, 'Strata', 'launch', 'dsh-chat-strata.json'),
+      resolved,
+      path.join(localBase, 'Strata', 'launch', `${presetName}.json`),
+      npu.strataDataDir ? path.join(npu.strataDataDir, 'launch', `${presetName}.json`) : '',
+      path.join(dataRoot, 'runtimes', 'Strata', 'launch', `${presetName}.json`),
+      path.join(localBase, 'Strata', 'launch', `${fallbackPreset}.json`),
+      npu.strataDataDir ? path.join(npu.strataDataDir, 'launch', `${fallbackPreset}.json`) : '',
+      path.join(dataRoot, 'runtimes', 'Strata', 'launch', `${fallbackPreset}.json`),
     ].filter(Boolean)
     const found = cands.find((p) => { try { return fs.existsSync(p) } catch { return false } })
-    opts.strataConfig = found || cands[1] || cands[2] || DEFAULT_STRATA_CFG
+    opts.strataConfig = found || cands[0] || DEFAULT_STRATA_CFG
   }
   if (!fs.existsSync(opts.strataConfig)) throw new Error(`找不到 Strata run config: ${opts.strataConfig}（请先在工作台启动加载一次该模型以生成运行配置）`)
   const base = JSON.parse(fs.readFileSync(opts.strataConfig, 'utf8'))
@@ -799,8 +806,27 @@ async function main() {
       else delete nextPreset['kv-mode']
       if (winner.params.vramReserve >= 128) nextPreset['vram-reserve-mib'] = String(Math.floor(winner.params.vramReserve))
       else delete nextPreset['vram-reserve-mib']
-      if (opts.effectiveCtx) nextPreset['ctx-size'] = String(opts.effectiveCtx)
+      if (opts.effectiveCtx) {
+        nextPreset['ctx-size'] = String(opts.effectiveCtx)
+        targetSlot.contextWindow = Number(opts.effectiveCtx)
+      }
       targetSlot.preset = nextPreset
+      // 同步更新 .slotargs.json sidecar，避免下次启动误判签名不一致而触发冷 launch 覆盖调优结果
+      try {
+        const presetName = strataPresetFor(opts.slotId)
+        const readyDir = strataCacheDir(dataRoot)
+        const argSidecar = path.join(readyDir, `${presetName}.slotargs.json`)
+        const prevSigRaw = fs.existsSync(argSidecar) ? JSON.parse(fs.readFileSync(argSidecar, 'utf8')) : null
+        const slotExtra = strataSlotLaunchArgs(targetSlot)
+        const nextSig = {
+          ...(prevSigRaw && typeof prevSigRaw === 'object' ? prevSigRaw : {}),
+          slotExtra,
+          disableMmproj: targetSlot.disableMmproj === true,
+          disableMtp: targetSlot.disableMtp === true,
+        }
+        fs.mkdirSync(readyDir, { recursive: true })
+        fs.writeFileSync(argSidecar, JSON.stringify(nextSig), 'utf8')
+      } catch { /* sidecar 缺失或写入失败不影响主配置 */ }
     }
     const tmpNpu = `${opts.npuConfig}.tmp-${process.pid}-${ts}`
     fs.writeFileSync(tmpNpu, JSON.stringify(freshNpu, null, 2) + '\n', 'utf8')

@@ -1859,6 +1859,7 @@ export function apply(ctx, config = {}) {
       isLoaded: false,
     }
     const active = activeRunningEngines()
+    const otherActive = active.filter((e) => e && e.id !== target.id)
     const totalRamMB = Math.round(os.totalmem() / (1024 * 1024))
     const freeRamMB = Math.round(os.freemem() / (1024 * 1024))
     const ram = { totalRamMB, freeRamMB }
@@ -1868,7 +1869,7 @@ export function apply(ctx, config = {}) {
     const hasCachedGpus = !!(cached && Array.isArray(cached.gpus) && cached.gpus.length > 0)
     const isFresh = hasCachedGpus && telemetryAt > 0 && (Date.now() - telemetryAt <= 5000)
 
-    // 绝不使用过期 GPU 缓存直接拒载；仅实时内存危急或新鲜显存（且仍有活跃模型）可立即快拒
+    // 绝不使用过期 GPU 缓存直接拒载；仅实时内存危急或新鲜显存（且仍有其他活跃模型）可立即快拒
     const decision = evaluateLaunchAdmission({
       target,
       activeEngines: active,
@@ -1878,13 +1879,13 @@ export function apply(ctx, config = {}) {
       enforce,
     })
     if (!decision.allowed) {
-      if (decision.code === 'RAM_EXHAUSTED' || (isFresh && active.length > 0)) {
+      if (decision.code === 'RAM_EXHAUSTED' || (isFresh && otherActive.length > 0)) {
         log(`[resource-guard] ${decision.reason}`)
         throw makeResourceLockError(decision.reason, decision)
       }
     }
 
-    const needForceRefresh = !decision.allowed || (!isFresh && (active.length > 0 || freeRamMB < 4096 || target.device === 'gpu'))
+    const needForceRefresh = !decision.allowed || (!isFresh && (otherActive.length > 0 || freeRamMB < 4096 || target.device === 'gpu'))
     if (needForceRefresh && loadMonitor && typeof loadMonitor.sampleGpus === 'function') {
       const fresh = await loadMonitor.sampleGpus({ gpus: physicalGpus(), force: true, maxAgeMs: 0 }).catch(() => null)
       const freshGpus = fresh && Array.isArray(fresh.gpus) && fresh.gpus.length ? collectGuardGpus(fresh) : collectGuardGpus(null)
@@ -5099,18 +5100,18 @@ export function apply(ctx, config = {}) {
       const old = String(hit.alias || '')
       hit.alias = aliasIn
       hit.aliasExplicit = true
-      saveConfig(c, { replace: true })
-      invalidateRuntimeCache()
       /**
        * router 槽位的段名由 alias 决定，改名后必须重建 preset 并重启 router
-       * 才会生效；否则 /v1/models 还是旧名字。这里主动停掉相关进程，
-       * 让下次请求按新配置重新拉起。
+       * 才会生效；否则 /v1/models 还是旧名字。这里在 saveConfig 替换槽位对象前
+       * 主动停掉旧进程，确保击中正在运行的实例。
        */
       try {
         for (const s of sup.slots.values()) {
           if (s.id === id) { sup._kill(s); break }
         }
       } catch { /* 没在跑就无所谓 */ }
+      saveConfig(c, { replace: true })
+      invalidateRuntimeCache()
       log(`槽位改名 ${id}：${old || '(无)'} → ${aliasIn}`)
       return {
         ok: true, id, alias: aliasIn, previous: old,
@@ -5294,14 +5295,10 @@ export function apply(ctx, config = {}) {
         }
       }
 
-      saveConfig(c, { replace: true })
-      invalidateRuntimeCache()
-      const savedSlot = (cfg().slots || []).find((s) => s && s.id === id) || hit
       /**
-       * 参数只在**下次 spawn** 时生效。已在跑的进程继续用旧参数，
-       * 所以这里主动回收该槽位（与 renameSlot 一致），否则用户会以为「改了没反应」。
-       * 注意：llama.cpp 槽位由共享 router 承载，回收它会连带停止同组其它已加载模型
-       * （`_kill` 返回 shared 列出受影响的槽位）；这是 router 的整组语义，不能宣称只影响一个。
+       * 参数只在**下次 spawn** 时生效。必须在 saveConfig 之前回收旧槽位对象，
+       * 否则 saveConfig → applyRuntimeConfig → sup.updateSlots() 会提前杀掉旧实例并
+       * 用全新的未启动槽位替换它，导致下面的 _kill 返回 killed:false、shared:[]。
        */
       let killResult = null
       try {
@@ -5309,6 +5306,9 @@ export function apply(ctx, config = {}) {
           if (s.id === id) { killResult = sup._kill(s); break }
         }
       } catch { /* 没在跑就无所谓 */ }
+      saveConfig(c, { replace: true })
+      invalidateRuntimeCache()
+      const savedSlot = (cfg().slots || []).find((s) => s && s.id === id) || hit
       const parts = []
       if (presetSaved && Object.keys(presetSaved).length) parts.push('参数 ' + Object.keys(presetSaved).length + ' 项')
       if (savedExtraArgs.length) parts.push('命令行 ' + savedExtraArgs.length + ' 项')
@@ -5351,7 +5351,10 @@ export function apply(ctx, config = {}) {
       const scriptPath = fileURLToPath(new URL(scriptRel, import.meta.url))
       if (!fs.existsSync(scriptPath)) throw new ApiError(500, `找不到自动寻优脚本：${scriptPath}`)
       try { if (sup && typeof sup.killAll === 'function') sup.killAll() } catch { /* ignore */ }
-      autoTuneJob = {
+      if (strataSvc && typeof strataSvc.stopAll === 'function') {
+        try { await strataSvc.stopAll() } catch { /* ignore */ }
+      }
+      const job = {
         state: 'running',
         slotId: id,
         backend: b,
@@ -5363,12 +5366,14 @@ export function apply(ctx, config = {}) {
         lines: [],
         error: '',
       }
+      autoTuneJob = job
       const pushLine = (raw) => {
+        if (autoTuneJob !== job) return
         const txt = String(raw || '').trim()
         if (!txt) return
-        autoTuneJob.line = txt
-        autoTuneJob.lines.push(txt)
-        if (autoTuneJob.lines.length > 40) autoTuneJob.lines.splice(0, autoTuneJob.lines.length - 40)
+        job.line = txt
+        job.lines.push(txt)
+        if (job.lines.length > 40) job.lines.splice(0, job.lines.length - 40)
       }
       const args = [scriptPath, '--slot', id, '--config', configFile, '--profile', profile, '--apply']
       const nodeExe = resolveNodeExe() || process.execPath
@@ -5388,31 +5393,33 @@ export function apply(ctx, config = {}) {
       if (child.stderr) child.stderr.on('data', onChunk)
       child.on('error', (err) => {
         if (autoTuneProc === child) autoTuneProc = null
-        if (autoTuneJob.state === 'running') {
-          autoTuneJob.state = 'failed'
-          autoTuneJob.error = String((err && err.message) || err)
-          autoTuneJob.finishedAt = Date.now()
+        if (autoTuneJob !== job) return
+        if (job.state === 'running') {
+          job.state = 'failed'
+          job.error = String((err && err.message) || err)
+          job.finishedAt = Date.now()
         }
       })
       child.on('close', (code) => {
         if (autoTuneProc === child) autoTuneProc = null
-        if (autoTuneJob.state === 'cancelled') {
-          autoTuneJob.finishedAt = Date.now()
+        if (autoTuneJob !== job) return
+        if (job.state === 'cancelled') {
+          job.finishedAt = Date.now()
           return
         }
         if (code === 0) {
           try { store.load() } catch { /* ignore */ }
           try { applyRuntimeConfig() } catch { /* ignore */ }
           invalidateRuntimeCache()
-          autoTuneJob.state = 'done'
-          autoTuneJob.finishedAt = Date.now()
-          if (!autoTuneJob.line || autoTuneJob.line === '正在启动寻优脚本…') autoTuneJob.line = '寻优完成，最优参数已写入配置'
-          log(`槽位 ${id} 自动参数寻优完成（${autoTuneJob.script}）`)
+          job.state = 'done'
+          job.finishedAt = Date.now()
+          if (!job.line || job.line === '正在启动寻优脚本…') job.line = '寻优完成，最优参数已写入配置'
+          log(`槽位 ${id} 自动参数寻优完成（${job.script}）`)
         } else {
-          autoTuneJob.state = 'failed'
-          autoTuneJob.finishedAt = Date.now()
-          autoTuneJob.error = autoTuneJob.line || `寻优脚本退出码 ${code}`
-          log(`槽位 ${id} 自动参数寻优失败：${autoTuneJob.error}`)
+          job.state = 'failed'
+          job.finishedAt = Date.now()
+          job.error = job.line || `寻优脚本退出码 ${code}`
+          log(`槽位 ${id} 自动参数寻优失败：${job.error}`)
         }
       })
       return { ok: true, started: true, autoTune: autoTuneSnapshot() }

@@ -881,6 +881,7 @@ async function main() {
     const freshCfg = JSON.parse(fs.readFileSync(opts.config, 'utf8'))
     const freshSlot = (freshCfg.slots || []).find((s) => s && s.id === slot.id)
     if (!freshSlot) throw new Error(`写回配置时未找到槽位 ${slot.id}`)
+    if (ctx > 0) freshSlot.contextWindow = Number(ctx)
     freshSlot.preset = applyWinnerToPreset(freshSlot.preset, winner.params, {
       ctx,
       kvTuned,
