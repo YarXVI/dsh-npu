@@ -68,7 +68,8 @@ import { BOOT_DAEMON_PATH, BOOT_RUN_KEY, BOOT_VALUE_NAME, isBootAutostartSupport
 import { createLoadMonitor } from './lib/load-monitor.mjs'
 // 内置紧凑 ONNX/DirectML 语音合成与原声克隆服务
 import { createTtsService, fetchTtsLatest, scanTtsModels } from './lib/tts-service.mjs'
-// 统一资源租约调度器 & Omni Serving Runtime 内核 & 开放媒体后端 & 阶段批处理工作流
+// 统一资源租约调度器 & 启动准入守卫 & Omni Serving Runtime 内核 & 开放媒体后端 & 阶段批处理工作流
+import { evaluateLaunchAdmission, isGpuVramSaturated, makeResourceLockError } from './lib/resource-guard.mjs'
 import { createResourceLeaseManager } from './lib/resource-lease.mjs'
 import { createOmniRuntime } from './lib/omni-runtime.mjs'
 import { createOmniAutopilot } from './lib/omni-autopilot.mjs'
@@ -1656,12 +1657,246 @@ export function apply(ctx, config = {}) {
 
   let omniRuntime = null
 
+  // 启动准入守卫（懒引用 loadMonitor / sup / physicalGpus / findNvidiaGpuId / primaryLlmGpuId，避免初始化顺序 TDZ）
+  const slotTargetGpuId = (slot) => {
+    if (!slot) return primaryLlmGpuId()
+    if (slot.cpuOnly === true) return 'cpu'
+    const backend = String(slot.backend || '').toLowerCase()
+    if (backend === 'flm') return 'npu'
+    const c = cfg()
+    if (isStrataBackend(backend)) {
+      const sDev = String((c.deviceBinding && c.deviceBinding.strata) || '').trim()
+      if (/^\d+$/.test(sDev)) {
+        return backend === 'strata-cuda' ? findNvidiaGpuId(Number(sDev)) : ('gpu-' + sDev)
+      }
+      return backend === 'strata-cuda' ? findNvidiaGpuId(0) : 'gpu-0'
+    }
+    if (backend === 'llamacpp-cuda') {
+      const bind = String((c.deviceBinding && c.deviceBinding['llamacpp-cuda']) || '').trim()
+      if (/^\d+$/.test(bind)) return findNvidiaGpuId(Number(bind))
+      return findNvidiaGpuId(0)
+    }
+    if (backend === 'llamacpp-vulkan' || backend === 'llamacpp-rocm') {
+      const bind = String((c.deviceBinding && c.deviceBinding[backend]) || '').trim()
+      if (/^\d+$/.test(bind)) return 'gpu-' + bind
+      const pref = c.preferredGpu != null ? String(c.preferredGpu).trim() : ''
+      if (/^\d+$/.test(pref)) return 'gpu-' + pref
+      const phys = physicalGpus()
+      const nonNv = phys.find((g) => String(g.vendor || '').toLowerCase() !== 'nvidia')
+      if (nonNv) return gpuIdOfHw(nonNv, 0)
+      return 'gpu-0'
+    }
+    return primaryLlmGpuId()
+  }
+
+  const activeRunningEngines = () => {
+    const list = []
+    try {
+      if (sup && sup.slots) {
+        for (const s of sup.slots.values()) {
+          if (!s) continue
+          const isStarting = !!(s.starting || s.externalStarting)
+          const isReady = !!(s.ready && (!s.routerKey || (typeof sup._isRouterSlotLoaded === 'function' ? sup._isRouterSlotLoaded(s) : true)))
+          if (!isReady && !isStarting) continue
+          list.push({
+            id: s.id,
+            label: s.alias || s.name || s.id,
+            backend: String(s.backend || ''),
+            gpuId: slotTargetGpuId(s),
+            ready: isReady,
+            starting: isStarting,
+          })
+        }
+      }
+    } catch { /* ignore */ }
+    try {
+      if (ttsService && typeof ttsService.status === 'function') {
+        const st = ttsService.status()
+        if (st && st.running) {
+          const prov = st.resolvedDevice && st.resolvedDevice.provider
+          const did = st.resolvedDevice && st.resolvedDevice.deviceId
+          const ttsGpuId = prov === 'cpu'
+            ? 'cpu'
+            : (prov === 'cuda'
+              ? findNvidiaGpuId(did != null && did !== '' ? Number(did) : 0)
+              : (did != null && did !== '' ? ('gpu-' + did) : findNvidiaGpuId(0)))
+          list.push({ id: 'tts-gpu', label: 'ONNX TTS', backend: 'onnx-tts', gpuId: ttsGpuId, ready: true, starting: false })
+        }
+        if (st && st.asrRunning) {
+          list.push({ id: 'asr-cpu', label: 'SenseVoice ASR', backend: 'sensevoice-asr', gpuId: 'cpu', ready: true, starting: false })
+        }
+      }
+    } catch { /* ignore */ }
+    try {
+      if (imageService && typeof imageService.status === 'function') {
+        const ist = imageService.status()
+        if (ist && ist.busy && ist.resolvedBackend === 'sd-cpp') {
+          const c = cfg()
+          const did = String((c.media && c.media.image && c.media.image.deviceId) || '')
+          const variant = String((sdProbeSnapshot() && sdProbeSnapshot().variant) || '')
+          const pref = c.preferredGpu != null ? String(c.preferredGpu).trim() : ''
+          const gid = /^\d+$/.test(did)
+            ? (variant.includes('cuda') ? findNvidiaGpuId(Number(did)) : ('gpu-' + did))
+            : (variant.includes('cuda') ? findNvidiaGpuId(0) : (/^\d+$/.test(pref) ? ('gpu-' + pref) : 'gpu-0'))
+          list.push({ id: 'image-gen', label: 'SD.cpp 生图', backend: 'sd-cpp', gpuId: gid, ready: true, starting: false })
+        }
+      }
+    } catch { /* ignore */ }
+    try {
+      if (videoService && typeof videoService.statusSync === 'function') {
+        const vst = videoService.statusSync()
+        if (vst && vst.busy && vst.resolvedBackend === 'sd-cpp') {
+          const c = cfg()
+          const did = String((c.media && c.media.video && c.media.video.deviceId) || '')
+          const variant = String((sdProbeSnapshot() && sdProbeSnapshot().variant) || '')
+          const pref = c.preferredGpu != null ? String(c.preferredGpu).trim() : ''
+          const gid = /^\d+$/.test(did)
+            ? (variant.includes('cuda') ? findNvidiaGpuId(Number(did)) : ('gpu-' + did))
+            : (variant.includes('cuda') ? findNvidiaGpuId(0) : (/^\d+$/.test(pref) ? ('gpu-' + pref) : 'gpu-0'))
+          list.push({ id: 'video-gen', label: 'SD.cpp 生视频', backend: 'sd-cpp', gpuId: gid, ready: true, starting: false })
+        }
+      }
+    } catch { /* ignore */ }
+    return list
+  }
+
+  const collectGuardGpus = (loadOverride = null) => {
+    const byId = new Map()
+    const phys = (() => { try { return physicalGpus() } catch { return [] } })()
+    phys.forEach((g, i) => {
+      const id = gpuIdOfHw(g, i)
+      const totalMB = Number(g.vramMB) > 0
+        ? Number(g.vramMB)
+        : (Number(g.vramGB) > 0 ? Math.round(Number(g.vramGB) * 1024) : 0)
+      byId.set(id, {
+        id,
+        name: String(g.canonicalName || g.displayName || g.name || id),
+        vendor: String(g.vendor || '').toLowerCase(),
+        vramTotalMB: totalMB,
+        realVramUsedMB: null,
+        freeRealVramMB: null,
+      })
+    })
+    const ld = loadOverride || (loadMonitor && typeof loadMonitor.latest === 'function' ? loadMonitor.latest() : null)
+    const ldGpus = ld && Array.isArray(ld.gpus) ? ld.gpus : []
+    ldGpus.forEach((g, i) => {
+      if (!g) return
+      const idx = Number.isInteger(Number(g.index))
+        ? Number(g.index)
+        : (typeof g.id === 'string' && /^gpu-(\d+)$/.test(g.id) ? Number(g.id.slice(4)) : i)
+      const id = 'gpu-' + Math.max(0, idx)
+      const prev = byId.get(id) || {
+        id,
+        name: String(g.name || id),
+        vendor: String(g.vendor || '').toLowerCase(),
+        vramTotalMB: 0,
+        realVramUsedMB: null,
+        freeRealVramMB: null,
+      }
+      if (Number(g.vramTotalMB) > 0) prev.vramTotalMB = Number(g.vramTotalMB)
+      if (g.vramUsedMB != null && Number.isFinite(Number(g.vramUsedMB)) && Number(g.vramUsedMB) >= 0) {
+        prev.realVramUsedMB = Math.round(Number(g.vramUsedMB))
+        if (prev.vramTotalMB > 0) prev.freeRealVramMB = Math.max(0, prev.vramTotalMB - prev.realVramUsedMB)
+      }
+      byId.set(id, prev)
+    })
+    // 兜底：若 loadMonitor 尚未采到显存，仅在 supervisor 的 nvidia-smi 缓存仍新鲜（≤5s）时补齐 NVIDIA 卡
+    try {
+      const nvFresh = sup && (Date.now() - (Number(sup._vramAt) || 0) <= 5000)
+      const nvSample = nvFresh && typeof sup._vramSample === 'function' ? sup._vramSample() : null
+      if (nvSample && Number.isFinite(Number(nvSample.free))) {
+        const nvId = findNvidiaGpuId(0)
+        const prev = byId.get(nvId) || { id: nvId, name: 'NVIDIA GPU', vendor: 'nvidia', vramTotalMB: 0, realVramUsedMB: null, freeRealVramMB: null }
+        if (prev.freeRealVramMB === null) {
+          prev.freeRealVramMB = Math.max(0, Math.round(Number(nvSample.free)))
+          if (!(prev.vramTotalMB > 0) && Number(nvSample.total) > 0) prev.vramTotalMB = Math.round(Number(nvSample.total))
+          if (prev.vramTotalMB > 0 && prev.realVramUsedMB === null) prev.realVramUsedMB = Math.max(0, prev.vramTotalMB - prev.freeRealVramMB)
+          byId.set(nvId, prev)
+        }
+      }
+    } catch { /* ignore */ }
+    return Array.from(byId.values())
+  }
+
+  const guardThresholds = () => {
+    const c = cfg() || {}
+    return {
+      minFreeVramMB: Math.max(1024, Number(c.lazyLoad && c.lazyLoad.minFreeVramMB) || 1024),
+      minFreeRamMB: Number(c.scheduler && c.scheduler.minFreeRamMB) > 0 ? Number(c.scheduler.minFreeRamMB) : 3072,
+      criticalFreeRamMB: 2048,
+    }
+  }
+
+  const checkSlotLaunchAdmission = async (slot) => {
+    if (!slot) return
+    const c = cfg() || {}
+    const enforce = !(c.scheduler && c.scheduler.enforceVramWatermark === false)
+    if (!enforce) return
+    const target = {
+      id: slot.id,
+      label: slot.alias || slot.name || slot.id,
+      backend: String(slot.backend || ''),
+      device: slot.cpuOnly === true ? 'cpu' : (slot.backend === 'flm' ? 'npu' : 'gpu'),
+      gpuId: slotTargetGpuId(slot),
+      isLoaded: false,
+    }
+    const active = activeRunningEngines()
+    const totalRamMB = Math.round(os.totalmem() / (1024 * 1024))
+    const freeRamMB = Math.round(os.freemem() / (1024 * 1024))
+    const ram = { totalRamMB, freeRamMB }
+    const thresholds = guardThresholds()
+    const cached = loadMonitor && typeof loadMonitor.latest === 'function' ? loadMonitor.latest() : null
+    const telemetryAt = Number((cached && (cached.gpuTelemetryAt || cached.at)) || 0)
+    const hasCachedGpus = !!(cached && Array.isArray(cached.gpus) && cached.gpus.length > 0)
+    const isFresh = hasCachedGpus && telemetryAt > 0 && (Date.now() - telemetryAt <= 5000)
+
+    // 绝不使用过期 GPU 缓存直接拒载；仅实时内存危急或新鲜显存（且仍有活跃模型）可立即快拒
+    const decision = evaluateLaunchAdmission({
+      target,
+      activeEngines: active,
+      gpus: isFresh ? collectGuardGpus(cached) : [],
+      ram,
+      thresholds,
+      enforce,
+    })
+    if (!decision.allowed) {
+      if (decision.code === 'RAM_EXHAUSTED' || (isFresh && active.length > 0)) {
+        log(`[resource-guard] ${decision.reason}`)
+        throw makeResourceLockError(decision.reason, decision)
+      }
+    }
+
+    const needForceRefresh = !decision.allowed || (!isFresh && (active.length > 0 || freeRamMB < 4096 || target.device === 'gpu'))
+    if (needForceRefresh && loadMonitor && typeof loadMonitor.sampleGpus === 'function') {
+      const fresh = await loadMonitor.sampleGpus({ gpus: physicalGpus(), force: true, maxAgeMs: 0 }).catch(() => null)
+      const freshGpus = fresh && Array.isArray(fresh.gpus) && fresh.gpus.length ? collectGuardGpus(fresh) : collectGuardGpus(null)
+      const decision2 = evaluateLaunchAdmission({
+        target,
+        activeEngines: active,
+        gpus: freshGpus,
+        ram: { totalRamMB: Math.round(os.totalmem() / (1024 * 1024)), freeRamMB: Math.round(os.freemem() / (1024 * 1024)) },
+        thresholds,
+        enforce,
+      })
+      if (!decision2.allowed) {
+        log(`[resource-guard] ${decision2.reason}`)
+        throw makeResourceLockError(decision2.reason, decision2)
+      }
+    }
+  }
+
   sup = new NpuSupervisor({
     exePath: cfg().exePath,
     koffiPath: patch.koffiPath,
     slots: activeSlots(cfg()),
     runtimeEnabled: cfg().runtimeEnabled !== false,
-    beforeEnsure: (slot) => inference.beforeEnsure(slot),
+    beforeEnsure: async (slot) => {
+      await checkSlotLaunchAdmission(slot)
+      return inference.beforeEnsure(slot)
+    },
+    beforeModelLoad: async (slot) => {
+      await checkSlotLaunchAdmission(slot)
+    },
     getPoolBudget: (slot) => {
       try {
         if (!omniRuntime) return null
@@ -2086,6 +2321,25 @@ export function apply(ctx, config = {}) {
       return loadMonitor.sampleGpus({ gpus: physicalGpus(), force: !!o.force, maxAgeMs: o.maxAgeMs })
     },
     getHardware: () => (svc && svc.hw) || null,
+    checkLaunchGuard: ({ engine, gpuId, device, isLoaded, gpus, ram, enforce }) => {
+      const hasLiveVram = Array.isArray(gpus) && gpus.some((g) => g && g.freeRealVramMB != null)
+      return evaluateLaunchAdmission({
+        target: {
+          id: engine.id,
+          label: engine.label,
+          backend: engine.capability || engine.id,
+          device,
+          gpuId,
+          isLoaded,
+          canDemoteToCpu: !!engine.canDemoteToCpu,
+        },
+        activeEngines: activeRunningEngines(),
+        gpus: hasLiveVram ? gpus : collectGuardGpus(),
+        ram,
+        thresholds: guardThresholds(),
+        enforce,
+      })
+    },
     log,
   })
   omniRuntime = createOmniRuntime({ leaseMgr, log })
@@ -2110,7 +2364,50 @@ export function apply(ctx, config = {}) {
     modalities: ['chat', 'vision', 'translate', 'embed'],
     capability: 'llm',
     device: () => (activeMainBackend() === 'flm' ? 'npu' : 'gpu'),
-    gpuId: primaryLlmGpuId,
+    gpuId: () => {
+      try {
+        const c = cfg()
+        const bp = activeMainBackend()
+        if (sup && sup.slots) {
+          for (const s of sup.slots.values()) {
+            if (!s || s.cpuOnly === true || s.backend === 'onnx-tts') continue
+            const isStarting = !!(s.starting || s.externalStarting)
+            const isReady = !!(s.ready && !(s.routerKey && typeof sup._isRouterSlotLoaded === 'function' && !sup._isRouterSlotLoaded(s)))
+            if (!isReady && !isStarting) continue
+            if (isUtilitySlot(s, c, bp)) continue
+            return slotTargetGpuId(s)
+          }
+        }
+      } catch { /* ignore */ }
+      return primaryLlmGpuId()
+    },
+    protectFromEvict: () => {
+      try {
+        const c = cfg()
+        const bp = activeMainBackend()
+        const loaded = []
+        if (sup && sup.slots) {
+          for (const s of sup.slots.values()) {
+            if (!s || s.cpuOnly === true || s.backend === 'onnx-tts') continue
+            const isStarting = !!(s.starting || s.externalStarting)
+            const isReady = !!(s.ready && !(s.routerKey && typeof sup._isRouterSlotLoaded === 'function' && !sup._isRouterSlotLoaded(s)))
+            if (!isReady && !isStarting) continue
+            if (isUtilitySlot(s, c, bp)) continue
+            loaded.push(s)
+          }
+        }
+        if (!loaded.length) return false
+        const th = guardThresholds()
+        const freeRamMB = Math.round(os.freemem() / (1024 * 1024))
+        if (freeRamMB < th.minFreeRamMB) return true
+        const gpus = collectGuardGpus()
+        return loaded.some((s) => {
+          const gid = slotTargetGpuId(s)
+          const g = gpus.find((x) => x.id === gid) || (gpus.length === 1 ? gpus[0] : null)
+          return g ? isGpuVramSaturated(g, th) : false
+        })
+      } catch { return false }
+    },
     vramMB: () => {
       const bp = activeMainBackend()
       if (bp === 'flm') return 0
